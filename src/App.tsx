@@ -991,36 +991,7 @@ export function App() {
         <div className="stage-with-right">
           <section className="workspace-stage">
             {activeSession ? (
-              <>
-                {!activeSession.path && activeSession.content.length === 0 && (
-                  <div className="start-hint">
-                    <div className="start-hint-card">
-                      <div className="start-hint-title">
-                        打开已有的 Markdown 文档
-                      </div>
-                      <p>
-                        直接预览与编辑电脑里的 .md 文件；也可以把文件或文件夹拖进窗口，或按
-                        Ctrl+O。
-                      </p>
-                      <div className="start-hint-actions">
-                        <button
-                          type="button"
-                          className="primary"
-                          onClick={() => void handleOpenFileDialog()}
-                        >
-                          打开文件…
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenFolderDialog()}
-                        >
-                          打开文件夹…
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-                <EditorHost
+              <EditorHost
                 session={activeSession}
                 markdownSourceMode={markdownSourceMode}
                 typewriterMode={typewriterMode}
@@ -1038,8 +1009,7 @@ export function App() {
                 }
                 onRestoreCrashDraft={(d) => void handleRestoreCrashDraft(d)}
                 onDiscardCrashDraft={(d) => void handleDiscardCrashDraft(d)}
-                />
-              </>
+              />
             ) : (
               <div className="welcome-empty">
                 <div className="welcome-mark">
