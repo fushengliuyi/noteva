@@ -196,17 +196,33 @@ function loadRecentSlash(): string[] {
   }
 }
 
-function matchesFuzzy(haystack: string, query: string): boolean {
-  if (!query) return true;
-  const hay = haystack.toLowerCase();
-  const needle = query.toLowerCase();
-  if (hay.includes(needle)) return true;
+/**
+ * Score a slash command against the typed query. Lower is better:
+ * 0 = a label/keyword token starts with the query (the intuitive winner,
+ *     e.g. `/code` → 代码块), 1 = the query appears as a substring anywhere,
+ * 2 = only a loose subsequence matches (e.g. `/code` also matches “成功块
+ *     success check done”), -1 = no match. Without this ranking the menu kept
+ *     insertion order, so Enter on `/code` inserted a success callout.
+ */
+function slashMatchScore(label: string, keywords: string, query: string): number {
+  if (!query) return 0;
+  const q = query.toLowerCase();
+  const labelLower = label.toLowerCase();
+  const keywordsLower = keywords.toLowerCase();
+  const tokens = `${labelLower} ${keywordsLower}`
+    .split(/[\s,，、/]+/)
+    .filter(Boolean);
+  if (labelLower.startsWith(q) || tokens.some((token) => token.startsWith(q))) {
+    return 0;
+  }
+  if (labelLower.includes(q) || keywordsLower.includes(q)) return 1;
+  const hay = `${labelLower} ${keywordsLower}`;
   let cursor = 0;
   for (const ch of hay) {
-    if (ch === needle[cursor]) cursor += 1;
-    if (cursor >= needle.length) return true;
+    if (ch === q[cursor]) cursor += 1;
+    if (cursor >= q.length) return 2;
   }
-  return needle.length === 0;
+  return -1;
 }
 
 function parseTableSize(query: string): { rows: number; cols: number } {
@@ -241,6 +257,13 @@ export function MarkdownEditor({
   const [codeLanguage, setCodeLanguage] = useState<string>("");
   const [linkInputOpen, setLinkInputOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState("");
+  /**
+   * True while the URL popover is open. The popover's input takes DOM focus
+   * away from ProseMirror, which fires the editor's `onBlur`; without this
+   * guard the bubble toolbar would unmount itself the instant it opened.
+   */
+  const linkInputOpenRef = useRef(false);
+  linkInputOpenRef.current = linkInputOpen;
   const [bubbleState, setBubbleState] = useState<{
     visible: boolean;
     top: number;
@@ -263,12 +286,15 @@ export function MarkdownEditor({
     top: number;
     left: number;
     selectedIndex: number;
+    /** True once the user has moved through the menu with the arrow keys. */
+    navigated: boolean;
   }>({
     open: false,
     query: "",
     top: 0,
     left: 0,
     selectedIndex: 0,
+    navigated: false,
   });
 
   const emitMarkdown = (instance: NonNullable<ReturnType<typeof useEditor>>) => {
@@ -287,6 +313,20 @@ export function MarkdownEditor({
   const flushPendingEmit = () => {
     const instance = editorRef.current;
     if (instance) emitRef.current(instance);
+  };
+
+  /**
+   * Keep the block context bars (code language / table tools) in sync with the
+   * document. Inserting a code block or table does not necessarily move the
+   * selection, so `onSelectionUpdate` alone is not enough.
+   */
+  const syncBlockContext = (instance: NonNullable<ReturnType<typeof useEditor>>) => {
+    const codeActive = instance.isActive("codeBlock");
+    setInCodeBlock(codeActive);
+    setInTable(instance.isActive("table"));
+    if (codeActive) {
+      setCodeLanguage(String(instance.getAttributes("codeBlock").language ?? ""));
+    }
   };
 
   const editor = useEditor({
@@ -479,12 +519,7 @@ export function MarkdownEditor({
       },
     },
     onSelectionUpdate: ({ editor: instance }) => {
-      setInTable(instance.isActive("table"));
-      const codeActive = instance.isActive("codeBlock");
-      setInCodeBlock(codeActive);
-      if (codeActive) {
-        setCodeLanguage(String(instance.getAttributes("codeBlock").language ?? ""));
-      }
+      syncBlockContext(instance);
       setLinkInputOpen(false);
 
       const { selection } = instance.state;
@@ -518,9 +553,13 @@ export function MarkdownEditor({
         isComposingRef.current = false;
         queueMicrotask(flushPendingEmit);
       }
+      // Focus moved into the link URL input — that popover lives inside the
+      // floating toolbar, so keep it mounted while the user types a URL.
+      if (linkInputOpenRef.current) return;
       setBubbleState((prev) => (prev.visible ? { ...prev, visible: false } : prev));
     },
     onUpdate: ({ editor: instance }) => {
+      syncBlockContext(instance);
       if (isComposingRef.current) return;
       // Defer to the next microtask so React never flushes inside ProseMirror's update.
       queueMicrotask(() => emitRef.current(instance));
@@ -548,6 +587,7 @@ export function MarkdownEditor({
           top: Math.min(coords.bottom + 6, window.innerHeight - 320),
           left: Math.min(coords.left, window.innerWidth - 260),
           selectedIndex: 0,
+          navigated: false,
         });
       } else {
         setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
@@ -579,6 +619,7 @@ export function MarkdownEditor({
     setFmExpanded(false);
     editor.setEditable(!readOnly);
     editor.commands.setContent(markdownToHtml(split.body), false);
+    syncBlockContext(editor);
     setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
   }, [docKey, initialContent, readOnly, editor]);
 
@@ -847,9 +888,15 @@ export function MarkdownEditor({
       base = slashCommands.filter((cmd) => cmd.id === "table");
     }
     if (textQuery) {
-      base = base.filter((cmd) =>
-        matchesFuzzy(`${cmd.label} ${cmd.keywords}`, textQuery),
-      );
+      base = base
+        .map((cmd, index) => ({
+          cmd,
+          index,
+          score: slashMatchScore(cmd.label, cmd.keywords, textQuery),
+        }))
+        .filter((entry) => entry.score >= 0)
+        .sort((a, b) => a.score - b.score || a.index - b.index)
+        .map((entry) => entry.cmd);
     }
 
     if (query) return base;
@@ -876,6 +923,7 @@ export function MarkdownEditor({
         e.preventDefault();
         setSlashState((prev) => ({
           ...prev,
+          navigated: true,
           selectedIndex:
             filteredCommands.length > 0
               ? (prev.selectedIndex + 1) % filteredCommands.length
@@ -885,6 +933,7 @@ export function MarkdownEditor({
         e.preventDefault();
         setSlashState((prev) => ({
           ...prev,
+          navigated: true,
           selectedIndex:
             filteredCommands.length > 0
               ? (prev.selectedIndex - 1 + filteredCommands.length) %
@@ -892,10 +941,11 @@ export function MarkdownEditor({
               : 0,
         }));
       } else if (e.key === "Enter") {
-        // Never swallow Enter into a block insert unless the user actually typed a query.
-        // Pressing Enter right after “/” must create a normal new line instead.
+        // Pressing Enter right after “/” creates a normal new line, unless the user
+        // has explicitly moved through the menu with the arrow keys or typed a query.
         const query = slashState.query.trim();
-        if (!query || filteredCommands.length === 0) {
+        const wantsCommand = query.length > 0 || slashState.navigated;
+        if (!wantsCommand || filteredCommands.length === 0) {
           const inst = editorRef.current;
           if (inst) {
             const { $from } = inst.state.selection;
@@ -1124,6 +1174,11 @@ export function MarkdownEditor({
                   onKeyDown={(e) => {
                     if (e.key === "Enter") applyLink();
                     if (e.key === "Escape") setLinkInputOpen(false);
+                  }}
+                  onBlur={() => {
+                    // Clicking outside the popover closes it. The toolbar's own
+                    // mousedown is prevented, so its buttons never trigger this.
+                    setLinkInputOpen(false);
                   }}
                 />
                 <button type="button" onClick={applyLink}>
