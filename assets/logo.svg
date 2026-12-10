@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="Noteva">
+  <rect width="1024" height="1024" rx="224" fill="#F6F1E7"/>
+  <rect x="24" y="24" width="976" height="976" rx="202" fill="none" stroke="#E5D9C3" stroke-width="5"/>
+  <path d="M336 300 L688 724" stroke="#E2725B" stroke-width="92" stroke-linecap="butt"/>
+  <path d="M336 724 V300 M688 724 V300" stroke="#202A33" stroke-width="92" stroke-linecap="round"/>
+</svg>

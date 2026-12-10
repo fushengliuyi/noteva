@@ -1,0 +1,265 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  AlignCenter,
+  Code2,
+  Copy,
+  FileDown,
+  Keyboard,
+  Maximize2,
+  MoreHorizontal,
+  Palette,
+  Printer,
+  Save,
+} from "lucide-react";
+import type {
+  DocumentSession,
+  FileEncoding,
+  FileEol,
+  ThemeMode,
+} from "../types/document";
+
+interface StatusBarProps {
+  session: DocumentSession | null;
+  markdownSourceMode: boolean;
+  theme: ThemeMode;
+  focusMode: boolean;
+  typewriterMode: boolean;
+  toast: string | null;
+  rootLabel: string;
+  onToggleMarkdownSourceMode: () => void;
+  onSaveAs: () => void;
+  onCycleEncoding: (next: FileEncoding) => void;
+  onToggleEol: (next: FileEol) => void;
+  onCycleTheme: () => void;
+  onToggleFocusMode: () => void;
+  onToggleTypewriterMode: () => void;
+  onOpenShortcuts: () => void;
+  onCopyRichText: () => void;
+  onExportHtml: () => void;
+  onPrint: () => void;
+}
+
+const THEME_LABELS: Record<ThemeMode, string> = {
+  paper: "宣纸白",
+  mist: "雾灰青",
+  night: "深夜暗",
+};
+
+const ENCODING_LABELS: Record<FileEncoding, string> = {
+  "utf-8": "UTF-8",
+  "utf-8-bom": "UTF-8 BOM",
+  gb18030: "GB18030",
+};
+
+const ENCODING_ORDER: FileEncoding[] = ["utf-8", "utf-8-bom", "gb18030"];
+
+function formatSaveStatus(session: DocumentSession): string {
+  if (!session.path && session.saveState === "clean") return "未保存";
+  switch (session.saveState) {
+    case "saving":
+      return "正在保存…";
+    case "dirty":
+      return "待保存";
+    case "external_conflict":
+      return "外部变更冲突";
+    case "error":
+      return session.errorMessage ?? "保存失败";
+    case "saved":
+      return session.lastSavedAt
+        ? `已保存 ${new Date(session.lastSavedAt).toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+          })}`
+        : "已保存";
+    default:
+      return "已同步";
+  }
+}
+
+export function StatusBar({
+  session,
+  markdownSourceMode,
+  theme,
+  focusMode,
+  typewriterMode,
+  toast,
+  rootLabel,
+  onToggleMarkdownSourceMode,
+  onSaveAs,
+  onCycleEncoding,
+  onToggleEol,
+  onCycleTheme,
+  onToggleFocusMode,
+  onToggleTypewriterMode,
+  onOpenShortcuts,
+  onCopyRichText,
+  onExportHtml,
+  onPrint,
+}: StatusBarProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const charCount = session ? session.content.replace(/\s+/g, "").length : 0;
+  const readMins = Math.max(1, Math.ceil(charCount / 400));
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+
+  const nextEncoding = (): FileEncoding => {
+    if (!session) return "utf-8";
+    const idx = ENCODING_ORDER.indexOf(session.encoding);
+    return ENCODING_ORDER[(idx + 1) % ENCODING_ORDER.length];
+  };
+
+  const runAndClose = (action: () => void) => () => {
+    setMenuOpen(false);
+    action();
+  };
+
+  return (
+    <footer className="status-bar">
+      <div className="status-group">
+        <span className="status-item">
+          <span className={`status-dot ${session?.saveState ?? "clean"}`} />
+          <span>{session ? formatSaveStatus(session) : "未打开文档"}</span>
+        </span>
+        {rootLabel && (
+          <>
+            <span className="status-divider" aria-hidden="true" />
+            <span className="status-item status-root" title={rootLabel}>
+              {rootLabel}
+            </span>
+          </>
+        )}
+        {toast && (
+          <>
+            <span className="status-divider" aria-hidden="true" />
+            <span className="status-toast">{toast}</span>
+          </>
+        )}
+      </div>
+
+      <div className="status-group">
+        {session && (
+          <span className="status-item tabular">
+            {`${charCount} 字 · 约 ${readMins} 分钟`}
+          </span>
+        )}
+        <button
+          type="button"
+          className="status-toggle-btn"
+          onClick={onCycleTheme}
+          title="切换主题"
+        >
+          <Palette size={13} />
+          <span>{THEME_LABELS[theme]}</span>
+        </button>
+
+        <div className="status-menu-wrap" ref={menuRef}>
+          <button
+            type="button"
+            className={`status-toggle-btn ${menuOpen ? "active" : ""}`}
+            onClick={() => setMenuOpen((v) => !v)}
+            title="更多文档选项"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+          >
+            <MoreHorizontal size={15} />
+          </button>
+
+          {menuOpen && (
+            <div className="status-menu" role="menu">
+              {session && (
+                <>
+                  <div className="status-menu-section">文档</div>
+                  <button type="button" onClick={runAndClose(onSaveAs)}>
+                    <Save size={13} />
+                    <span>另存为…</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={runAndClose(() => onCycleEncoding(nextEncoding()))}
+                  >
+                    <span>保存编码</span>
+                    <span className="status-menu-value">
+                      {ENCODING_LABELS[session.encoding]}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={runAndClose(() =>
+                      onToggleEol(session.eol === "lf" ? "crlf" : "lf"),
+                    )}
+                  >
+                    <span>换行符</span>
+                    <span className="status-menu-value">
+                      {session.eol.toUpperCase()}
+                    </span>
+                  </button>
+                  {session.editorKind === "md" && !session.isLargeFile && (
+                    <button
+                      type="button"
+                      onClick={runAndClose(onToggleMarkdownSourceMode)}
+                    >
+                      <Code2 size={13} />
+                      <span>
+                        {markdownSourceMode ? "返回所见即所得" : "源码视图"}
+                      </span>
+                    </button>
+                  )}
+                  <div className="status-menu-divider" />
+                  <button type="button" onClick={runAndClose(onCopyRichText)}>
+                    <Copy size={13} />
+                    <span>复制为富文本</span>
+                  </button>
+                  <button type="button" onClick={runAndClose(onExportHtml)}>
+                    <FileDown size={13} />
+                    <span>导出 HTML</span>
+                  </button>
+                  <button type="button" onClick={runAndClose(onPrint)}>
+                    <Printer size={13} />
+                    <span>打印 / 导出 PDF</span>
+                  </button>
+                  <div className="status-menu-divider" />
+                </>
+              )}
+              <div className="status-menu-section">界面</div>
+              <button
+                type="button"
+                onClick={runAndClose(onToggleTypewriterMode)}
+              >
+                <AlignCenter size={13} />
+                <span>打字机模式</span>
+                {typewriterMode && <span className="status-menu-value">开</span>}
+              </button>
+              <button type="button" onClick={runAndClose(onToggleFocusMode)}>
+                <Maximize2 size={13} />
+                <span>专注模式</span>
+                {focusMode && <span className="status-menu-value">开</span>}
+              </button>
+              <button type="button" onClick={runAndClose(onOpenShortcuts)}>
+                <Keyboard size={13} />
+                <span>快捷键速查</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </footer>
+  );
+}

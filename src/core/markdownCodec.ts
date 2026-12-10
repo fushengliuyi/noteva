@@ -1,0 +1,397 @@
+import type { JSONContent } from "@tiptap/react";
+import DOMPurify from "dompurify";
+import { marked } from "marked";
+
+marked.setOptions({
+  gfm: true,
+  breaks: false,
+});
+
+const CALLOUT_MARKER_RE = /^\s*\[!([A-Za-z]+)\]([+-])?/;
+const CALLOUT_MARKER_TYPES = new Set([
+  "info",
+  "note",
+  "tip",
+  "hint",
+  "success",
+  "check",
+  "done",
+  "warning",
+  "caution",
+  "attention",
+  "danger",
+  "error",
+  "bug",
+  "failure",
+]);
+
+/** Remove the first `length` characters of text content from an element's text nodes. */
+function stripTextPrefix(root: Element, length: number): void {
+  if (length <= 0 || typeof document === "undefined") return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let remaining = length;
+  let node = walker.nextNode();
+  while (node && remaining > 0) {
+    const text = node.nodeValue ?? "";
+    if (text.length <= remaining) {
+      remaining -= text.length;
+      node.nodeValue = "";
+    } else {
+      node.nodeValue = text.slice(remaining);
+      remaining = 0;
+    }
+    node = walker.nextNode();
+  }
+}
+
+export interface FrontmatterSplit {
+  frontmatter: string | null;
+  body: string;
+}
+
+/**
+ * Extract optional YAML frontmatter block (`---\n...\n---`) from the top of a Markdown file
+ * so TipTap edits pure body content while frontmatter is preserved losslessly in a collapsible card.
+ */
+export function extractFrontmatter(markdown: string): FrontmatterSplit {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  const match = normalized.match(/^---\n([\s\S]*?)\n---(?:\n+|$)/);
+  if (!match) {
+    return { frontmatter: null, body: normalized };
+  }
+  return {
+    frontmatter: match[1],
+    body: normalized.slice(match[0].length),
+  };
+}
+
+export function combineFrontmatter(
+  frontmatter: string | null,
+  body: string,
+): string {
+  if (frontmatter === null) return body;
+  const trimmedFm = frontmatter.replace(/\r\n/g, "\n").trimEnd();
+  const cleanBody = body.replace(/^\n+/, "");
+  return `---\n${trimmedFm}\n---\n\n${cleanBody}`;
+}
+
+/**
+ * Convert CommonMark + GFM Markdown (including tables, task lists, ==highlight==, images)
+ * into sanitized TipTap-compatible HTML.
+ */
+export function markdownToHtml(markdown: string): string {
+  // Support ==highlighted text== outside inline code spans.
+  const withHighlights = markdown.replace(
+    /(^|[^`])==([^=\n]+?)==/g,
+    "$1<mark>$2</mark>",
+  );
+  const rawHtml = marked.parse(withHighlights, { async: false });
+  if (typeof rawHtml !== "string") return "";
+
+  const sanitized = DOMPurify.sanitize(rawHtml, {
+    USE_PROFILES: { html: true },
+    ADD_TAGS: ["input", "mark"],
+    ADD_ATTR: [
+      "type",
+      "checked",
+      "disabled",
+      "data-type",
+      "data-checked",
+      "data-align",
+      "align",
+    ],
+    FORBID_TAGS: ["script", "iframe", "object", "embed", "style"],
+    FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
+  });
+
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(sanitized, "text/html");
+
+  // Extra guard: remove javascript: URLs if any slipped through.
+  doc.querySelectorAll("a, img").forEach((el) => {
+    const href = el.getAttribute("href");
+    if (href && href.trim().toLowerCase().startsWith("javascript:")) {
+      el.removeAttribute("href");
+    }
+    const src = el.getAttribute("src");
+    if (src && src.trim().toLowerCase().startsWith("javascript:")) {
+      el.removeAttribute("src");
+    }
+  });
+
+  // Normalise GFM column alignment (`<th align="center">`) into `data-align`
+  // so the TipTap table cell extension can round-trip it back to `:---:`.
+  doc.querySelectorAll("th, td").forEach((el) => {
+    const attr = el.getAttribute("align") ?? el.getAttribute("data-align");
+    const styleAlign = (el as HTMLElement).style?.textAlign;
+    const raw = (attr ?? styleAlign ?? "").trim().toLowerCase();
+    if (raw === "left" || raw === "center" || raw === "right") {
+      el.setAttribute("data-align", raw);
+    }
+  });
+
+  // Transform Obsidian-compatible callouts (`> [!INFO]`, `> [!WARNING]-`, …)
+  // into blockquotes with data attributes, stripping the marker text so the
+  // editor shows a clean callout while the serializer restores the marker.
+  doc.querySelectorAll("blockquote").forEach((bq) => {
+    const first = bq.firstElementChild;
+    if (!first) return;
+    const match = (first.textContent ?? "").match(CALLOUT_MARKER_RE);
+    if (!match) return;
+    const type = match[1].toLowerCase();
+    if (!CALLOUT_MARKER_TYPES.has(type)) return;
+    bq.setAttribute("data-callout", type);
+    if (match[2] === "-") {
+      bq.setAttribute("data-callout-collapsed", "true");
+    }
+    stripTextPrefix(first, match[0].length);
+    const hasMedia = Boolean(first.querySelector("img, table, hr, pre"));
+    if (!(first.textContent ?? "").trim() && !hasMedia) {
+      first.remove();
+    }
+    if (!bq.firstElementChild) {
+      bq.appendChild(doc.createElement("p"));
+    }
+  });
+
+  // Transform GFM task lists into TipTap TaskList / TaskItem DOM structure.
+  doc.querySelectorAll("ul").forEach((ul) => {
+    const items = Array.from(ul.children).filter((c) => c.tagName === "LI");
+    const isTaskList =
+      items.length > 0 &&
+      items.every((li) =>
+        Boolean(
+          li.querySelector(
+            ':scope > input[type="checkbox"], :scope > p > input[type="checkbox"]',
+          ),
+        ),
+      );
+    if (!isTaskList) return;
+
+    ul.setAttribute("data-type", "taskList");
+    items.forEach((li) => {
+      const checkbox = li.querySelector(
+        ':scope > input[type="checkbox"], :scope > p > input[type="checkbox"]',
+      ) as HTMLInputElement | null;
+      const checked = Boolean(checkbox?.checked);
+      checkbox?.remove();
+      li.setAttribute("data-type", "taskItem");
+      li.setAttribute("data-checked", checked ? "true" : "false");
+    });
+  });
+
+  return doc.body.innerHTML;
+}
+
+function serializeMarks(node: JSONContent): string {
+  const text = node.text ?? "";
+  const marks = node.marks ?? [];
+  if (marks.length === 0) return text;
+
+  const hasCode = marks.some((m) => m.type === "code");
+  let out = hasCode ? `\`${text.replace(/`/g, "\\`")}\`` : text;
+
+  for (const mark of marks) {
+    if (mark.type === "code") continue;
+    if (mark.type === "bold") {
+      out = `**${out}**`;
+    } else if (mark.type === "italic") {
+      out = `*${out}*`;
+    } else if (mark.type === "strike") {
+      out = `~~${out}~~`;
+    } else if (mark.type === "highlight") {
+      out = `==${out}==`;
+    } else if (mark.type === "link") {
+      const href = String(mark.attrs?.href ?? "");
+      out = `[${out}](${href})`;
+    }
+  }
+  return out;
+}
+
+function serializeInline(nodes?: JSONContent[]): string {
+  if (!nodes || nodes.length === 0) return "";
+  return nodes
+    .map((child) => {
+      if (child.type === "text") return serializeMarks(child);
+      if (child.type === "hardBreak") return "  \n";
+      if (child.type === "image") {
+        const alt = String(child.attrs?.alt ?? "");
+        const src = String(child.attrs?.src ?? "");
+        return `![${alt}](${src})`;
+      }
+      return serializeInline(child.content);
+    })
+    .join("");
+}
+
+function indentBlock(text: string, prefix: string): string {
+  return text
+    .split("\n")
+    .map((line) => (line.length > 0 ? `${prefix}${line}` : prefix.trimEnd()))
+    .join("\n");
+}
+
+type ColumnAlign = "left" | "center" | "right";
+
+function cellAlign(cell: JSONContent | undefined): ColumnAlign {
+  const raw = cell?.attrs?.textAlign;
+  if (raw === "center" || raw === "right") return raw;
+  return "left";
+}
+
+function alignToSeparator(align: ColumnAlign): string {
+  if (align === "center") return ":---:";
+  if (align === "right") return "---:";
+  return "---";
+}
+
+function serializeTable(node: JSONContent): string {
+  const rows = node.content ?? [];
+  if (rows.length === 0) return "";
+
+  const matrix: string[][] = rows.map((row) =>
+    (row.content ?? []).map((cell) => {
+      const text = (cell.content ?? [])
+        .map((c) => serializeInline(c.content))
+        .join(" ")
+        .replace(/\|/g, "\\|")
+        .trim();
+      return text;
+    }),
+  );
+
+  const colCount = Math.max(...matrix.map((r) => r.length), 1);
+  const padRow = (r: string[]) => {
+    const copy = [...r];
+    while (copy.length < colCount) copy.push("");
+    return copy;
+  };
+
+  // GFM stores alignment per column in the delimiter row; derive each column's
+  // alignment from the first (header) row's cells and emit `:---` / `:---:` / `---:`.
+  const headerCells = rows[0]?.content ?? [];
+  const aligns: ColumnAlign[] = Array.from({ length: colCount }, (_, idx) =>
+    cellAlign(headerCells[idx]),
+  );
+
+  const header = padRow(matrix[0]);
+  const separator = aligns.map(alignToSeparator);
+  const bodyRows = matrix.slice(1).map(padRow);
+
+  const lines = [
+    `| ${header.join(" | ")} |`,
+    `| ${separator.join(" | ")} |`,
+    ...bodyRows.map((r) => `| ${r.join(" | ")} |`),
+  ];
+  return lines.join("\n");
+}
+
+function serializeBlock(node: JSONContent, listDepth = 0): string {
+  switch (node.type) {
+    case "heading": {
+      const level = Math.min(Math.max(Number(node.attrs?.level ?? 1), 1), 6);
+      return `${"#".repeat(level)} ${serializeInline(node.content)}`;
+    }
+    case "paragraph": {
+      return serializeInline(node.content);
+    }
+    case "image": {
+      const alt = String(node.attrs?.alt ?? "");
+      const src = String(node.attrs?.src ?? "");
+      return `![${alt}](${src})`;
+    }
+    case "horizontalRule": {
+      return "---";
+    }
+    case "codeBlock": {
+      const lang = String(node.attrs?.language ?? "").trim();
+      const code = (node.content ?? []).map((n) => n.text ?? "").join("");
+      const fence = code.includes("```") ? "````" : "```";
+      return `${fence}${lang}\n${code}\n${fence}`;
+    }
+    case "blockquote": {
+      const inner = (node.content ?? [])
+        .map((c) => serializeBlock(c, listDepth))
+        .join("\n\n");
+      const callout = String(node.attrs?.callout ?? "").trim();
+      if (callout) {
+        const collapsed = Boolean(node.attrs?.calloutCollapsed);
+        // Obsidian-compatible: `> [!INFO]`, folded variant `> [!INFO]-`.
+        const marker = `[!${callout.toUpperCase()}]${collapsed ? "-" : ""}`;
+        const body = inner.trim() ? `\n${indentBlock(inner, "> ")}` : "";
+        return `> ${marker}${body}`;
+      }
+      return indentBlock(inner, "> ");
+    }
+    case "bulletList": {
+      return (node.content ?? [])
+        .map((item) => serializeListItem(item, "-", listDepth))
+        .join("\n");
+    }
+    case "orderedList": {
+      const start = Number(node.attrs?.start ?? 1);
+      return (node.content ?? [])
+        .map((item, idx) => serializeListItem(item, `${start + idx}.`, listDepth))
+        .join("\n");
+    }
+    case "taskList": {
+      return (node.content ?? [])
+        .map((item) => {
+          const checked = Boolean(item.attrs?.checked);
+          return serializeListItem(
+            item,
+            checked ? "- [x]" : "- [ ]",
+            listDepth,
+          );
+        })
+        .join("\n");
+    }
+    case "table": {
+      return serializeTable(node);
+    }
+    default: {
+      if (node.content) {
+        return node.content.map((c) => serializeBlock(c, listDepth)).join("\n\n");
+      }
+      return "";
+    }
+  }
+}
+
+function serializeListItem(
+  item: JSONContent,
+  marker: string,
+  listDepth: number,
+): string {
+  const indent = "  ".repeat(listDepth);
+  const children = item.content ?? [];
+  if (children.length === 0) return `${indent}${marker} `;
+
+  const lines: string[] = [];
+  children.forEach((child, idx) => {
+    if (
+      child.type === "bulletList" ||
+      child.type === "orderedList" ||
+      child.type === "taskList"
+    ) {
+      lines.push(serializeBlock(child, listDepth + 1));
+    } else {
+      const rendered = serializeBlock(child, listDepth);
+      if (idx === 0) {
+        lines.push(`${indent}${marker} ${rendered}`);
+      } else {
+        lines.push(`${indent}  ${rendered}`);
+      }
+    }
+  });
+  return lines.join("\n");
+}
+
+/**
+ * Deterministically serialize a TipTap/ProseMirror JSON document back to CommonMark + GFM Markdown.
+ */
+export function tiptapJsonToMarkdown(doc: JSONContent): string {
+  const blocks = (doc.content ?? []).map((node) => serializeBlock(node, 0));
+  return `${blocks.join("\n\n").replace(/\n{3,}/g, "\n\n")}\n`;
+}

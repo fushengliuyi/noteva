@@ -1,0 +1,1234 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import {
+  FilePlus2,
+  PanelLeft,
+  PanelRight,
+  Search,
+  X,
+} from "lucide-react";
+import { LogoMark } from "./components/LogoMark";
+import { OutlinePanel } from "./components/OutlinePanel";
+import { PanelResizer } from "./components/PanelResizer";
+import { SearchModal } from "./components/SearchModal";
+import { ShortcutsModal } from "./components/ShortcutsModal";
+import { Sidebar } from "./components/Sidebar";
+import { StatusBar } from "./components/StatusBar";
+import { SyncDrawer } from "./components/SyncDrawer";
+import { TabBar } from "./components/TabBar";
+import {
+  copyAsRichText,
+  downloadStandaloneHtml,
+  printDocumentAsPdf,
+} from "./core/exportUtils";
+import { baseNameOf, editorKindFor, extensionOf } from "./core/fileKind";
+import { extractOutline } from "./core/outline";
+import { joinFolderPath, parentDirOf } from "./core/paths";
+import { EditorHost } from "./editors/EditorHost";
+import { ipc } from "./ipc/bridge";
+import type {
+  CrashDraftRecord,
+  DocumentSession,
+  FileEncoding,
+  FileEol,
+  OutlineItem,
+  ThemeMode,
+} from "./types/document";
+import type { AuthorizedPath, FileNode, RecentFile } from "./types/workspace";
+
+const CRASH_WAL_DEBOUNCE_MS = 400;
+const AUTO_SAVE_DEBOUNCE_MS = 1500;
+const THEME_CYCLE: ThemeMode[] = ["paper", "mist", "night"];
+
+const PANEL_WIDTH_KEY = "noteva-panel-widths";
+const PANEL_DEFAULTS = { sidebar: 258, right: 276 };
+const PANEL_MIN = { sidebar: 200, right: 220 };
+const PANEL_MAX = { sidebar: 460, right: 520 };
+
+function clampWidth(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
+function loadPanelWidth(key: "sidebar" | "right"): number {
+  try {
+    const raw = localStorage.getItem(PANEL_WIDTH_KEY);
+    if (!raw) return PANEL_DEFAULTS[key];
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return PANEL_DEFAULTS[key];
+    const value = (parsed as Record<string, unknown>)[key];
+    if (typeof value !== "number" || Number.isNaN(value)) {
+      return PANEL_DEFAULTS[key];
+    }
+    return clampWidth(value, PANEL_MIN[key], PANEL_MAX[key]);
+  } catch {
+    return PANEL_DEFAULTS[key];
+  }
+}
+
+function normalizePath(path: string): string {
+  return path.replace(/\\/g, "/").toLowerCase();
+}
+
+function pathIsUnder(target: string, base: string): boolean {
+  const t = normalizePath(target);
+  const b = normalizePath(base);
+  return t === b || t.startsWith(`${b}/`);
+}
+
+function replacePathPrefix(target: string, oldBase: string, newBase: string): string {
+  if (!pathIsUnder(target, oldBase)) return target;
+  return `${newBase}${target.replace(/\\/g, "/").slice(oldBase.replace(/\\/g, "/").length)}`;
+}
+
+function hasFileExtension(path: string): boolean {
+  const base = baseNameOf(path);
+  return base.lastIndexOf(".") > 0;
+}
+
+function createUntitledSession(seq: number): DocumentSession {
+  return {
+    key: `untitled:${seq}`,
+    path: null,
+    fileName: `未命名-${seq}.md`,
+    extension: "md",
+    editorKind: "md",
+    content: "",
+    diskSha256: "",
+    encoding: "utf-8",
+    eol: "lf",
+    sizeBytes: 0,
+    isLargeFile: false,
+    isDirty: false,
+    reloadVersion: 0,
+    saveState: "clean",
+    lastSavedAt: null,
+  };
+}
+
+type RightPanelTab = "none" | "outline" | "sync";
+
+export function App() {
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
+    loadPanelWidth("sidebar"),
+  );
+  const [rightWidth, setRightWidth] = useState<number>(() =>
+    loadPanelWidth("right"),
+  );
+  const [rightPanel, setRightPanel] = useState<RightPanelTab>("none");
+  const [focusMode, setFocusMode] = useState(false);
+  const [typewriterMode, setTypewriterMode] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem("noteva-theme") as ThemeMode | null;
+    return saved && THEME_CYCLE.includes(saved) ? saved : "paper";
+  });
+
+  const [folder, setFolder] = useState<AuthorizedPath | null>(null);
+  const [tree, setTree] = useState<FileNode[]>([]);
+  const [folderLoading, setFolderLoading] = useState(false);
+  const [recentFiles, setRecentFiles] = useState<RecentFile[]>([]);
+  const [syncWorkspaceId, setSyncWorkspaceId] = useState<string | null>(null);
+
+  const [tabs, setTabs] = useState<DocumentSession[]>([]);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [markdownSourceMode, setMarkdownSourceMode] = useState(false);
+  const [crashDrafts, setCrashDrafts] = useState<CrashDraftRecord[]>([]);
+
+  const [searchModal, setSearchModal] = useState<"closed" | "files" | "content">(
+    "closed",
+  );
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+
+  const [jumpToLine, setJumpToLine] = useState<{
+    line: number;
+    seq: number;
+  } | null>(null);
+  const [jumpToHeadingText, setJumpToHeadingText] = useState<{
+    text: string;
+    seq: number;
+  } | null>(null);
+
+  const activeSession = useMemo(
+    () => tabs.find((t) => t.key === activeKey) ?? null,
+    [tabs, activeKey],
+  );
+
+  const tabsRef = useRef<DocumentSession[]>(tabs);
+  tabsRef.current = tabs;
+  const activeSessionRef = useRef<DocumentSession | null>(activeSession);
+  activeSessionRef.current = activeSession;
+  const activeKeyRef = useRef<string | null>(activeKey);
+  activeKeyRef.current = activeKey;
+  const folderRef = useRef<AuthorizedPath | null>(folder);
+  folderRef.current = folder;
+
+  const untitledSeqRef = useRef(0);
+  const walTimerRef = useRef<number | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const folderRefreshTimerRef = useRef<number | null>(null);
+  
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("noteva-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const name = activeSession?.fileName;
+    document.title = name
+      ? `${activeSession?.isDirty ? "• " : ""}${name} — Noteva`
+      : "Noteva";
+  }, [activeSession?.fileName, activeSession?.isDirty]);
+
+  const outlineItems = useMemo(() => {
+    if (!activeSession) return [];
+    return extractOutline(activeSession.content, activeSession.extension || "txt");
+  }, [activeSession]);
+
+  const updateTab = useCallback(
+    (key: string, updater: (t: DocumentSession) => DocumentSession) => {
+      setTabs((prev) => prev.map((item) => (item.key === key ? updater(item) : item)));
+    },
+    [],
+  );
+
+  const refreshRecents = useCallback(async () => {
+    try {
+      setRecentFiles(await ipc.listRecentFiles());
+    } catch {
+      // Recents are a convenience; ignore failures.
+    }
+  }, []);
+
+  const refreshFolder = useCallback(async (rootPath: string) => {
+    try {
+      const nodes = await ipc.scanFolder(rootPath);
+      setTree(nodes);
+    } catch {
+      // Folder may have disappeared; keep the last tree.
+    }
+  }, []);
+
+  const persistPanelWidth = useCallback(
+    (key: "sidebar" | "right", value: number) => {
+      try {
+        const raw = localStorage.getItem(PANEL_WIDTH_KEY);
+        const current = raw ? JSON.parse(raw) : {};
+        const next =
+          typeof current === "object" && current !== null ? current : {};
+        next[key] = value;
+        localStorage.setItem(PANEL_WIDTH_KEY, JSON.stringify(next));
+      } catch {
+        // Width persistence is a convenience; ignore storage failures.
+      }
+    },
+    [],
+  );
+
+  const persistPathSession = useCallback(
+    async (
+      target: DocumentSession,
+      options?: { forceOverwrite?: boolean },
+    ) => {
+      if (!target.path) return;
+      if (!target.isDirty && !options?.forceOverwrite) {
+        return;
+      }
+      const key = target.key;
+      updateTab(key, (t) => ({ ...t, saveState: "saving" }));
+      try {
+        const saved = await ipc.saveDocument({
+          path: target.path,
+          content: target.content,
+          eol: target.eol,
+          encoding: target.encoding,
+          expectedDiskSha256: options?.forceOverwrite
+            ? undefined
+            : target.diskSha256 || undefined,
+        });
+
+        const now = Date.now();
+        setCrashDrafts((prev) => prev.filter((d) => d.path !== target.path));
+        updateTab(key, (t) => {
+          const stillMatching = t.content === target.content;
+          return {
+            ...t,
+            diskSha256: saved.sha256,
+            sizeBytes: saved.sizeBytes,
+            isDirty: !stillMatching,
+            saveState: stillMatching ? "saved" : "dirty",
+            lastSavedAt: now,
+            errorMessage: undefined,
+          };
+        });
+      } catch (err) {
+        const raw = err as { code?: string; message?: string };
+        const isConflict = raw?.code === "EXTERNAL_CONFLICT";
+        updateTab(key, (t) => ({
+          ...t,
+          saveState: isConflict ? "external_conflict" : "error",
+          errorMessage: raw?.message ?? "保存失败",
+        }));
+      }
+    },
+    [updateTab],
+  );
+
+  const flushActiveSave = useCallback(async () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const current = activeSessionRef.current;
+    if (
+      current &&
+      current.path &&
+      current.isDirty &&
+      current.saveState !== "external_conflict"
+    ) {
+      await persistPathSession(current);
+    }
+  }, [persistPathSession]);
+
+  const saveAsSession = useCallback(
+    async (target: DocumentSession): Promise<DocumentSession | null> => {
+      const suggested = target.path
+        ? baseNameOf(target.path)
+        : target.fileName;
+      const defaultPath = folder
+        ? joinFolderPath(folder.path, suggested)
+        : suggested;
+      let picked: AuthorizedPath | null = null;
+      try {
+        picked = await ipc.pickSaveLocation(defaultPath);
+      } catch (err) {
+        showToast(`保存失败：${(err as Error)?.message ?? err}`);
+        return null;
+      }
+      if (!picked) return null;
+
+      let finalPath = picked.path;
+      let authorized = picked;
+      if (!hasFileExtension(finalPath)) {
+        finalPath = `${finalPath}.md`;
+        try {
+          authorized = await ipc.authorizePath(finalPath);
+        } catch (err) {
+          showToast(`保存失败：${(err as Error)?.message ?? err}`);
+          return null;
+        }
+      }
+
+      try {
+        const saved = await ipc.saveDocument({
+          path: authorized.path,
+          content: target.content,
+          eol: target.eol,
+          encoding: target.encoding,
+        });
+        const extension = extensionOf(authorized.path);
+        const updated: DocumentSession = {
+          ...target,
+          key: authorized.path,
+          path: authorized.path,
+          fileName: authorized.name || baseNameOf(authorized.path),
+          extension,
+          editorKind: editorKindFor(extension),
+          diskSha256: saved.sha256,
+          sizeBytes: saved.sizeBytes,
+          isDirty: false,
+          saveState: "saved",
+          lastSavedAt: Date.now(),
+          errorMessage: undefined,
+        };
+        setTabs((prev) => prev.map((t) => (t.key === target.key ? updated : t)));
+        if (activeKeyRef.current === target.key) {
+          setActiveKey(updated.key);
+        }
+        setCrashDrafts((prev) => prev.filter((d) => d.path !== updated.path));
+        void refreshRecents();
+        if (folder && pathIsUnder(authorized.path, folder.path)) {
+          void refreshFolder(folder.path);
+        }
+        showToast(`已保存为 ${updated.fileName}`);
+        return updated;
+      } catch (err) {
+        showToast(`保存失败：${(err as Error)?.message ?? err}`);
+        return null;
+      }
+    },
+    [folder, refreshFolder, refreshRecents, showToast],
+  );
+
+  const openFolderPath = useCallback(
+    async (authorized: AuthorizedPath) => {
+      setFolder(authorized);
+      setFolderLoading(true);
+      try {
+        const [nodes, workspace] = await Promise.all([
+          ipc.scanFolder(authorized.path),
+          ipc.ensureFolderWorkspace(authorized.path),
+        ]);
+        setTree(nodes);
+        setSyncWorkspaceId(workspace.id);
+      } catch (err) {
+        showToast(`无法打开文件夹：${(err as Error)?.message ?? err}`);
+        setTree([]);
+      } finally {
+        setFolderLoading(false);
+      }
+    },
+    [showToast],
+  );
+
+  const openPath = useCallback(
+    async (rawPath: string, opts?: { jumpLine?: number }) => {
+      const normalized = normalizePath(rawPath);
+      const existing = tabsRef.current.find(
+        (t) => t.path !== null && normalizePath(t.path) === normalized,
+      );
+      if (existing) {
+        setActiveKey(existing.key);
+        if (opts?.jumpLine) {
+          setJumpToLine({ line: opts.jumpLine, seq: Date.now() });
+        }
+        return;
+      }
+
+      await flushActiveSave();
+      try {
+        const authorized = await ipc.authorizePath(rawPath);
+        if (authorized.isDir) {
+          await openFolderPath(authorized);
+          return;
+        }
+        const payload = await ipc.readDocument(authorized.path);
+        const extension = extensionOf(authorized.path);
+        const session: DocumentSession = {
+          key: authorized.path,
+          path: authorized.path,
+          fileName: authorized.name || baseNameOf(authorized.path),
+          extension,
+          editorKind: editorKindFor(extension),
+          content: payload.content,
+          diskSha256: payload.sha256,
+          encoding: payload.encoding,
+          eol: payload.eol,
+          sizeBytes: payload.sizeBytes,
+          isLargeFile: payload.isLargeFile,
+          isDirty: false,
+          reloadVersion: 0,
+          saveState: "clean",
+          lastSavedAt: null,
+        };
+        setMarkdownSourceMode(false);
+        setTabs((prev) => {
+          if (prev.some((t) => t.key === session.key)) return prev;
+          return [...prev, session];
+        });
+        setActiveKey(session.key);
+        setJumpToLine(
+          opts?.jumpLine ? { line: opts.jumpLine, seq: Date.now() } : null,
+        );
+        void refreshRecents();
+      } catch (err) {
+        showToast(`无法打开文件：${(err as Error)?.message ?? err}`);
+      }
+    },
+    [flushActiveSave, openFolderPath, refreshRecents, showToast],
+  );
+  const openPathRef = useRef(openPath);
+  openPathRef.current = openPath;
+
+  const handleNewUntitled = useCallback(() => {
+    const seq = untitledSeqRef.current + 1;
+    untitledSeqRef.current = seq;
+    const session = createUntitledSession(seq);
+    setTabs((prev) => [...prev, session]);
+    setActiveKey(session.key);
+    setMarkdownSourceMode(false);
+  }, []);
+
+  const handleOpenFileDialog = useCallback(async () => {
+    try {
+      const picked = await ipc.pickOpenFile();
+      if (picked) await openPath(picked.path);
+    } catch (err) {
+      showToast(`无法打开文件：${(err as Error)?.message ?? err}`);
+    }
+  }, [openPath, showToast]);
+
+  const handleOpenFolderDialog = useCallback(async () => {
+    try {
+      const picked = await ipc.pickOpenFolder();
+      if (picked) await openFolderPath(picked);
+    } catch (err) {
+      showToast(`无法打开文件夹：${(err as Error)?.message ?? err}`);
+    }
+  }, [openFolderPath, showToast]);
+
+  const handleCloseFolder = useCallback(() => {
+    setFolder(null);
+    setTree([]);
+    setSyncWorkspaceId(null);
+    if (rightPanel === "sync") setRightPanel("none");
+  }, [rightPanel]);
+
+  // Initial load: files passed on the command line (Open with), otherwise a blank tab.
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const [recent, drafts, pending] = await Promise.all([
+        ipc.listRecentFiles().catch(() => [] as RecentFile[]),
+        ipc.listCrashDrafts().catch(() => [] as CrashDraftRecord[]),
+        ipc.takePendingOpenPaths().catch(() => [] as string[]),
+      ]);
+      if (!active) return;
+      setRecentFiles(recent);
+      setCrashDrafts(drafts);
+      if (pending.length > 0) {
+        for (const path of pending) {
+          if (!active) return;
+          await openPathRef.current(path);
+        }
+        return;
+      }
+      const seq = untitledSeqRef.current + 1;
+      untitledSeqRef.current = seq;
+      setTabs([createUntitledSession(seq)]);
+      setActiveKey(`untitled:${seq}`);
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Drag & drop from Explorer / Finder: open dropped files or folders.
+  useEffect(() => {
+    if (!ipc.isDesktopRuntime) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setDragActive(true);
+        } else if (payload.type === "leave") {
+          setDragActive(false);
+        } else if (payload.type === "drop") {
+          setDragActive(false);
+          void (async () => {
+            for (const path of payload.paths) {
+              await openPathRef.current(path);
+            }
+          })();
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // OS filesystem watcher: refresh the open folder and reload clean buffers.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void ipc
+      .subscribeFsChanged((event) => {
+        const currentFolder = folderRef.current;
+        if (!currentFolder) return;
+        if (!pathIsUnder(event.rootPath, currentFolder.path)) return;
+        if (folderRefreshTimerRef.current !== null) {
+          window.clearTimeout(folderRefreshTimerRef.current);
+        }
+        folderRefreshTimerRef.current = window.setTimeout(() => {
+          void ipc.scanFolder(currentFolder.path).then(setTree).catch(() => {});
+        }, 250);
+
+        for (const relPath of event.relPaths) {
+          const abs = joinFolderPath(currentFolder.path, relPath);
+          const openTab = tabsRef.current.find(
+            (t) => t.path !== null && normalizePath(t.path) === normalizePath(abs),
+          );
+          if (!openTab || !openTab.path) continue;
+          if (openTab.isDirty) {
+            updateTab(openTab.key, (t) => ({
+              ...t,
+              saveState: "external_conflict",
+            }));
+          } else {
+            void ipc
+              .readDocument(openTab.path)
+              .then((fresh) => {
+                if (fresh.sha256 === openTab.diskSha256) return;
+                updateTab(openTab.key, (t) => ({
+                  ...t,
+                  content: fresh.content,
+                  diskSha256: fresh.sha256,
+                  encoding: fresh.encoding,
+                  eol: fresh.eol,
+                  sizeBytes: fresh.sizeBytes,
+                  reloadVersion: t.reloadVersion + 1,
+                  saveState: "clean",
+                }));
+                showToast(`已从磁盘重载外部更新：${openTab.fileName}`);
+              })
+              .catch(() => {});
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, [showToast, updateTab]);
+
+  // Flush dirty buffer on window blur.
+  useEffect(() => {
+    const onBlur = () => {
+      void flushActiveSave();
+    };
+    window.addEventListener("blur", onBlur);
+    return () => window.removeEventListener("blur", onBlur);
+  }, [flushActiveSave]);
+
+  // Global keyboard shortcuts.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === "s" && e.shiftKey) {
+        e.preventDefault();
+        const current = activeSessionRef.current;
+        if (current) void saveAsSession(current);
+      } else if (key === "s") {
+        e.preventDefault();
+        const current = activeSessionRef.current;
+        if (!current) return;
+        if (!current.path) {
+          void saveAsSession(current);
+        } else {
+          void flushActiveSave().then(() => showToast("已保存"));
+        }
+      } else if (key === "o" && e.shiftKey) {
+        e.preventDefault();
+        void handleOpenFolderDialog();
+      } else if (key === "o") {
+        e.preventDefault();
+        void handleOpenFileDialog();
+      } else if (key === "n") {
+        e.preventDefault();
+        handleNewUntitled();
+      } else if (key === "p") {
+        e.preventDefault();
+        if (folderRef.current) setSearchModal("files");
+      } else if (key === "f" && e.shiftKey) {
+        e.preventDefault();
+        if (folderRef.current) setSearchModal("content");
+      } else if (key === "/") {
+        if (activeSessionRef.current?.editorKind === "md") {
+          e.preventDefault();
+          setMarkdownSourceMode((v) => !v);
+        }
+      } else if (key === "\\") {
+        e.preventDefault();
+        setFocusMode((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    flushActiveSave,
+    handleNewUntitled,
+    handleOpenFileDialog,
+    handleOpenFolderDialog,
+    saveAsSession,
+    showToast,
+  ]);
+
+  const handleContentChange = (nextContent: string) => {
+    const current = activeSessionRef.current;
+    if (!current || current.content === nextContent) return;
+
+    const key = current.key;
+    updateTab(key, (t) => ({
+      ...t,
+      content: nextContent,
+      isDirty: true,
+      saveState:
+        t.saveState === "external_conflict" ? "external_conflict" : "dirty",
+    }));
+
+    if (!current.path) return;
+
+    if (walTimerRef.current !== null) window.clearTimeout(walTimerRef.current);
+    walTimerRef.current = window.setTimeout(() => {
+      const latest = tabsRef.current.find((t) => t.key === key);
+      if (latest && latest.path && latest.isDirty) {
+        void ipc.writeCrashDraft({
+          path: latest.path,
+          content: latest.content,
+          baseDiskSha256: latest.diskSha256,
+        });
+      }
+    }, CRASH_WAL_DEBOUNCE_MS);
+
+    if (current.saveState !== "external_conflict") {
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => {
+        const latest = tabsRef.current.find((t) => t.key === key);
+        if (latest && latest.isDirty && latest.saveState !== "external_conflict") {
+          void persistPathSession(latest);
+        }
+      }, AUTO_SAVE_DEBOUNCE_MS);
+    }
+  };
+
+  const handleCloseTab = async (key: string) => {
+    const closing = tabsRef.current.find((t) => t.key === key);
+    if (!closing) return;
+    if (closing.isDirty) {
+      if (closing.path && closing.saveState !== "external_conflict") {
+        await persistPathSession(closing);
+      } else if (!closing.path) {
+        const ok = window.confirm(
+          `「${closing.fileName}」尚未保存，关闭后将丢失内容。确定关闭吗？`,
+        );
+        if (!ok) return;
+      }
+    }
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.key === key);
+      const remaining = prev.filter((t) => t.key !== key);
+      if (activeKeyRef.current === key) {
+        const next = remaining[Math.min(idx, remaining.length - 1)] ?? null;
+        setActiveKey(next?.key ?? null);
+      }
+      return remaining;
+    });
+  };
+
+  const handleReloadFromDisk = async () => {
+    const current = activeSessionRef.current;
+    if (!current?.path) return;
+    try {
+      const fresh = await ipc.readDocument(current.path);
+      updateTab(current.key, (t) => ({
+        ...t,
+        content: fresh.content,
+        diskSha256: fresh.sha256,
+        encoding: fresh.encoding,
+        eol: fresh.eol,
+        sizeBytes: fresh.sizeBytes,
+        isDirty: false,
+        reloadVersion: t.reloadVersion + 1,
+        saveState: "clean",
+        errorMessage: undefined,
+      }));
+      showToast("已从磁盘重新加载最新内容");
+    } catch (err) {
+      showToast(`重载失败：${(err as Error)?.message ?? err}`);
+    }
+  };
+
+  const handleOutlineClick = (item: OutlineItem) => {
+    if (!activeSession) return;
+    if (activeSession.editorKind === "md" && !markdownSourceMode) {
+      setJumpToHeadingText({ text: item.label, seq: Date.now() });
+    } else if (item.line) {
+      setJumpToLine({ line: item.line, seq: Date.now() });
+    }
+  };
+
+  const handleEncodingChange = async (nextEncoding: FileEncoding) => {
+    const current = activeSessionRef.current;
+    if (!current) return;
+    const updated: DocumentSession = {
+      ...current,
+      encoding: nextEncoding,
+      isDirty: true,
+    };
+    updateTab(current.key, () => updated);
+    if (updated.path) {
+      await persistPathSession(updated, { forceOverwrite: true });
+    }
+    showToast(`已转换保存编码为 ${nextEncoding.toUpperCase()}`);
+  };
+
+  const handleEolChange = async (nextEol: FileEol) => {
+    const current = activeSessionRef.current;
+    if (!current) return;
+    const updated: DocumentSession = {
+      ...current,
+      eol: nextEol,
+      isDirty: true,
+    };
+    updateTab(current.key, () => updated);
+    if (updated.path) {
+      await persistPathSession(updated, { forceOverwrite: true });
+    }
+    showToast(`已切换换行符为 ${nextEol.toUpperCase()}`);
+  };
+
+  const handleRestoreCrashDraft = async (draft: CrashDraftRecord) => {
+    const current = activeSessionRef.current;
+    if (!current?.path) return;
+    updateTab(current.key, (t) => ({
+      ...t,
+      content: draft.content,
+      isDirty: true,
+      reloadVersion: t.reloadVersion + 1,
+      saveState: "dirty",
+    }));
+    await ipc.clearCrashDraft(draft.path);
+    setCrashDrafts((prev) => prev.filter((d) => d.path !== draft.path));
+    showToast("已恢复未落盘草稿");
+  };
+
+  const handleDiscardCrashDraft = async (draft: CrashDraftRecord) => {
+    await ipc.clearCrashDraft(draft.path);
+    setCrashDrafts((prev) => prev.filter((d) => d.path !== draft.path));
+  };
+
+  const handleRenamePath = async (relPath: string, newName: string) => {
+    const currentFolder = folderRef.current;
+    if (!currentFolder) return;
+    const oldAbs = joinFolderPath(currentFolder.path, relPath);
+    const parentRel = parentDirOf(relPath);
+    const newRel = parentRel ? `${parentRel}/${newName}` : newName;
+    const newAbs = joinFolderPath(currentFolder.path, newRel);
+    await flushActiveSave();
+    try {
+      const finalPath = await ipc.renamePath(oldAbs, newAbs);
+      const activeBefore = activeSessionRef.current;
+      let nextActiveKey: string | null = null;
+      if (activeBefore?.path && pathIsUnder(activeBefore.path, oldAbs)) {
+        nextActiveKey = replacePathPrefix(activeBefore.path, oldAbs, finalPath);
+      }
+      setTabs((prev) =>
+        prev.map((t) => {
+          if (!t.path || !pathIsUnder(t.path, oldAbs)) return t;
+          const nextPath = replacePathPrefix(t.path, oldAbs, finalPath);
+          const extension = extensionOf(nextPath);
+          return {
+            ...t,
+            key: nextPath,
+            path: nextPath,
+            fileName: baseNameOf(nextPath),
+            extension,
+            editorKind: editorKindFor(extension),
+          };
+        }),
+      );
+      if (nextActiveKey) setActiveKey(nextActiveKey);
+      await refreshFolder(currentFolder.path);
+      void refreshRecents();
+      showToast("已重命名");
+    } catch (err) {
+      showToast(`重命名失败：${(err as Error)?.message ?? err}`);
+    }
+  };
+
+  const handleTrashPath = async (relPath: string) => {
+    const currentFolder = folderRef.current;
+    if (!currentFolder) return;
+    const abs = joinFolderPath(currentFolder.path, relPath);
+    const ok = window.confirm(
+      `将「${baseNameOf(abs)}」移入系统回收站？Noteva 会先留存一份删除前快照。`,
+    );
+    if (!ok) return;
+    await flushActiveSave();
+    try {
+      await ipc.trashPath(abs);
+      setTabs((prev) => {
+        const remaining = prev.filter(
+          (t) => !(t.path && pathIsUnder(t.path, abs)),
+        );
+        if (
+          activeKeyRef.current &&
+          !remaining.some((t) => t.key === activeKeyRef.current)
+        ) {
+          setActiveKey(remaining[0]?.key ?? null);
+        }
+        return remaining;
+      });
+      await refreshFolder(currentFolder.path);
+      void refreshRecents();
+      showToast("已移入系统回收站（并留存删除前快照）");
+    } catch (err) {
+      showToast(`删除失败：${(err as Error)?.message ?? err}`);
+    }
+  };
+
+  const handleRemoveRecent = async (path: string) => {
+    await ipc.removeRecentFile(path);
+    setRecentFiles((prev) => prev.filter((r) => r.path !== path));
+  };
+
+  const activeCrashDraft = useMemo(
+    () =>
+      activeSession?.path
+        ? crashDrafts.find((d) => d.path === activeSession.path) ?? null
+        : null,
+    [activeSession, crashDrafts],
+  );
+
+  const activeLocationLabel = useMemo(() => {
+    if (activeSession?.path) {
+      const parts = activeSession.path
+        .replace(/\\/g, "/")
+        .split("/")
+        .filter(Boolean);
+      return parts.length >= 2 ? parts[parts.length - 2] : "";
+    }
+    return folder?.name ?? "";
+  }, [activeSession, folder]);
+
+  return (
+    <div className={`app-shell ${focusMode ? "focus-mode" : ""}`}>
+      {sidebarOpen && !focusMode && (
+        <>
+          <Sidebar
+            width={sidebarWidth}
+            folder={folder}
+            tree={tree}
+            recentFiles={recentFiles}
+            activePath={activeSession?.path ?? null}
+            loading={folderLoading}
+            onOpenFile={() => void handleOpenFileDialog()}
+            onOpenFolder={() => void handleOpenFolderDialog()}
+            onCloseFolder={handleCloseFolder}
+            onSelectFile={(relPath) => {
+              if (folder) void openPath(joinFolderPath(folder.path, relPath));
+            }}
+            onOpenRecent={(path) => void openPath(path)}
+            onRemoveRecent={(path) => void handleRemoveRecent(path)}
+            onRenamePath={(relPath, newName) =>
+              void handleRenamePath(relPath, newName)
+            }
+            onTrashPath={(relPath) => void handleTrashPath(relPath)}
+          />
+          <PanelResizer
+            edge="right"
+            width={sidebarWidth}
+            minWidth={PANEL_MIN.sidebar}
+            maxWidth={PANEL_MAX.sidebar}
+            onResize={setSidebarWidth}
+            onResizeEnd={(value) => persistPanelWidth("sidebar", value)}
+          />
+        </>
+      )}
+
+      <main className="main-pane">
+        <header className="top-bar">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => {
+              setFocusMode(false);
+              setSidebarOpen((v) => !v);
+            }}
+            title={sidebarOpen ? "收起侧边栏" : "展开侧边栏"}
+          >
+            <PanelLeft size={16} />
+          </button>
+
+          <TabBar
+            tabs={tabs}
+            activeKey={activeKey}
+            onSelectTab={(key) => setActiveKey(key)}
+            onCloseTab={(key) => void handleCloseTab(key)}
+          />
+
+          <div className="top-bar-actions">
+            <button
+              type="button"
+              className="icon-btn"
+              title="新建文档 (Ctrl+N)"
+              onClick={handleNewUntitled}
+            >
+              <FilePlus2 size={15} />
+            </button>
+            {folder && (
+              <button
+                type="button"
+                className="icon-btn"
+                title="文件速开与全文检索 (Ctrl+P)"
+                onClick={() => setSearchModal("files")}
+              >
+                <Search size={15} />
+              </button>
+            )}
+            <button
+              type="button"
+              className={`icon-btn ${rightPanel !== "none" ? "active" : ""}`}
+              title="侧栏：大纲 / 同步"
+              onClick={() =>
+                setRightPanel((prev) => (prev === "none" ? "outline" : "none"))
+              }
+            >
+              <PanelRight size={15} />
+            </button>
+          </div>
+        </header>
+
+        <div className="stage-with-right">
+          <section className="workspace-stage">
+            {activeSession ? (
+              <>
+                {!activeSession.path && activeSession.content.length === 0 && (
+                  <div className="start-hint">
+                    <div className="start-hint-card">
+                      <div className="start-hint-title">
+                        打开已有的 Markdown 文档
+                      </div>
+                      <p>
+                        直接预览与编辑电脑里的 .md 文件；也可以把文件或文件夹拖进窗口，或按
+                        Ctrl+O。
+                      </p>
+                      <div className="start-hint-actions">
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => void handleOpenFileDialog()}
+                        >
+                          打开文件…
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenFolderDialog()}
+                        >
+                          打开文件夹…
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <EditorHost
+                session={activeSession}
+                markdownSourceMode={markdownSourceMode}
+                typewriterMode={typewriterMode}
+                pendingCrashDraft={activeCrashDraft}
+                jumpToLine={jumpToLine}
+                jumpToHeadingText={jumpToHeadingText}
+                onContentChange={handleContentChange}
+                onReloadFromDisk={() => void handleReloadFromDisk()}
+                onForceSaveOverwrite={() =>
+                  activeSession.path
+                    ? void persistPathSession(activeSession, {
+                        forceOverwrite: true,
+                      })
+                    : void saveAsSession(activeSession)
+                }
+                onRestoreCrashDraft={(d) => void handleRestoreCrashDraft(d)}
+                onDiscardCrashDraft={(d) => void handleDiscardCrashDraft(d)}
+                />
+              </>
+            ) : (
+              <div className="welcome-empty">
+                <div className="welcome-mark">
+                  <LogoMark size={60} />
+                </div>
+                <h1>Noteva</h1>
+                <p>
+                  像编辑器一样直接打开、编辑与保存任意文本文件。Markdown
+                  文档自动进入所见即所得预览，其余格式保持源码编辑。
+                </p>
+                <div className="welcome-actions">
+                  <button
+                    type="button"
+                    className="welcome-cta"
+                    onClick={handleNewUntitled}
+                  >
+                    <span>新建文档</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="welcome-secondary"
+                    onClick={() => void handleOpenFileDialog()}
+                  >
+                    <span>打开文件…</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="welcome-secondary"
+                    onClick={() => void handleOpenFolderDialog()}
+                  >
+                    <span>打开文件夹…</span>
+                  </button>
+                </div>
+                <span className="welcome-footnote">
+                  不选目录也能直接用 · 保存时才选择位置 · 默认零联网
+                </span>
+              </div>
+            )}
+          </section>
+
+          {rightPanel !== "none" && !focusMode && (
+            <>
+              <PanelResizer
+                edge="left"
+                width={rightWidth}
+                minWidth={PANEL_MIN.right}
+                maxWidth={PANEL_MAX.right}
+                onResize={setRightWidth}
+                onResizeEnd={(value) => persistPanelWidth("right", value)}
+              />
+              <aside
+                className="right-drawer"
+                style={{
+                  width: rightWidth,
+                  minWidth: rightWidth,
+                  flex: "0 0 auto",
+                }}
+              >
+                <div className="drawer-tabs" role="tablist">
+                  {(
+                    [
+                      { id: "outline", label: "大纲" },
+                      ...(folder ? [{ id: "sync", label: "同步" }] : []),
+                    ] as Array<{ id: RightPanelTab; label: string }>
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={rightPanel === tab.id}
+                      className={rightPanel === tab.id ? "active" : ""}
+                      onClick={() => setRightPanel(tab.id)}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="icon-btn tiny drawer-close"
+                    title="收起侧栏"
+                    onClick={() => setRightPanel("none")}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+
+                {rightPanel === "outline" &&
+                  (activeSession ? (
+                    <OutlinePanel
+                      fileType={activeSession.extension || "txt"}
+                      items={outlineItems}
+                      onSelectItem={handleOutlineClick}
+                    />
+                  ) : (
+                    <div className="right-panel-body">
+                      <div className="panel-empty">请先打开一篇文档以查看大纲</div>
+                    </div>
+                  ))}
+                {rightPanel === "sync" &&
+                  (folder && syncWorkspaceId ? (
+                    <SyncDrawer
+                      workspaceId={syncWorkspaceId}
+                      rootPath={folder.path}
+                      onSyncCompleted={async () => {
+                        await refreshFolder(folder.path);
+                        await refreshRecents();
+                        if (activeSessionRef.current?.path) {
+                          await handleReloadFromDisk();
+                        }
+                        showToast("GitHub 私有仓库同步完成");
+                      }}
+                      onSyncModeChanged={() => {}}
+                    />
+                  ) : (
+                    <div className="right-panel-body">
+                      <div className="panel-empty">
+                        打开一个文件夹后即可为它配置可选的 GitHub 私有同步
+                      </div>
+                    </div>
+                  ))}
+              </aside>
+            </>
+          )}
+        </div>
+
+        <StatusBar
+          session={activeSession}
+          markdownSourceMode={markdownSourceMode}
+          theme={theme}
+          focusMode={focusMode}
+          typewriterMode={typewriterMode}
+          toast={toast}
+          rootLabel={activeLocationLabel}
+          onToggleMarkdownSourceMode={() => setMarkdownSourceMode((v) => !v)}
+          onSaveAs={() => {
+            const current = activeSessionRef.current;
+            if (current) void saveAsSession(current);
+          }}
+          onCycleEncoding={(next) => void handleEncodingChange(next)}
+          onToggleEol={(next) => void handleEolChange(next)}
+          onCycleTheme={() =>
+            setTheme(
+              (prev) =>
+                THEME_CYCLE[(THEME_CYCLE.indexOf(prev) + 1) % THEME_CYCLE.length],
+            )
+          }
+          onToggleFocusMode={() => setFocusMode((v) => !v)}
+          onToggleTypewriterMode={() => setTypewriterMode((v) => !v)}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
+          onCopyRichText={() => {
+            if (!activeSession) return;
+            void copyAsRichText(activeSession).then(() =>
+              showToast("已复制为富文本"),
+            );
+          }}
+          onExportHtml={() => {
+            if (!activeSession) return;
+            downloadStandaloneHtml(activeSession);
+            showToast("已导出 HTML");
+          }}
+          onPrint={() => printDocumentAsPdf()}
+        />
+      </main>
+
+      {dragActive && (
+        <div className="drop-overlay">
+          <div className="drop-overlay-box">松开以打开文件或文件夹</div>
+        </div>
+      )}
+
+      {searchModal !== "closed" && (
+        <SearchModal
+          mode={searchModal}
+          folder={folder}
+          tree={tree}
+          onClose={() => setSearchModal("closed")}
+          onSwitchMode={(m) => setSearchModal(m)}
+          onSelectFile={(relPath, line) => {
+            if (!folder) return;
+            void openPath(joinFolderPath(folder.path, relPath), {
+              jumpLine: line,
+            });
+          }}
+        />
+      )}
+
+      {shortcutsOpen && (
+        <ShortcutsModal onClose={() => setShortcutsOpen(false)} />
+      )}
+    </div>
+  );
+}

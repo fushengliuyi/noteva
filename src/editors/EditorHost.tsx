@@ -1,0 +1,116 @@
+import { AlertTriangle, RotateCcw } from "lucide-react";
+import { EditorErrorBoundary } from "../components/EditorErrorBoundary";
+import { languageFor } from "../core/fileKind";
+import type { CrashDraftRecord, DocumentSession } from "../types/document";
+import { CodeTextEditor } from "./CodeTextEditor";
+import { MarkdownEditor } from "./MarkdownEditor";
+
+interface EditorHostProps {
+  session: DocumentSession;
+  markdownSourceMode: boolean;
+  typewriterMode: boolean;
+  pendingCrashDraft: CrashDraftRecord | null;
+  jumpToLine: { line: number; seq: number } | null;
+  jumpToHeadingText: { text: string; seq: number } | null;
+  onContentChange: (content: string) => void;
+  onReloadFromDisk: () => void;
+  onForceSaveOverwrite: () => void;
+  onRestoreCrashDraft: (draft: CrashDraftRecord) => void;
+  onDiscardCrashDraft: (draft: CrashDraftRecord) => void;
+}
+
+export function EditorHost({
+  session,
+  markdownSourceMode,
+  typewriterMode,
+  pendingCrashDraft,
+  jumpToLine,
+  jumpToHeadingText,
+  onContentChange,
+  onReloadFromDisk,
+  onForceSaveOverwrite,
+  onRestoreCrashDraft,
+  onDiscardCrashDraft,
+}: EditorHostProps) {
+  const docKey = `${session.key}::v${session.reloadVersion}::${markdownSourceMode ? "src" : "rich"}`;
+  const readOnly = session.isLargeFile;
+  const showWysiwyg =
+    session.editorKind === "md" && !markdownSourceMode && !readOnly;
+
+  return (
+    <div className="editor-host">
+      {pendingCrashDraft && (
+        <div className="editor-banner info">
+          <RotateCcw size={15} />
+          <span>检测到上次异常退出前的未保存更改，是否恢复？</span>
+          <div className="editor-banner-actions">
+            <button type="button" onClick={() => onDiscardCrashDraft(pendingCrashDraft)}>
+              忽略
+            </button>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => onRestoreCrashDraft(pendingCrashDraft)}
+            >
+              恢复
+            </button>
+          </div>
+        </div>
+      )}
+
+      {session.saveState === "external_conflict" && (
+        <div className="editor-banner warning">
+          <AlertTriangle size={15} />
+          <span>该文件已被外部程序修改，已暂停自动保存以避免覆盖。</span>
+          <div className="editor-banner-actions">
+            <button type="button" onClick={onReloadFromDisk}>
+              放弃修改并重载
+            </button>
+            <button
+              type="button"
+              className="primary"
+              onClick={onForceSaveOverwrite}
+            >
+              保留当前并覆盖
+            </button>
+          </div>
+        </div>
+      )}
+
+      {session.isLargeFile && (
+        <div className="editor-banner info">
+          <AlertTriangle size={15} />
+          <span>文件超过 5MB，已切换为只读保护模式。</span>
+        </div>
+      )}
+
+      <div className="editor-canvas">
+        <EditorErrorBoundary resetKey={docKey}>
+          {showWysiwyg ? (
+            <MarkdownEditor
+              key={docKey}
+              docKey={docKey}
+              docPath={session.path}
+              initialContent={session.content}
+              readOnly={readOnly}
+              typewriterMode={typewriterMode}
+              jumpToHeadingText={jumpToHeadingText}
+              onChange={onContentChange}
+            />
+          ) : (
+            <CodeTextEditor
+              key={docKey}
+              docKey={docKey}
+              editorKind={session.editorKind === "md" ? "text" : session.editorKind}
+              language={languageFor(session.extension)}
+              initialContent={session.content}
+              readOnly={readOnly}
+              jumpToLine={jumpToLine}
+              onChange={onContentChange}
+            />
+          )}
+        </EditorErrorBoundary>
+      </div>
+    </div>
+  );
+}

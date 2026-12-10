@@ -1,0 +1,43 @@
+[package]
+name = "noteva"
+version = "0.1.0"
+description = "Local-first Feishu-style WYSIWYG Markdown & lightweight SQL/Python document editor"
+authors = ["Noteva Contributors"]
+edition = "2021"
+
+[lib]
+name = "noteva_lib"
+# Desktop-only build: rlib is enough for the Tauri binary.
+# (cdylib/staticlib are only needed for Tauri mobile targets and MinGW's PE
+# export-ordinal limit rejects the cdylib link of this dependency tree.)
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+# Production/standalone builds must enable this so Tauri serves the embedded
+# frontend assets over the custom protocol instead of the `devUrl` dev server.
+# `tauri build` enables it automatically; plain cargo builds pass
+# `--features custom-protocol`.
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+sha1 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+encoding_rs = "0.8"
+trash = "5"
+thiserror = "2"
+notify = "7"
+zstd = "0.13"
+keyring = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

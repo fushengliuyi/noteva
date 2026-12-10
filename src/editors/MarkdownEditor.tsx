@@ -1,0 +1,1239 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { EditorContent, useEditor } from "@tiptap/react";
+import { TextSelection } from "@tiptap/pm/state";
+import type { EditorView } from "@tiptap/pm/view";
+import StarterKit from "@tiptap/starter-kit";
+import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
+import Placeholder from "@tiptap/extension-placeholder";
+import TaskList from "@tiptap/extension-task-list";
+import TaskItem from "@tiptap/extension-task-item";
+import Link from "@tiptap/extension-link";
+import Highlight from "@tiptap/extension-highlight";
+import Image from "@tiptap/extension-image";
+import Table from "@tiptap/extension-table";
+import TableRow from "@tiptap/extension-table-row";
+import TableHeader from "@tiptap/extension-table-header";
+import TableCell from "@tiptap/extension-table-cell";
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  AlertTriangle,
+  Bold,
+  CheckCircle2,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Code,
+  Code2,
+  Columns,
+  FileSpreadsheet,
+  Heading1,
+  Heading2,
+  Heading3,
+  Highlighter,
+  Info,
+  Italic,
+  Lightbulb,
+  Link2,
+  List,
+  ListOrdered,
+  Minus,
+  OctagonAlert,
+  Quote,
+  Rows,
+  Strikethrough,
+  Table as TableIcon,
+  Trash2,
+} from "lucide-react";
+import {
+  combineFrontmatter,
+  extractFrontmatter,
+  markdownToHtml,
+  tiptapJsonToMarkdown,
+} from "../core/markdownCodec";
+import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
+import { CalloutBlockquote } from "./extensions/Callout";
+import { CODE_LANGUAGES, mdLowlight } from "./extensions/lowlight";
+
+interface MarkdownEditorProps {
+  /** Absolute path of the document, used to place pasted images beside it. */
+  docPath?: string | null;
+  docKey: string;
+  initialContent: string;
+  readOnly?: boolean;
+  typewriterMode?: boolean;
+  jumpToHeadingText?: { text: string; seq: number } | null;
+  onChange: (markdown: string) => void;
+}
+
+interface SlashCommandItem {
+  id: string;
+  label: string;
+  hint: string;
+  keywords: string;
+  icon: typeof Heading1;
+  run: () => void;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result ?? "");
+      const idx = result.indexOf(",");
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+const ALIGN_VALUES = new Set(["left", "center", "right"]);
+
+/**
+ * TipTap table cells with a GFM-aware `textAlign` attribute.
+ * Parses `data-align` (set by markdownCodec from `<th align="...">`) and renders
+ * the alignment back as an inline style so the toolbar and serializer agree.
+ */
+const NotevaTableCell = TableCell.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      textAlign: {
+        default: null,
+        parseHTML: (element: HTMLElement) => {
+          const raw = (
+            element.getAttribute("data-align") ??
+            element.style?.textAlign ??
+            ""
+          )
+            .trim()
+            .toLowerCase();
+          return ALIGN_VALUES.has(raw) ? raw : null;
+        },
+        renderHTML: (attributes: Record<string, unknown>) => {
+          const value = String(attributes.textAlign ?? "");
+          if (!ALIGN_VALUES.has(value)) return {};
+          return { "data-align": value, style: `text-align: ${value}` };
+        },
+      },
+    };
+  },
+});
+
+const NotevaTableHeader = TableHeader.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      textAlign: {
+        default: null,
+        parseHTML: (element: HTMLElement) => {
+          const raw = (
+            element.getAttribute("data-align") ??
+            element.style?.textAlign ??
+            ""
+          )
+            .trim()
+            .toLowerCase();
+          return ALIGN_VALUES.has(raw) ? raw : null;
+        },
+        renderHTML: (attributes: Record<string, unknown>) => {
+          const value = String(attributes.textAlign ?? "");
+          if (!ALIGN_VALUES.has(value)) return {};
+          return { "data-align": value, style: `text-align: ${value}` };
+        },
+      },
+    };
+  },
+});
+
+const TABLE_SIZE_RE = /(\d{1,2})\s*[x×*]\s*(\d{1,2})/i;
+
+/**
+ * Slash trigger: `/` at the start of a block or after whitespace, followed only by
+ * letters/digits/CJK and an optional table size token (`/table 4x5`).
+ * Deliberately narrow so ordinary prose like “1 / 2” or “a / b 讨论” never opens the menu.
+ */
+const SLASH_TRIGGER_RE = /(?:^|\s)\/((?:[a-zA-Z0-9一-龥]*)(?:\s*\d+\s*[x×*]\s*\d+)?)$/;
+
+/**
+ * Insert an empty paragraph after the block the caret sits in and move the caret into it.
+ * Used to escape a trailing code block / table so Enter never feels “stuck”.
+ */
+function insertParagraphAfterBlock(view: EditorView, depth: number): boolean {
+  const { state } = view;
+  const { $from } = state.selection;
+  const paragraph = state.schema.nodes.paragraph;
+  if (!paragraph) return false;
+  const insertPos = $from.after(depth);
+  try {
+    const tr = state.tr.insert(insertPos, paragraph.create());
+    const near = TextSelection.near(
+      tr.doc.resolve(Math.min(insertPos + 1, tr.doc.content.size)),
+    );
+    tr.setSelection(near);
+    view.dispatch(tr.scrollIntoView());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const RECENT_SLASH_KEY = "noteva-recent-slash";
+
+function loadRecentSlash(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_SLASH_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string").slice(0, 5)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function matchesFuzzy(haystack: string, query: string): boolean {
+  if (!query) return true;
+  const hay = haystack.toLowerCase();
+  const needle = query.toLowerCase();
+  if (hay.includes(needle)) return true;
+  let cursor = 0;
+  for (const ch of hay) {
+    if (ch === needle[cursor]) cursor += 1;
+    if (cursor >= needle.length) return true;
+  }
+  return needle.length === 0;
+}
+
+function parseTableSize(query: string): { rows: number; cols: number } {
+  const match = query.match(TABLE_SIZE_RE);
+  if (!match) return { rows: 3, cols: 3 };
+  const clamp = (n: number) => Math.min(Math.max(n, 1), 12);
+  return { rows: clamp(Number(match[1])), cols: clamp(Number(match[2])) };
+}
+
+export function MarkdownEditor({
+  docPath,
+  docKey,
+  initialContent,
+  readOnly = false,
+  typewriterMode = false,
+  jumpToHeadingText,
+  onChange,
+}: MarkdownEditorProps) {
+  const initialSplit = useMemo(
+    () => extractFrontmatter(initialContent),
+    // Only recompute split when switching documents
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [docKey],
+  );
+
+  const [frontmatter, setFrontmatter] = useState<string | null>(
+    initialSplit.frontmatter,
+  );
+  const [fmExpanded, setFmExpanded] = useState(false);
+  const [inTable, setInTable] = useState(false);
+  const [inCodeBlock, setInCodeBlock] = useState(false);
+  const [codeLanguage, setCodeLanguage] = useState<string>("");
+  const [linkInputOpen, setLinkInputOpen] = useState(false);
+  const [linkUrl, setLinkUrl] = useState("");
+  const [bubbleState, setBubbleState] = useState<{
+    visible: boolean;
+    top: number;
+    left: number;
+  }>({ visible: false, top: 0, left: 0 });
+  const [recentSlash, setRecentSlash] = useState<string[]>(loadRecentSlash);
+
+  const frontmatterRef = useRef<string | null>(initialSplit.frontmatter);
+  frontmatterRef.current = frontmatter;
+  const isComposingRef = useRef(false);
+  const loadedDocKeyRef = useRef<string>(docKey);
+  const editorRef = useRef<ReturnType<typeof useEditor>>(null);
+  const docPathRef = useRef<string | null>(docPath ?? null);
+  docPathRef.current = docPath ?? null;
+  const scrollWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const [slashState, setSlashState] = useState<{
+    open: boolean;
+    query: string;
+    top: number;
+    left: number;
+    selectedIndex: number;
+  }>({
+    open: false,
+    query: "",
+    top: 0,
+    left: 0,
+    selectedIndex: 0,
+  });
+
+  const emitMarkdown = (instance: NonNullable<ReturnType<typeof useEditor>>) => {
+    const bodyMd = tiptapJsonToMarkdown(instance.getJSON());
+    onChange(combineFrontmatter(frontmatterRef.current, bodyMd));
+  };
+
+  /**
+   * Defer propagating content to React until ProseMirror finishes its update cycle.
+   * Calling setState synchronously from onUpdate makes React flush inside a lifecycle
+   * (the `flushSync was called from inside a lifecycle method` warning) and can drop
+   * keystrokes such as Enter on slower machines.
+   */
+  const emitRef = useRef(emitMarkdown);
+  emitRef.current = emitMarkdown;
+  const flushPendingEmit = () => {
+    const instance = editorRef.current;
+    if (instance) emitRef.current(instance);
+  };
+
+  const editor = useEditor({
+    extensions: [
+      StarterKit.configure({
+        heading: { levels: [1, 2, 3, 4, 5, 6] },
+        // Callout-aware blockquote replaces the default starter-kit blockquote.
+        blockquote: false,
+        // Syntax-highlighted code blocks replace the plain starter-kit code block.
+        codeBlock: false,
+      }),
+      CodeBlockLowlight.configure({
+        lowlight: mdLowlight,
+        defaultLanguage: null,
+        HTMLAttributes: { class: "noteva-code-block" },
+      }),
+      CalloutBlockquote,
+      Placeholder.configure({
+        placeholder:
+          "开始输入，或按 Ctrl+O / 拖入 .md 文件打开预览；键入 / 插入标题、表格、代码块...",
+      }),
+      TaskList,
+      TaskItem.configure({ nested: true }),
+      Highlight,
+      Image.configure({
+        allowBase64: true,
+        HTMLAttributes: { class: "noteva-inline-img" },
+      }),
+      Table.configure({ resizable: true }),
+      TableRow,
+      NotevaTableHeader,
+      NotevaTableCell,
+      Link.configure({
+        openOnClick: false,
+        autolink: true,
+        HTMLAttributes: { rel: "noopener noreferrer nofollow" },
+      }),
+    ],
+    content: markdownToHtml(initialSplit.body),
+    editable: !readOnly,
+    editorProps: {
+      attributes: {
+        class: "noteva-prose",
+        spellcheck: "false",
+      },
+      handleDOMEvents: {
+        compositionstart: () => {
+          isComposingRef.current = true;
+          return false;
+        },
+        compositionend: () => {
+          isComposingRef.current = false;
+          queueMicrotask(flushPendingEmit);
+          return false;
+        },
+      },
+      handleKeyDown: (view, event) => {
+        // Let the IME own Enter/arrow keys while composing; never intercept them.
+        if (event.isComposing || event.keyCode === 229) return false;
+
+        const { state } = view;
+        const { $from, empty } = state.selection;
+        if (!empty) return false;
+
+        const isMod = event.ctrlKey || event.metaKey;
+        const inCodeBlock = $from.parent.type.name === "codeBlock";
+        const parentAbove =
+          $from.depth >= 1 ? $from.node($from.depth - 1).type.name : "";
+        const inTable =
+          $from.parent.type.name === "paragraph" &&
+          (parentAbove === "tableCell" || parentAbove === "tableHeader");
+
+        // Locate the nearest enclosing table so we can insert after the whole table,
+        // not after the paragraph inside the cell.
+        let tableDepth = -1;
+        let quoteDepth = -1;
+        for (let d = $from.depth; d >= 0; d--) {
+          const name = $from.node(d).type.name;
+          if (name === "table" && tableDepth < 0) tableDepth = d;
+          if (name === "blockquote" && quoteDepth < 0) quoteDepth = d;
+        }
+
+        // Ctrl/Cmd+Enter inside a code block, table or callout always escapes to a paragraph below.
+        if (
+          isMod &&
+          event.key === "Enter" &&
+          (inCodeBlock || tableDepth >= 0 || quoteDepth >= 0)
+        ) {
+          const depth = inCodeBlock
+            ? $from.depth
+            : tableDepth >= 0
+              ? tableDepth
+              : quoteDepth;
+          if (insertParagraphAfterBlock(view, depth)) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        }
+
+        if (event.key !== "Enter" || event.shiftKey || isMod) return false;
+
+        // Plain Enter at the end of a *trailing* code block/table escapes instead of
+        // trapping the caret inside the block (this is why “Enter” could look broken).
+        const atBlockEnd = $from.parentOffset === $from.parent.content.size;
+        if (inCodeBlock) {
+          const isLastTopBlock = $from.index(0) === state.doc.childCount - 1;
+          if (atBlockEnd && isLastTopBlock) {
+            if (insertParagraphAfterBlock(view, $from.depth)) {
+              event.preventDefault();
+              return true;
+            }
+          }
+          return false;
+        }
+
+        if (inTable && atBlockEnd && tableDepth >= 0) {
+          const tableIndex =
+            tableDepth === 0 ? 0 : $from.index(tableDepth - 1);
+          const isLastTopBlock = tableIndex === state.doc.childCount - 1;
+          if (!isLastTopBlock) return false;
+
+          // Only when the caret is in the very last cell of the last row.
+          const tableNode = $from.node(tableDepth);
+          let rowIndex = -1;
+          let cellIndex = -1;
+          for (let d = tableDepth + 1; d <= $from.depth; d++) {
+            const name = $from.node(d).type.name;
+            if (name === "tableRow") rowIndex = $from.index(d - 1);
+            if (name === "tableCell" || name === "tableHeader") {
+              cellIndex = $from.index(d - 1);
+            }
+          }
+          const lastRow = tableNode.childCount - 1;
+          const lastCell = lastRow >= 0 ? tableNode.child(lastRow).childCount - 1 : -1;
+          if (rowIndex === lastRow && cellIndex === lastCell) {
+            if (insertParagraphAfterBlock(view, tableDepth)) {
+              event.preventDefault();
+              return true;
+            }
+          }
+        }
+        return false;
+      },
+      handlePaste: (_view, event) => {
+        const inst = editorRef.current;
+        if (!inst || readOnly) return false;
+
+        // 1. Archive pasted screenshot / image to local assets/ folder.
+        const files = Array.from(event.clipboardData?.files ?? []);
+        const imageFile = files.find((f) => f.type.startsWith("image/"));
+        if (imageFile) {
+          event.preventDefault();
+          void (async () => {
+            const b64 = await fileToBase64(imageFile);
+            let src: string;
+            const targetPath = docPathRef.current;
+            if (targetPath) {
+              const saved = await ipc.saveImageAssetForPath({
+                docPath: targetPath,
+                originalName: imageFile.name || "clipboard.png",
+                base64Data: b64,
+              });
+              src = ipc.isDesktopRuntime
+                ? resolveLocalImageUrl(saved.absolutePath)
+                : saved.markdownPath;
+            } else {
+              // Unsaved buffer: keep the image inline until the document gets a location.
+              src = `data:${imageFile.type || "image/png"};base64,${b64}`;
+            }
+            inst
+              .chain()
+              .focus()
+              .setImage({ src, alt: imageFile.name || "image" })
+              .run();
+          })();
+          return true;
+        }
+
+        // 2. Smart URL paste: wrap selected text as hyperlink.
+        const plain = event.clipboardData?.getData("text/plain")?.trim() ?? "";
+        const { from, to } = inst.state.selection;
+        if (from !== to && /^https?:\/\/\S+$/i.test(plain)) {
+          event.preventDefault();
+          inst.chain().focus().setLink({ href: plain }).run();
+          return true;
+        }
+
+        return false;
+      },
+    },
+    onSelectionUpdate: ({ editor: instance }) => {
+      setInTable(instance.isActive("table"));
+      const codeActive = instance.isActive("codeBlock");
+      setInCodeBlock(codeActive);
+      if (codeActive) {
+        setCodeLanguage(String(instance.getAttributes("codeBlock").language ?? ""));
+      }
+      setLinkInputOpen(false);
+
+      const { selection } = instance.state;
+      if (selection.empty || !instance.isEditable) {
+        setBubbleState((prev) =>
+          prev.visible ? { ...prev, visible: false } : prev,
+        );
+        return;
+      }
+
+      try {
+        const start = instance.view.coordsAtPos(selection.from);
+        const end = instance.view.coordsAtPos(selection.to);
+        const top = Math.max(8, Math.min(start.top, end.top) - 46);
+        const center = (start.left + end.right) / 2;
+        setBubbleState({
+          visible: true,
+          top,
+          left: Math.max(12, Math.min(center - 130, window.innerWidth - 280)),
+        });
+      } catch {
+        setBubbleState((prev) =>
+          prev.visible ? { ...prev, visible: false } : prev,
+        );
+      }
+    },
+    onBlur: () => {
+      // A lost focus can leave an IME composition flag stuck; recover so typing
+      // continues to propagate to autosave.
+      if (isComposingRef.current) {
+        isComposingRef.current = false;
+        queueMicrotask(flushPendingEmit);
+      }
+      setBubbleState((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+    },
+    onUpdate: ({ editor: instance }) => {
+      if (isComposingRef.current) return;
+      // Defer to the next microtask so React never flushes inside ProseMirror's update.
+      queueMicrotask(() => emitRef.current(instance));
+
+      const { selection } = instance.state;
+      const { $from, empty } = selection;
+      if (!empty || $from.parent.type.name !== "paragraph") {
+        setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
+        return;
+      }
+
+      const textBefore = $from.parent.textBetween(
+        0,
+        $from.parentOffset,
+        undefined,
+        "￼",
+      );
+      // Narrow trigger: `/` + letters/digits/CJK, optional table size token only.
+      const match = textBefore.match(SLASH_TRIGGER_RE);
+      if (match) {
+        const coords = instance.view.coordsAtPos($from.pos);
+        setSlashState({
+          open: true,
+          query: match[1].toLowerCase(),
+          top: Math.min(coords.bottom + 6, window.innerHeight - 320),
+          left: Math.min(coords.left, window.innerWidth - 260),
+          selectedIndex: 0,
+        });
+      } else {
+        setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
+      }
+    },
+  });
+
+  editorRef.current = editor;
+
+  // Dev-only hook so automated browser E2E can drive the rich-text engine deterministically.
+  useEffect(() => {
+    if (import.meta.env.DEV && editor) {
+      (window as unknown as { __notevaEditor?: unknown }).__notevaEditor = editor;
+    }
+    return () => {
+      if (import.meta.env.DEV) {
+        delete (window as unknown as { __notevaEditor?: unknown }).__notevaEditor;
+      }
+    };
+  }, [editor]);
+
+  useEffect(() => {
+    if (!editor) return;
+    if (loadedDocKeyRef.current === docKey) return;
+    loadedDocKeyRef.current = docKey;
+    const split = extractFrontmatter(initialContent);
+    setFrontmatter(split.frontmatter);
+    frontmatterRef.current = split.frontmatter;
+    setFmExpanded(false);
+    editor.setEditable(!readOnly);
+    editor.commands.setContent(markdownToHtml(split.body), false);
+    setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
+  }, [docKey, initialContent, readOnly, editor]);
+
+  // Smooth jump to heading when user clicks an item in the Outline drawer.
+  useEffect(() => {
+    if (!jumpToHeadingText || !scrollWrapRef.current) return;
+    const headings = Array.from(
+      scrollWrapRef.current.querySelectorAll("h1, h2, h3, h4, h5, h6"),
+    );
+    const target = headings.find(
+      (el) => el.textContent?.trim() === jumpToHeadingText.text.trim(),
+    );
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [jumpToHeadingText]);
+
+  /**
+   * Apply a GFM column alignment to every cell in the current table column.
+   * GFM stores alignment per column (delimiter row), so aligning a single cell
+   * would otherwise be lost on save.
+   */
+  const setColumnAlign = (align: "left" | "center" | "right") => {
+    if (!editor) return;
+    const { state } = editor;
+    const { $from } = state.selection;
+
+    let cellDepth = -1;
+    let tableDepth = -1;
+    for (let depth = $from.depth; depth >= 0; depth--) {
+      const name = $from.node(depth).type.name;
+      if (
+        cellDepth < 0 &&
+        (name === "tableCell" || name === "tableHeader")
+      ) {
+        cellDepth = depth;
+      }
+      if (name === "table") {
+        tableDepth = depth;
+        break;
+      }
+    }
+    if (cellDepth < 0 || tableDepth < 0) return;
+
+    const colIndex = $from.index(cellDepth);
+    const tablePos = $from.before(tableDepth);
+    const tableNode = $from.node(tableDepth);
+    const nextTextAlign = align === "left" ? null : align;
+
+    let tr = state.tr;
+    let changed = false;
+    tableNode.forEach((row, rowOffset) => {
+      const rowPos = tablePos + 1 + rowOffset;
+      row.forEach((cell, cellOffset) => {
+        if (cellOffset !== colIndex) return;
+        if (cell.type.name !== "tableCell" && cell.type.name !== "tableHeader") {
+          return;
+        }
+        if ((cell.attrs.textAlign ?? null) === nextTextAlign) return;
+        const cellPos = rowPos + 1 + cellOffset;
+        tr = tr.setNodeMarkup(cellPos, undefined, {
+          ...cell.attrs,
+          textAlign: nextTextAlign,
+        });
+        changed = true;
+      });
+    });
+    if (changed) {
+      editor.view.dispatch(tr);
+      editor.view.focus();
+    }
+  };
+
+  const markSlashUsed = (id: string) => {
+    setRecentSlash((prev) => {
+      const next = [id, ...prev.filter((x) => x !== id)].slice(0, 5);
+      try {
+        localStorage.setItem(RECENT_SLASH_KEY, JSON.stringify(next));
+      } catch {
+        // localStorage may be unavailable; recency stays in-memory.
+      }
+      return next;
+    });
+  };
+
+  const runSlashCommand = (cmd: SlashCommandItem) => {
+    markSlashUsed(cmd.id);
+    cmd.run();
+  };
+
+  const slashCommands = useMemo<SlashCommandItem[]>(() => {
+    if (!editor) return [];
+    const deleteTrigger = () => {
+      const { $from } = editor.state.selection;
+      const textBefore = $from.parent.textBetween(
+        0,
+        $from.parentOffset,
+        undefined,
+        "￼",
+      );
+      const match = textBefore.match(/\/([a-zA-Z0-9一-龥\s×*]*)$/);
+      if (match) {
+        const from = $from.pos - match[0].length;
+        editor.chain().focus().deleteRange({ from, to: $from.pos }).run();
+      } else if (textBefore.endsWith("/")) {
+        editor
+          .chain()
+          .focus()
+          .deleteRange({ from: $from.pos - 1, to: $from.pos })
+          .run();
+      }
+    };
+    const wrap = (action: () => void) => () => {
+      deleteTrigger();
+      action();
+      setSlashState((prev) => ({ ...prev, open: false }));
+    };
+
+    return [
+      {
+        id: "h1",
+        label: "一级标题",
+        hint: "H1",
+        keywords: "h1 heading title 标题 一级",
+        icon: Heading1,
+        run: wrap(() => editor.chain().focus().toggleHeading({ level: 1 }).run()),
+      },
+      {
+        id: "h2",
+        label: "二级标题",
+        hint: "H2",
+        keywords: "h2 heading title 标题 二级",
+        icon: Heading2,
+        run: wrap(() => editor.chain().focus().toggleHeading({ level: 2 }).run()),
+      },
+      {
+        id: "h3",
+        label: "三级标题",
+        hint: "H3",
+        keywords: "h3 heading title 标题 三级",
+        icon: Heading3,
+        run: wrap(() => editor.chain().focus().toggleHeading({ level: 3 }).run()),
+      },
+      {
+        id: "table",
+        label: "可视化表格",
+        hint: (() => {
+          const size = parseTableSize(slashState.query);
+          return `${size.rows}×${size.cols}`;
+        })(),
+        keywords: "table grid sheet 表格 行列",
+        icon: TableIcon,
+        run: wrap(() => {
+          const size = parseTableSize(slashState.query);
+          editor
+            .chain()
+            .focus()
+            .insertTable({
+              rows: size.rows,
+              cols: size.cols,
+              withHeaderRow: true,
+            })
+            .run();
+        }),
+      },
+      {
+        id: "bullet",
+        label: "无序列表",
+        hint: "List",
+        keywords: "ul bullet list 列表 无序",
+        icon: List,
+        run: wrap(() => editor.chain().focus().toggleBulletList().run()),
+      },
+      {
+        id: "ordered",
+        label: "有序列表",
+        hint: "1. 2.",
+        keywords: "ol ordered number list 有序 编号",
+        icon: ListOrdered,
+        run: wrap(() => editor.chain().focus().toggleOrderedList().run()),
+      },
+      {
+        id: "todo",
+        label: "待办清单",
+        hint: "Todo",
+        keywords: "todo task check 待办 清单",
+        icon: CheckSquare,
+        run: wrap(() => editor.chain().focus().toggleTaskList().run()),
+      },
+      {
+        id: "quote",
+        label: "引用块",
+        hint: "Quote",
+        keywords: "quote blockquote 引用",
+        icon: Quote,
+        run: wrap(() => editor.chain().focus().toggleBlockquote().run()),
+      },
+      {
+        id: "callout-info",
+        label: "提示块",
+        hint: "Info",
+        keywords: "callout info note 提示 信息 高亮块",
+        icon: Info,
+        run: wrap(() => editor.chain().focus().setCallout("info").run()),
+      },
+      {
+        id: "callout-tip",
+        label: "想法块",
+        hint: "Tip",
+        keywords: "callout tip hint 想法 技巧 高亮块",
+        icon: Lightbulb,
+        run: wrap(() => editor.chain().focus().setCallout("tip").run()),
+      },
+      {
+        id: "callout-success",
+        label: "成功块",
+        hint: "Success",
+        keywords: "callout success check done 成功 完成 高亮块",
+        icon: CheckCircle2,
+        run: wrap(() => editor.chain().focus().setCallout("success").run()),
+      },
+      {
+        id: "callout-warning",
+        label: "注意块",
+        hint: "Warning",
+        keywords: "callout warning caution attention 注意 警告 高亮块",
+        icon: AlertTriangle,
+        run: wrap(() => editor.chain().focus().setCallout("warning").run()),
+      },
+      {
+        id: "callout-danger",
+        label: "危险块",
+        hint: "Danger",
+        keywords: "callout danger error bug 危险 错误 高亮块",
+        icon: OctagonAlert,
+        run: wrap(() => editor.chain().focus().setCallout("danger").run()),
+      },
+      {
+        id: "code",
+        label: "代码块",
+        hint: "Code",
+        keywords: "code block sql py 代码",
+        icon: Code2,
+        run: wrap(() => editor.chain().focus().toggleCodeBlock().run()),
+      },
+      {
+        id: "divider",
+        label: "分割线",
+        hint: "HR",
+        keywords: "hr divider line 分割线",
+        icon: Minus,
+        run: wrap(() => editor.chain().focus().setHorizontalRule().run()),
+      },
+    ];
+  }, [editor, slashState.query]);
+
+  const filteredCommands = useMemo(() => {
+    const query = slashState.query.trim().toLowerCase();
+    const hasSizeToken = TABLE_SIZE_RE.test(query);
+    // `/table 4x5` carries a size token; strip it before fuzzy matching so the
+    // table command still matches, and surface it exclusively when a bare size is typed.
+    const textQuery = query.replace(TABLE_SIZE_RE, "").trim();
+
+    let base = slashCommands;
+    if (hasSizeToken) {
+      base = slashCommands.filter((cmd) => cmd.id === "table");
+    }
+    if (textQuery) {
+      base = base.filter((cmd) =>
+        matchesFuzzy(`${cmd.label} ${cmd.keywords}`, textQuery),
+      );
+    }
+
+    if (query) return base;
+
+    // Empty query: surface recently used blocks first, keep menu order otherwise.
+    const rank = new Map(recentSlash.map((id, idx) => [id, idx]));
+    return [...base].sort((a, b) => {
+      const ra = rank.get(a.id);
+      const rb = rank.get(b.id);
+      if (ra === undefined && rb === undefined) return 0;
+      if (ra === undefined) return 1;
+      if (rb === undefined) return -1;
+      return ra - rb;
+    });
+  }, [slashCommands, slashState.query, recentSlash]);
+
+  useEffect(() => {
+    if (!slashState.open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashState((prev) => ({ ...prev, open: false }));
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashState((prev) => ({
+          ...prev,
+          selectedIndex:
+            filteredCommands.length > 0
+              ? (prev.selectedIndex + 1) % filteredCommands.length
+              : 0,
+        }));
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashState((prev) => ({
+          ...prev,
+          selectedIndex:
+            filteredCommands.length > 0
+              ? (prev.selectedIndex - 1 + filteredCommands.length) %
+                filteredCommands.length
+              : 0,
+        }));
+      } else if (e.key === "Enter") {
+        // Never swallow Enter into a block insert unless the user actually typed a query.
+        // Pressing Enter right after “/” must create a normal new line instead.
+        const query = slashState.query.trim();
+        if (!query || filteredCommands.length === 0) {
+          const inst = editorRef.current;
+          if (inst) {
+            const { $from } = inst.state.selection;
+            const textBefore = $from.parent.textBetween(
+              0,
+              $from.parentOffset,
+              undefined,
+              "￼",
+            );
+            const trigger = textBefore.match(/\/([a-zA-Z0-9一-龥\s×*]*)$/);
+            if (trigger) {
+              const from = $from.pos - trigger[0].length;
+              inst.chain().focus().deleteRange({ from, to: $from.pos }).run();
+            }
+          }
+          setSlashState((prev) => ({ ...prev, open: false }));
+          return; // let ProseMirror split the paragraph
+        }
+        e.preventDefault();
+        const cmd = filteredCommands[slashState.selectedIndex];
+        if (cmd) runSlashCommand(cmd);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slashState.open, slashState.selectedIndex, slashState.query, filteredCommands]);
+
+  const handleFrontmatterChange = (nextFm: string) => {
+    setFrontmatter(nextFm);
+    frontmatterRef.current = nextFm;
+    if (editor) {
+      const bodyMd = tiptapJsonToMarkdown(editor.getJSON());
+      onChange(combineFrontmatter(nextFm, bodyMd));
+    }
+  };
+
+  const applyLink = () => {
+    if (!editor) return;
+    const trimmed = linkUrl.trim();
+    if (!trimmed) {
+      editor.chain().focus().unsetLink().run();
+    } else {
+      const href = /^https?:\/\//i.test(trimmed)
+        ? trimmed
+        : `https://${trimmed}`;
+      editor.chain().focus().setLink({ href }).run();
+    }
+    setLinkInputOpen(false);
+    setLinkUrl("");
+  };
+
+  if (!editor) return null;
+
+  return (
+    <div
+      ref={scrollWrapRef}
+      className={`md-editor-scroll ${typewriterMode ? "typewriter" : ""}`}
+    >
+      {inCodeBlock && !readOnly && (
+        <div className="codeblock-context-bar">
+          <span className="table-bar-label">代码语言</span>
+          <select
+            className="code-dialect-select"
+            value={codeLanguage}
+            onChange={(e) => {
+              const next = e.target.value;
+              setCodeLanguage(next);
+              editor
+                .chain()
+                .focus()
+                .updateAttributes("codeBlock", { language: next || null })
+                .run();
+            }}
+            title="选择代码块语言（影响语法高亮）"
+          >
+            {CODE_LANGUAGES.map((lang) => (
+              <option key={lang.value || "plain"} value={lang.value}>
+                {lang.label}
+              </option>
+            ))}
+          </select>
+          <span className="table-bar-divider" />
+          <button
+            type="button"
+            className="codeblock-exit-btn"
+            onClick={() => editor.chain().focus().toggleCodeBlock().run()}
+            title="将代码块转换回正文段落"
+          >
+            转为正文
+          </button>
+        </div>
+      )}
+
+      {inTable && !readOnly && (
+        <div className="table-context-bar">
+          <div className="table-align-group" role="group" aria-label="列对齐">
+            <button
+              type="button"
+              className={
+                editor.isActive("tableCell", { textAlign: null }) ||
+                editor.isActive("tableHeader", { textAlign: null })
+                  ? "active"
+                  : ""
+              }
+              onClick={() => setColumnAlign("left")}
+              title="本列左对齐"
+            >
+              <AlignLeft size={13} />
+            </button>
+            <button
+              type="button"
+              className={
+                editor.isActive("tableCell", { textAlign: "center" }) ||
+                editor.isActive("tableHeader", { textAlign: "center" })
+                  ? "active"
+                  : ""
+              }
+              onClick={() => setColumnAlign("center")}
+              title="本列居中"
+            >
+              <AlignCenter size={13} />
+            </button>
+            <button
+              type="button"
+              className={
+                editor.isActive("tableCell", { textAlign: "right" }) ||
+                editor.isActive("tableHeader", { textAlign: "right" })
+                  ? "active"
+                  : ""
+              }
+              onClick={() => setColumnAlign("right")}
+              title="本列右对齐"
+            >
+              <AlignRight size={13} />
+            </button>
+          </div>
+          <span className="table-bar-divider" />
+          <button
+            type="button"
+            onClick={() => editor.chain().focus().addRowAfter().run()}
+          >
+            <Rows size={13} /> 下方插行
+          </button>
+          <button
+            type="button"
+            onClick={() => editor.chain().focus().deleteRow().run()}
+          >
+            删行
+          </button>
+          <button
+            type="button"
+            onClick={() => editor.chain().focus().addColumnAfter().run()}
+          >
+            <Columns size={13} /> 右侧插列
+          </button>
+          <button
+            type="button"
+            onClick={() => editor.chain().focus().deleteColumn().run()}
+          >
+            删列
+          </button>
+          <span className="table-bar-divider" />
+          <button
+            type="button"
+            className={
+              editor.isActive("tableHeader") ? "active" : ""
+            }
+            onClick={() => editor.chain().focus().toggleHeaderRow().run()}
+            title="切换首行表头（表头行加粗并带底色）"
+          >
+            表头
+          </button>
+          <button
+            type="button"
+            className="danger"
+            onClick={() => editor.chain().focus().deleteTable().run()}
+          >
+            <Trash2 size={13} /> 删表
+          </button>
+        </div>
+      )}
+
+      <div className="md-editor-sheet">
+        {frontmatter !== null && (
+          <div className="frontmatter-card">
+            <button
+              type="button"
+              className="frontmatter-toggle"
+              onClick={() => setFmExpanded((v) => !v)}
+            >
+              {fmExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              <FileSpreadsheet size={13} />
+              <span>文档属性（YAML Frontmatter）</span>
+            </button>
+            {fmExpanded && (
+              <textarea
+                className="frontmatter-editor"
+                value={frontmatter}
+                readOnly={readOnly}
+                rows={Math.max(3, frontmatter.split("\n").length)}
+                onChange={(e) => handleFrontmatterChange(e.target.value)}
+              />
+            )}
+          </div>
+        )}
+
+        <EditorContent editor={editor} />
+      </div>
+
+      {createPortal(
+        bubbleState.visible && !readOnly ? (
+          <div
+            className="floating-toolbar"
+            style={{ top: bubbleState.top, left: bubbleState.left }}
+            onMouseDown={(e) => e.preventDefault()}
+          >
+            {linkInputOpen ? (
+              <div className="link-popover">
+                <input
+                  type="text"
+                  placeholder="输入链接地址 https://..."
+                  value={linkUrl}
+                  autoFocus
+                  onChange={(e) => setLinkUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") applyLink();
+                    if (e.key === "Escape") setLinkInputOpen(false);
+                  }}
+                />
+                <button type="button" onClick={applyLink}>
+                  确定
+                </button>
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={
+                    editor.isActive("heading", { level: 2 }) ? "active" : ""
+                  }
+                  onClick={() =>
+                    editor.chain().focus().toggleHeading({ level: 2 }).run()
+                  }
+                  title="二级标题"
+                >
+                  <Heading2 size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={editor.isActive("bold") ? "active" : ""}
+                  onClick={() => editor.chain().focus().toggleBold().run()}
+                  title="加粗"
+                >
+                  <Bold size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={editor.isActive("italic") ? "active" : ""}
+                  onClick={() => editor.chain().focus().toggleItalic().run()}
+                  title="斜体"
+                >
+                  <Italic size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={editor.isActive("strike") ? "active" : ""}
+                  onClick={() => editor.chain().focus().toggleStrike().run()}
+                  title="删除线"
+                >
+                  <Strikethrough size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={editor.isActive("highlight") ? "active" : ""}
+                  onClick={() => editor.chain().focus().toggleHighlight().run()}
+                  title="文本高亮"
+                >
+                  <Highlighter size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={editor.isActive("code") ? "active" : ""}
+                  onClick={() => editor.chain().focus().toggleCode().run()}
+                  title="行内代码"
+                >
+                  <Code size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={editor.isActive("link") ? "active" : ""}
+                  onClick={() => {
+                    const prev = String(editor.getAttributes("link").href ?? "");
+                    setLinkUrl(prev);
+                    setLinkInputOpen(true);
+                  }}
+                  title="插入或编辑超链接"
+                >
+                  <Link2 size={15} />
+                </button>
+              </>
+            )}
+          </div>
+        ) : null,
+        document.body,
+      )}
+
+      {createPortal(
+        slashState.open && filteredCommands.length > 0 ? (
+          <div
+            className="slash-menu"
+            style={{ top: slashState.top, left: slashState.left }}
+          >
+            <div className="slash-menu-title">插入内容块</div>
+            {filteredCommands.map((cmd, idx) => {
+              const Icon = cmd.icon;
+              return (
+                <button
+                  key={cmd.id}
+                  type="button"
+                  className={`slash-menu-item ${
+                    idx === slashState.selectedIndex ? "selected" : ""
+                  }`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    runSlashCommand(cmd);
+                  }}
+                >
+                  <Icon size={15} />
+                  <span className="slash-menu-label">{cmd.label}</span>
+                  <span className="slash-menu-hint">{cmd.hint}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null,
+        document.body,
+      )}
+    </div>
+  );
+}

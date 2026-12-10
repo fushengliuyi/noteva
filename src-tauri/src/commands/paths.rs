@@ -1,0 +1,261 @@
+use std::path::Path;
+
+use serde::Serialize;
+use tauri::State;
+
+use crate::error::AppError;
+use crate::fs::atomic::{
+    read_text_document, write_file_atomic, ReadDocumentPayload, WriteDocumentPayload,
+};
+use crate::fs::search::{search_workspace, SearchMatch};
+use crate::fs::tree::{scan_any_tree, FileNode};
+use crate::security::display_root_path;
+use crate::storage::db::RecentFileRecord;
+use crate::AppState;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizedPath {
+    pub path: String,
+    pub is_dir: bool,
+    pub name: String,
+}
+
+/// Grant the user's explicit choice (OS dialog / recent entry) to this session.
+#[tauri::command]
+pub fn authorize_path(path: String, state: State<'_, AppState>) -> Result<AuthorizedPath, AppError> {
+    let canon = {
+        let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.grant(Path::new(&path))?
+    };
+    let is_dir = canon.is_dir();
+    let name = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let display = display_root_path(&canon);
+
+    // Only remember files that actually exist. A save-dialog target that has not been
+    // written yet is authorized again by the writer, whose command records the real file.
+    if !is_dir && canon.exists() {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_recent_file(&display, &name);
+        }
+    }
+
+    Ok(AuthorizedPath {
+        path: display,
+        is_dir,
+        name,
+    })
+}
+
+/// Files/folders passed on the command line at launch ("Open with Noteva").
+/// The frontend consumes these once after mounting.
+#[tauri::command]
+pub fn take_pending_open_paths(
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, AppError> {
+    let mut pending = state
+        .pending_open_paths
+        .lock()
+        .map_err(|_| AppError::LockPoisoned)?;
+    Ok(std::mem::take(&mut *pending))
+}
+
+#[tauri::command]
+pub fn read_path_document(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<ReadDocumentPayload, AppError> {
+    let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+    let target = allowed.ensure(Path::new(&path))?;
+    drop(allowed);
+    read_text_document(&target)
+}
+
+#[tauri::command]
+pub fn write_path_document(
+    path: String,
+    content: String,
+    eol: String,
+    encoding: String,
+    expected_disk_sha256: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<WriteDocumentPayload, AppError> {
+    let target = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&path))?
+    };
+
+    // Saving into a folder the user opened is fine; brand-new files get their parent
+    // authorized by the save dialog flow before this call.
+    if let Some(parent) = target.parent() {
+        if !parent.exists() {
+            return Err(AppError::InvalidPath(format!(
+                "Folder does not exist: {}",
+                parent.display()
+            )));
+        }
+    }
+
+    let result = write_file_atomic(
+        &target,
+        &content,
+        &eol,
+        &encoding,
+        expected_disk_sha256.as_deref(),
+        Some(&state.expected_writes),
+    )?;
+
+    if let Ok(db) = state.db.lock() {
+        let display = display_root_path(&target);
+        let _ = db.clear_path_crash_draft(&display);
+        let name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let _ = db.record_recent_file(&display, &name);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn scan_folder_tree(
+    root_path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<FileNode>, AppError> {
+    let root = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&root_path))?
+    };
+    scan_any_tree(&root)
+}
+
+#[tauri::command]
+pub fn search_folder_text(
+    root_path: String,
+    query: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<SearchMatch>, AppError> {
+    let root = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&root_path))?
+    };
+    let mut matches = search_workspace(&root, &query)?;
+    let root_display = display_root_path(&root);
+    for m in matches.iter_mut() {
+        m.root_path = root_display.clone();
+    }
+    Ok(matches)
+}
+
+#[tauri::command]
+pub fn list_recent_files(state: State<'_, AppState>) -> Result<Vec<RecentFileRecord>, AppError> {
+    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+    db.list_recent_files()
+}
+
+#[tauri::command]
+pub fn remove_recent_file(path: String, state: State<'_, AppState>) -> Result<(), AppError> {
+    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+    db.remove_recent_file(&path)
+}
+
+#[tauri::command]
+pub fn write_path_crash_draft(
+    path: String,
+    content: String,
+    base_disk_sha256: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+    db.write_path_crash_draft(&path, &content, &base_disk_sha256)
+}
+
+#[tauri::command]
+pub fn list_path_crash_drafts(
+    state: State<'_, AppState>,
+) -> Result<Vec<serde_json::Value>, AppError> {
+    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+    db.list_path_crash_drafts()
+}
+
+#[tauri::command]
+pub fn clear_path_crash_draft(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+    db.clear_path_crash_draft(&path)
+}
+
+#[tauri::command]
+pub fn save_image_asset_for_path(
+    doc_path: String,
+    original_name: String,
+    base64_data: String,
+    state: State<'_, AppState>,
+) -> Result<crate::fs::assets::SavedImageAsset, AppError> {
+    let target = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&doc_path))?
+    };
+    let root = target
+        .parent()
+        .ok_or_else(|| AppError::InvalidPath(doc_path.clone()))?;
+    crate::fs::assets::save_image_asset_to_workspace(root, "", &original_name, &base64_data)
+}
+
+#[tauri::command]
+pub fn rename_path(
+    old_path: String,
+    new_path: String,
+    state: State<'_, AppState>,
+) -> Result<String, AppError> {
+    let (src, dst) = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        let src = allowed.ensure(Path::new(&old_path))?;
+        let dst = allowed.ensure(Path::new(&new_path))?;
+        (src, dst)
+    };
+    if dst.exists() {
+        return Err(AppError::InvalidPath(format!(
+            "Target already exists: {}",
+            new_path
+        )));
+    }
+    let src_is_dir = src.is_dir();
+    std::fs::rename(&src, &dst)?;
+    if src_is_dir {
+        if let Ok(mut allowed) = state.allowed.lock() {
+            let _ = allowed.grant(&dst);
+        }
+    }
+    let display = crate::security::display_root_path(&dst);
+    if let Ok(db) = state.db.lock() {
+        let name = dst
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let _ = db.remove_recent_file(&crate::security::display_root_path(&src));
+        let _ = db.record_recent_file(&display, &name);
+    }
+    Ok(display)
+}
+
+#[tauri::command]
+pub fn trash_path(path: String, state: State<'_, AppState>) -> Result<(), AppError> {
+    let target = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&path))?
+    };
+    trash::delete(&target).map_err(|e| AppError::Trash(e.to_string()))?;
+    if let Ok(db) = state.db.lock() {
+        let _ = db.remove_recent_file(&crate::security::display_root_path(&target));
+    }
+    Ok(())
+}

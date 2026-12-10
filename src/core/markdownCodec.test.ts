@@ -1,0 +1,256 @@
+import { describe, expect, it } from "vitest";
+import {
+  combineFrontmatter,
+  extractFrontmatter,
+  markdownToHtml,
+  tiptapJsonToMarkdown,
+} from "./markdownCodec";
+
+describe("markdownCodec", () => {
+  it("extracts and losslessly recombines YAML frontmatter", () => {
+    const raw = "---\ntitle: Noteva\ntags: [local, md]\n---\n\n# Heading\n\nBody text\n";
+    const split = extractFrontmatter(raw);
+    expect(split.frontmatter).toBe("title: Noteva\ntags: [local, md]");
+    expect(split.body).toBe("# Heading\n\nBody text\n");
+    expect(combineFrontmatter(split.frontmatter, split.body)).toBe(raw);
+  });
+
+  it("returns null frontmatter when absent", () => {
+    const raw = "# Plain Doc\n\nNo frontmatter here.\n";
+    const split = extractFrontmatter(raw);
+    expect(split.frontmatter).toBeNull();
+    expect(split.body).toBe(raw);
+    expect(combineFrontmatter(null, split.body)).toBe(raw);
+  });
+
+  it("converts GFM task lists and highlights while sanitizing XSS vectors", () => {
+    const md = [
+      "- [x] Done task",
+      "- [ ] Open task",
+      "",
+      "Some ==highlighted== text with <script>alert(1)</script> and [bad](javascript:alert(2)).",
+      '<img src="x" onerror="alert(3)" />',
+    ].join("\n");
+
+    const html = markdownToHtml(md);
+    expect(html).toContain('data-type="taskList"');
+    expect(html).toContain('data-checked="true"');
+    expect(html).toContain('data-checked="false"');
+    expect(html).toContain("<mark>highlighted</mark>");
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("onerror");
+    expect(html).not.toContain("javascript:");
+  });
+
+  it("deterministically serializes TipTap JSON including tables, marks, task lists, and code blocks", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "heading",
+          attrs: { level: 1 },
+          content: [{ type: "text", text: "架构总览" }],
+        },
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "支持 " },
+            { type: "text", text: "粗体", marks: [{ type: "bold" }] },
+            { type: "text", text: " 与 " },
+            { type: "text", text: "高亮", marks: [{ type: "highlight" }] },
+            { type: "text", text: " 与 " },
+            {
+              type: "text",
+              text: "文档",
+              marks: [{ type: "link", attrs: { href: "https://example.com" } }],
+            },
+          ],
+        },
+        {
+          type: "table",
+          content: [
+            {
+              type: "tableRow",
+              content: [
+                {
+                  type: "tableHeader",
+                  content: [{ type: "paragraph", content: [{ type: "text", text: "列A" }] }],
+                },
+                {
+                  type: "tableHeader",
+                  content: [{ type: "paragraph", content: [{ type: "text", text: "列B" }] }],
+                },
+              ],
+            },
+            {
+              type: "tableRow",
+              content: [
+                {
+                  type: "tableCell",
+                  content: [{ type: "paragraph", content: [{ type: "text", text: "值1" }] }],
+                },
+                {
+                  type: "tableCell",
+                  content: [{ type: "paragraph", content: [{ type: "text", text: "值2" }] }],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          type: "taskList",
+          content: [
+            {
+              type: "taskItem",
+              attrs: { checked: true },
+              content: [{ type: "paragraph", content: [{ type: "text", text: "已完成" }] }],
+            },
+          ],
+        },
+        {
+          type: "codeBlock",
+          attrs: { language: "sql" },
+          content: [{ type: "text", text: "SELECT 1;" }],
+        },
+      ],
+    });
+
+    expect(md).toContain("# 架构总览");
+    expect(md).toContain("支持 **粗体** 与 ==高亮== 与 [文档](https://example.com)");
+    expect(md).toContain("| 列A | 列B |\n| --- | --- |\n| 值1 | 值2 |");
+    expect(md).toContain("- [x] 已完成");
+    expect(md).toContain("```sql\nSELECT 1;\n```");
+  });
+});
+
+describe("markdownCodec table alignment", () => {
+  const cell = (
+    text: string,
+    textAlign: "left" | "center" | "right" | null = null,
+    type: "tableHeader" | "tableCell" = "tableCell",
+  ) => ({
+    type,
+    attrs: { textAlign },
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+
+  it("parses GFM alignment markers into data-align for the editor", () => {
+    const md = [
+      "| 左 | 中 | 右 |",
+      "| :--- | :---: | ---: |",
+      "| a | b | c |",
+    ].join("\n");
+
+    const html = markdownToHtml(md);
+    expect(html).toContain('data-align="left"');
+    expect(html).toContain('data-align="center"');
+    expect(html).toContain('data-align="right"');
+  });
+
+  it("serializes header cell textAlign back to GFM alignment separators", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "table",
+          content: [
+            {
+              type: "tableRow",
+              content: [
+                cell("左", "left", "tableHeader"),
+                cell("中", "center", "tableHeader"),
+                cell("右", "right", "tableHeader"),
+              ],
+            },
+            {
+              type: "tableRow",
+              content: [cell("a"), cell("b"), cell("c")],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toContain("| 左 | 中 | 右 |");
+    expect(md).toContain("| --- | :---: | ---: |");
+    expect(md).toContain("| a | b | c |");
+  });
+
+  it("does not emit alignment markers when no cell is aligned", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "table",
+          content: [
+            {
+              type: "tableRow",
+              content: [cell("甲", null, "tableHeader"), cell("乙", null, "tableHeader")],
+            },
+            { type: "tableRow", content: [cell("1"), cell("2")] },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toContain("| --- | --- |");
+  });
+});
+
+describe("markdownCodec callouts", () => {
+  const quote = (
+    attrs: Record<string, unknown>,
+    text: string,
+  ): Record<string, unknown> => ({
+    type: "blockquote",
+    attrs,
+    content: [
+      { type: "paragraph", content: [{ type: "text", text }] },
+    ],
+  });
+
+  it("parses Obsidian callout markers into data attributes and strips the marker", () => {
+    const md = ["> [!INFO]", "> 这是提示内容"].join("\n");
+    const html = markdownToHtml(md);
+
+    expect(html).toContain('data-callout="info"');
+    expect(html).not.toContain("[!INFO]");
+    expect(html).toContain("这是提示内容");
+  });
+
+  it("parses folded callout markers", () => {
+    const md = ["> [!WARNING]-", "> 折叠的警告"].join("\n");
+    const html = markdownToHtml(md);
+
+    expect(html).toContain('data-callout="warning"');
+    expect(html).toContain('data-callout-collapsed="true"');
+  });
+
+  it("serializes callouts back to Obsidian syntax", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [quote({ callout: "info", calloutCollapsed: false }, "内容")],
+    });
+
+    expect(md).toContain("> [!INFO]\n> 内容");
+  });
+
+  it("serializes folded callouts with a trailing minus", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [quote({ callout: "warning", calloutCollapsed: true }, "折叠内容")],
+    });
+
+    expect(md).toContain("> [!WARNING]-");
+    expect(md).toContain("> 折叠内容");
+  });
+
+  it("keeps plain blockquotes free of callout markers", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [quote({}, "普通引用")],
+    });
+
+    expect(md).toBe("> 普通引用\n");
+  });
+});
