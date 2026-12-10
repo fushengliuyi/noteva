@@ -1,5 +1,10 @@
 <p align="center"><img src="assets/logo.svg" width="96" height="96" alt="Noteva logo" /></p>
 
+<p align="center">
+  <a href="https://github.com/fushengliuyi/noteva"><img alt="GitHub" src="https://img.shields.io/badge/GitHub-fushengliuyi%2Fnoteva-181717?logo=github" /></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-E2725B" /></a>
+</p>
+
 # Noteva
 
 本地优先、编辑器优先（Sublime 式）的轻量文档编辑器：不用先选工作区，打开即可写作；第一次保存时才选择位置。`.md` 文件直接进入飞书式所见即所得预览，其余文本格式（SQL / Python / JSON / TXT…）以源码方式打开并带语法高亮；SQL、Python 也可以作为 Markdown 文档内的代码块存在。
