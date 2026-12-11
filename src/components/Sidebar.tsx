@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -88,13 +88,16 @@ export function Sidebar({
   onTrashPath,
 }: SidebarProps) {
   const [filter, setFilter] = useState("");
-  const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>(
-    {},
-  );
+  /**
+   * Directories the user has opened. Everything starts collapsed so opening a
+   * folder only shows its top level instead of dumping the whole tree.
+   */
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
 
   const trimmedFilter = filter.trim();
+  const folderPath = folder?.path ?? null;
 
   const visibleTree = useMemo(
     () => filterTree(tree, trimmedFilter),
@@ -110,8 +113,32 @@ export function Sidebar({
   };
 
   const toggleDir = (dirKey: string) => {
-    setCollapsedDirs((prev) => ({ ...prev, [dirKey]: !prev[dirKey] }));
+    setExpandedDirs((prev) => ({ ...prev, [dirKey]: !prev[dirKey] }));
   };
+
+  // A different folder starts from a clean, fully collapsed tree.
+  useEffect(() => {
+    setExpandedDirs({});
+  }, [folderPath]);
+
+  // Reveal the active document by opening only its ancestor chain.
+  useEffect(() => {
+    if (!folderPath || !activePath) return;
+    const root = folderPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    const active = activePath.replace(/\\/g, "/");
+    if (!active.toLowerCase().startsWith(`${root.toLowerCase()}/`)) return;
+    // Keep the real casing: relPath keys come from the scanned tree.
+    const segments = active.slice(root.length + 1).split("/");
+    segments.pop();
+    if (segments.length === 0) return;
+    let prefix = "";
+    const ancestors: Record<string, boolean> = {};
+    for (const segment of segments) {
+      prefix = prefix ? `${prefix}/${segment}` : segment;
+      ancestors[prefix] = true;
+    }
+    setExpandedDirs((prev) => ({ ...prev, ...ancestors }));
+  }, [folderPath, activePath]);
 
   const commitRename = (relPath: string) => {
     const trimmed = renameValue.trim();
@@ -127,7 +154,7 @@ export function Sidebar({
       const isRenaming = renamingPath === node.relPath;
 
       if (node.isDir) {
-        const isCollapsed = Boolean(collapsedDirs[node.relPath]) && !trimmedFilter;
+        const isCollapsed = !expandedDirs[node.relPath] && !trimmedFilter;
         return (
           <div key={`d:${node.relPath}`} className="tree-branch">
             <div

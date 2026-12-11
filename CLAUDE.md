@@ -28,7 +28,7 @@ Reference [docs/architecture.md](docs/architecture.md) for the full design speci
 - `pnpm tauri:dev` — run Tauri 2 desktop app (requires Rustup + MSVC Build Tools on Windows)
 - `cargo check --manifest-path src-tauri/Cargo.toml` — typecheck Rust backend
 - `cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml` — standalone desktop binary with embedded frontend assets (no dev server needed)
-- `pnpm tauri build` — produce the NSIS installer (`src-tauri/target/release/bundle/nsis/*-setup.exe`). Needs official NSIS on PATH (`D:\Noteva-Toolchain\nsis-official\nsis-3.08`); MSYS2's `mingw-w64-x86_64-nsis` lacks the x86 stub and Tauri's own NSIS zip lacks `Include/Win/RestartManager.nsh`, so this machine uses the official zip patched with that one include.
+- `pnpm tauri build` — produce the NSIS installer (`src-tauri/target/release/bundle/nsis/*-setup.exe`). Needs official NSIS on PATH (`D:\Noteva-Toolchain\nsis-official\nsis-3.08`); MSYS2's `mingw-w64-x86_64-nsis` lacks the x86 stub and Tauri's own NSIS zip lacks `Include/Win/RestartManager.nsh`, so this machine uses the official zip patched with that one include. Updater artifacts are signed, so set `TAURI_SIGNING_PRIVATE_KEY` to the key file before bundling (see [docs/releasing.md](docs/releasing.md)).
 - `node scripts/desktop-e2e.mjs <devtoolsPort>` — drive the real desktop WebView through WebView2 DevTools and verify the Rust IPC chain (requires launching the app with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<port>`)
 - `powershell -ExecutionPolicy Bypass -File scripts\desktop-smoke.ps1` — build the standalone release binary and run an automated launch smoke test (window must stay alive for 6s)
 

@@ -16,6 +16,7 @@ import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { SyncDrawer } from "./components/SyncDrawer";
 import { TabBar } from "./components/TabBar";
+import { UpdateModal, type UpdatePhase } from "./components/UpdateModal";
 import {
   copyAsRichText,
   downloadStandaloneHtml,
@@ -24,6 +25,13 @@ import {
 import { baseNameOf, editorKindFor, extensionOf } from "./core/fileKind";
 import { extractOutline } from "./core/outline";
 import { joinFolderPath, parentDirOf } from "./core/paths";
+import {
+  checkForUpdate,
+  discardPendingUpdate,
+  downloadAndInstallUpdate,
+  updateChecksSupported,
+  type AvailableUpdate,
+} from "./core/updater";
 import { EditorHost } from "./editors/EditorHost";
 import { ipc } from "./ipc/bridge";
 import type {
@@ -41,6 +49,8 @@ const AUTO_SAVE_DEBOUNCE_MS = 1500;
 const THEME_CYCLE: ThemeMode[] = ["paper", "mist", "night"];
 
 const PANEL_WIDTH_KEY = "noteva-panel-widths";
+const AUTO_CHECK_UPDATES_KEY = "noteva-auto-check-updates";
+const UPDATE_CHECK_DELAY_MS = 4000;
 const PANEL_DEFAULTS = { sidebar: 258, right: 276 };
 const PANEL_MIN = { sidebar: 200, right: 220 };
 const PANEL_MAX = { sidebar: 460, right: 520 };
@@ -141,6 +151,17 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState(
+    () => localStorage.getItem(AUTO_CHECK_UPDATES_KEY) !== "0",
+  );
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AvailableUpdate | null>(null);
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const [updatePhase, setUpdatePhase] = useState<UpdatePhase>("available");
+  const [updateProgress, setUpdateProgress] = useState<number | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const updateCheckRef = useRef(false);
+
   const [jumpToLine, setJumpToLine] = useState<{
     line: number;
     seq: number;
@@ -175,6 +196,81 @@ export function App() {
       setToast((prev) => (prev === msg ? null : prev));
     }, 2400);
   }, []);
+
+  const checkUpdates = useCallback(
+    async (manual: boolean) => {
+      if (!updateChecksSupported()) {
+        if (manual) showToast("更新检查仅在桌面版可用");
+        return;
+      }
+      if (updateCheckRef.current) {
+        if (manual) showToast("正在检查更新…");
+        return;
+      }
+      updateCheckRef.current = true;
+      setCheckingUpdates(manual);
+      try {
+        const info = await checkForUpdate();
+        if (info) {
+          setUpdateInfo(info);
+          setUpdatePhase("available");
+          setUpdateProgress(null);
+          setUpdateError(null);
+          setUpdateOpen(true);
+        } else if (manual) {
+          showToast("当前已是最新版本");
+        }
+      } catch (err) {
+        if (manual) {
+          showToast(`检查更新失败：${(err as Error)?.message ?? err}`);
+        }
+      } finally {
+        updateCheckRef.current = false;
+        setCheckingUpdates(false);
+      }
+    },
+    [showToast],
+  );
+
+  // Opt-out auto check: one signed manifest fetch against GitHub Releases.
+  useEffect(() => {
+    if (!import.meta.env.PROD || !autoCheckUpdates) return;
+    const timer = window.setTimeout(
+      () => void checkUpdates(false),
+      UPDATE_CHECK_DELAY_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [autoCheckUpdates, checkUpdates]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    setUpdatePhase("downloading");
+    setUpdateProgress(null);
+    setUpdateError(null);
+    try {
+      await downloadAndInstallUpdate(({ phase, percent }) => {
+        setUpdatePhase(phase);
+        setUpdateProgress(percent);
+      });
+      // On Windows the updater exits during install and NSIS restarts Noteva.
+    } catch (err) {
+      setUpdatePhase("error");
+      setUpdateError((err as Error)?.message ?? String(err));
+    }
+  }, []);
+
+  const handleCloseUpdate = useCallback(() => {
+    if (updatePhase === "downloading" || updatePhase === "installing") return;
+    setUpdateOpen(false);
+    setUpdateInfo(null);
+    void discardPendingUpdate();
+  }, [updatePhase]);
+
+  const handleToggleAutoCheckUpdates = useCallback(() => {
+    const next = !autoCheckUpdates;
+    setAutoCheckUpdates(next);
+    localStorage.setItem(AUTO_CHECK_UPDATES_KEY, next ? "1" : "0");
+    showToast(next ? "已开启启动时自动检查更新" : "已关闭启动时自动检查更新");
+  }, [autoCheckUpdates, showToast]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -1143,6 +1239,8 @@ export function App() {
           typewriterMode={typewriterMode}
           toast={toast}
           rootLabel={activeLocationLabel}
+          checkingUpdates={checkingUpdates}
+          autoCheckUpdates={autoCheckUpdates}
           onToggleMarkdownSourceMode={() => setMarkdownSourceMode((v) => !v)}
           onSaveAs={() => {
             const current = activeSessionRef.current;
@@ -1171,6 +1269,8 @@ export function App() {
             showToast("已导出 HTML");
           }}
           onPrint={() => printDocumentAsPdf()}
+          onCheckUpdates={() => void checkUpdates(true)}
+          onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
         />
       </main>
 
@@ -1198,6 +1298,17 @@ export function App() {
 
       {shortcutsOpen && (
         <ShortcutsModal onClose={() => setShortcutsOpen(false)} />
+      )}
+
+      {updateOpen && updateInfo && (
+        <UpdateModal
+          info={updateInfo}
+          phase={updatePhase}
+          progress={updateProgress}
+          error={updateError}
+          onClose={handleCloseUpdate}
+          onInstall={() => void handleInstallUpdate()}
+        />
       )}
     </div>
   );

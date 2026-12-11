@@ -2109,6 +2109,101 @@ textarea {
   cursor: pointer;
 }
 
+.update-modal {
+  padding: 16px 18px;
+}
+
+.update-versions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 2px 0 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.update-versions strong {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.update-arrow {
+  color: var(--text-muted);
+}
+
+.update-date {
+  margin-left: auto;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.update-notes {
+  margin: 0 0 4px;
+  padding: 10px 12px;
+  max-height: 200px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-sidebar);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.update-progress {
+  height: 6px;
+  margin: 14px 0 8px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.update-progress-fill.indeterminate {
+  width: 32%;
+  animation: update-indeterminate 1.1s ease-in-out infinite;
+}
+
+@keyframes update-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(340%);
+  }
+}
+
+.update-progress-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-error {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--danger);
+  word-break: break-word;
+}
+
+.update-modal .modal-actions .primary-btn {
+  border: none;
+  background: var(--accent);
+  color: #fff;
+}
+
 .shortcut-list {
   display: flex;
   flex-direction: column;

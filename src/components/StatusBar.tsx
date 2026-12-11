@@ -9,6 +9,7 @@ import {
   MoreHorizontal,
   Palette,
   Printer,
+  RefreshCw,
   Save,
 } from "lucide-react";
 import type {
@@ -26,6 +27,8 @@ interface StatusBarProps {
   typewriterMode: boolean;
   toast: string | null;
   rootLabel: string;
+  checkingUpdates: boolean;
+  autoCheckUpdates: boolean;
   onToggleMarkdownSourceMode: () => void;
   onSaveAs: () => void;
   onCycleEncoding: (next: FileEncoding) => void;
@@ -37,6 +40,8 @@ interface StatusBarProps {
   onCopyRichText: () => void;
   onExportHtml: () => void;
   onPrint: () => void;
+  onCheckUpdates: () => void;
+  onToggleAutoCheckUpdates: () => void;
 }
 
 const THEME_LABELS: Record<ThemeMode, string> = {
@@ -84,6 +89,8 @@ export function StatusBar({
   typewriterMode,
   toast,
   rootLabel,
+  checkingUpdates,
+  autoCheckUpdates,
   onToggleMarkdownSourceMode,
   onSaveAs,
   onCycleEncoding,
@@ -95,6 +102,8 @@ export function StatusBar({
   onCopyRichText,
   onExportHtml,
   onPrint,
+  onCheckUpdates,
+  onToggleAutoCheckUpdates,
 }: StatusBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -255,6 +264,24 @@ export function StatusBar({
               <button type="button" onClick={runAndClose(onOpenShortcuts)}>
                 <Keyboard size={13} />
                 <span>快捷键速查</span>
+              </button>
+              <div className="status-menu-divider" />
+              <div className="status-menu-section">应用</div>
+              <button type="button" onClick={runAndClose(onCheckUpdates)}>
+                <RefreshCw
+                  size={13}
+                  className={checkingUpdates ? "spin" : undefined}
+                />
+                <span>{checkingUpdates ? "正在检查更新…" : "检查更新"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={runAndClose(onToggleAutoCheckUpdates)}
+              >
+                <span>启动时自动检查更新</span>
+                <span className="status-menu-value">
+                  {autoCheckUpdates ? "开" : "关"}
+                </span>
               </button>
             </div>
           )}
