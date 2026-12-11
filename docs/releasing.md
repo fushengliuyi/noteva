@@ -39,7 +39,7 @@ Get-Content "$env:USERPROFILE\.tauri\noteva.key" -Raw | gh secret set TAURI_SIGN
    git push origin v0.2.0
    ```
 
-4. `.github/workflows/release.yml` 会在 Windows runner 上构建 NSIS 安装包、签名并创建 Release，自动上传安装包、`.sig` 与 `latest.json`。
+4. `.github/workflows/release.yml` 会在 Windows runner 上构建 NSIS 安装包、签名并创建 Release，自动上传安装包、`.sig` 与 `latest.json`。工作流最后会把清单里的 GitHub API 资源链接改写为直链（`releases/download/...`），否则未登录的客户端下载会因 API 限流报 403。
 5. 旧版本用户下次启动时就会收到更新提示。
 
 v0.1.0 及更早的安装包不含 updater，无法自动升级；这些用户需要手动安装一次带有 updater 的版本，此后即可自动更新。

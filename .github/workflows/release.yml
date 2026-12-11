@@ -56,3 +56,20 @@ jobs:
           releaseDraft: false
           prerelease: false
           updaterJsonPreferNsis: true
+
+      # tauri-action writes api.github.com asset URLs into latest.json, which
+      # answer 403 once the unauthenticated API quota is exhausted. Point the
+      # manifest at the direct release download URL instead; the signatures
+      # sign the installer bytes and stay valid.
+      - name: Point latest.json at direct download URLs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          dir="$RUNNER_TEMP/updater-manifest"
+          mkdir -p "$dir"
+          gh release download "$tag" --pattern latest.json --dir "$dir" --clobber
+          node scripts/fix-updater-manifest.mjs "$dir/latest.json" "$tag" "$version"
+          gh release upload "$tag" "$dir/latest.json" --clobber
