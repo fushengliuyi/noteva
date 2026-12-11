@@ -584,7 +584,10 @@ export function MarkdownEditor({
 
       const { selection } = instance.state;
       const { $from, empty } = selection;
-      if (!empty || $from.parent.type.name !== "paragraph") {
+      // Headings open the slash menu too: Feishu-style numbered headings need
+      // to apply an ordered list after the line has become a heading.
+      const textblock = $from.parent.type.name;
+      if (!empty || (textblock !== "paragraph" && textblock !== "heading")) {
         setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
         return;
       }
