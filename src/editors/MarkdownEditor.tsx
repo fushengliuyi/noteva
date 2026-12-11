@@ -56,6 +56,7 @@ import {
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
 import { CalloutBlockquote } from "./extensions/Callout";
 import { CODE_LANGUAGES, mdLowlight } from "./extensions/lowlight";
+import { NotevaListItem } from "./extensions/NotevaListItem";
 
 interface MarkdownEditorProps {
   /** Absolute path of the document, used to place pasted images beside it. */
@@ -157,6 +158,13 @@ const TABLE_SIZE_RE = /(\d{1,2})\s*[x×*]\s*(\d{1,2})/i;
  * Deliberately narrow so ordinary prose like “1 / 2” or “a / b 讨论” never opens the menu.
  */
 const SLASH_TRIGGER_RE = /(?:^|\s)\/((?:[a-zA-Z0-9一-龥]*)(?:\s*\d+\s*[x×*]\s*\d+)?)$/;
+
+const SLASH_MENU_WIDTH = 232;
+const SLASH_MENU_GAP = 6;
+const SLASH_MENU_MARGIN = 10;
+/** Rough height of the full command list, only used to pick an opening side. */
+const SLASH_MENU_ESTIMATE = 500;
+const SLASH_MENU_MIN_HEIGHT = 180;
 
 /**
  * Insert an empty paragraph after the block the caret sits in and move the caret into it.
@@ -279,12 +287,17 @@ export function MarkdownEditor({
   const docPathRef = useRef<string | null>(docPath ?? null);
   docPathRef.current = docPath ?? null;
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
+  const slashMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [slashState, setSlashState] = useState<{
     open: boolean;
     query: string;
-    top: number;
+    /** Anchored from the top when opened below the caret, else null. */
+    top: number | null;
+    /** Anchored from the bottom when opened above the caret, else null. */
+    bottom: number | null;
     left: number;
+    maxHeight: number;
     selectedIndex: number;
     /** True once the user has moved through the menu with the arrow keys. */
     navigated: boolean;
@@ -292,7 +305,9 @@ export function MarkdownEditor({
     open: false,
     query: "",
     top: 0,
+    bottom: null,
     left: 0,
+    maxHeight: 440,
     selectedIndex: 0,
     navigated: false,
   });
@@ -337,7 +352,10 @@ export function MarkdownEditor({
         blockquote: false,
         // Syntax-highlighted code blocks replace the plain starter-kit code block.
         codeBlock: false,
+        // Markdown permits headings as the first block of a list item.
+        listItem: false,
       }),
+      NotevaListItem,
       CodeBlockLowlight.configure({
         lowlight: mdLowlight,
         defaultLanguage: null,
@@ -581,11 +599,40 @@ export function MarkdownEditor({
       const match = textBefore.match(SLASH_TRIGGER_RE);
       if (match) {
         const coords = instance.view.coordsAtPos($from.pos);
+        // Clamp the caret to the viewport first: programmatic edits (or a
+        // scroll container that has not caught up yet) can report it outside
+        // the visible window, which would park the menu off-screen.
+        const caretTop = Math.max(
+          SLASH_MENU_MARGIN,
+          Math.min(coords.top, window.innerHeight - SLASH_MENU_MARGIN),
+        );
+        const caretBottom = Math.max(
+          SLASH_MENU_MARGIN,
+          Math.min(coords.bottom, window.innerHeight - SLASH_MENU_MARGIN),
+        );
+        const spaceBelow =
+          window.innerHeight - SLASH_MENU_MARGIN - (caretBottom + SLASH_MENU_GAP);
+        const spaceAbove = caretTop - SLASH_MENU_GAP - SLASH_MENU_MARGIN;
+        // Prefer opening downward, but flip above the caret when the window is
+        // too short: the list is taller than most laptop viewports.
+        const openAbove =
+          spaceBelow < Math.min(SLASH_MENU_ESTIMATE, SLASH_MENU_MIN_HEIGHT) &&
+          spaceAbove > spaceBelow;
+        const left = Math.max(
+          SLASH_MENU_MARGIN,
+          Math.min(coords.left, window.innerWidth - SLASH_MENU_WIDTH - SLASH_MENU_MARGIN),
+        );
         setSlashState({
           open: true,
           query: match[1].toLowerCase(),
-          top: Math.min(coords.bottom + 6, window.innerHeight - 320),
-          left: Math.min(coords.left, window.innerWidth - 260),
+          top: openAbove ? null : caretBottom + SLASH_MENU_GAP,
+          bottom: openAbove ? window.innerHeight - caretTop + SLASH_MENU_GAP : null,
+          left,
+          // The menu scrolls inside whatever room its chosen side offers.
+          maxHeight: Math.max(
+            96,
+            Math.min(SLASH_MENU_ESTIMATE, openAbove ? spaceAbove : spaceBelow),
+          ),
           selectedIndex: 0,
           navigated: false,
         });
@@ -974,6 +1021,14 @@ export function MarkdownEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slashState.open, slashState.selectedIndex, slashState.query, filteredCommands]);
 
+  // Keep the keyboard-selected command visible inside the scrollable menu.
+  useEffect(() => {
+    if (!slashState.open) return;
+    slashMenuRef.current
+      ?.querySelector<HTMLElement>(".slash-menu-item.selected")
+      ?.scrollIntoView({ block: "nearest" });
+  }, [slashState.open, slashState.selectedIndex]);
+
   const handleFrontmatterChange = (nextFm: string) => {
     setFrontmatter(nextFm);
     frontmatterRef.current = nextFm;
@@ -1262,7 +1317,13 @@ export function MarkdownEditor({
         slashState.open && filteredCommands.length > 0 ? (
           <div
             className="slash-menu"
-            style={{ top: slashState.top, left: slashState.left }}
+            ref={slashMenuRef}
+            style={{
+              top: slashState.top ?? undefined,
+              bottom: slashState.bottom ?? undefined,
+              left: slashState.left,
+              maxHeight: slashState.maxHeight,
+            }}
           >
             <div className="slash-menu-title">插入内容块</div>
             {filteredCommands.map((cmd, idx) => {

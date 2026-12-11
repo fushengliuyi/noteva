@@ -365,6 +365,12 @@ function serializeListItem(
   listDepth: number,
 ): string {
   const indent = "  ".repeat(listDepth);
+  // Continuation blocks must start at the item's content column, otherwise
+  // Markdown lets them escape the list (e.g. a paragraph after `1. # 标题`).
+  // A task checkbox is item content, not part of the list marker, so it does
+  // not widen the column (`- [x]` still nests at 2 spaces, like `-`).
+  const listMarker = marker.replace(/\s*\[[ x]\]$/, "");
+  const contentIndent = `${indent}${" ".repeat(listMarker.length + 1)}`;
   const children = item.content ?? [];
   if (children.length === 0) return `${indent}${marker} `;
 
@@ -375,13 +381,15 @@ function serializeListItem(
       child.type === "orderedList" ||
       child.type === "taskList"
     ) {
-      lines.push(serializeBlock(child, listDepth + 1));
+      // Serialize the nested list relative to zero, then nest it under this
+      // item's content column (2 spaces for `-`, 3 for `1.`, 4 for `10.`).
+      lines.push(indentBlock(serializeBlock(child, 0), contentIndent));
     } else {
       const rendered = serializeBlock(child, listDepth);
       if (idx === 0) {
         lines.push(`${indent}${marker} ${rendered}`);
       } else {
-        lines.push(`${indent}  ${rendered}`);
+        lines.push(indentBlock(rendered, contentIndent));
       }
     }
   });

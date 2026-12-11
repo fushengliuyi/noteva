@@ -197,6 +197,107 @@ describe("markdownCodec table alignment", () => {
   });
 });
 
+describe("markdownCodec lists with headings", () => {
+  const text = (value: string) => [{ type: "text", text: value }];
+  const paragraph = (value: string) => ({ type: "paragraph", content: text(value) });
+  const heading = (level: number, value: string) => ({
+    type: "heading",
+    attrs: { level },
+    content: text(value),
+  });
+
+  it("parses a heading that opens a list item", () => {
+    const html = markdownToHtml("1. # 标题\n");
+
+    expect(html).toContain("<ol>");
+    expect(html).toContain("<h1>标题</h1>");
+    // The heading must stay inside the list item instead of being hoisted out.
+    expect(html.indexOf("<h1>")).toBeLessThan(html.indexOf("</ol>"));
+  });
+
+  it("serializes heading-first items and keeps later blocks inside the item", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "orderedList",
+          attrs: { start: 1 },
+          content: [
+            {
+              type: "listItem",
+              content: [heading(1, "标题"), paragraph("说明")],
+            },
+            {
+              type: "listItem",
+              content: [heading(2, "第二节")],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toBe("1. # 标题\n   说明\n2. ## 第二节\n");
+  });
+
+  it("indents a nested list to the parent item's content column", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "orderedList",
+          attrs: { start: 1 },
+          content: [
+            {
+              type: "listItem",
+              content: [
+                paragraph("父项"),
+                {
+                  type: "bulletList",
+                  content: [{ type: "listItem", content: [paragraph("子项")] }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toBe("1. 父项\n   - 子项\n");
+  });
+
+  it("nests a task list at the checkbox item's two-space content column", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "taskList",
+          content: [
+            {
+              type: "taskItem",
+              attrs: { checked: false },
+              content: [
+                paragraph("父项"),
+                {
+                  type: "taskList",
+                  content: [
+                    {
+                      type: "taskItem",
+                      attrs: { checked: true },
+                      content: [paragraph("子项")],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toBe("- [ ] 父项\n  - [x] 子项\n");
+  });
+});
+
 describe("markdownCodec callouts", () => {
   const quote = (
     attrs: Record<string, unknown>,

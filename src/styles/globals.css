@@ -1154,7 +1154,10 @@ textarea {
   top: 0;
   z-index: 20;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   width: fit-content;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
   margin: 0 auto 12px;
@@ -1169,6 +1172,7 @@ textarea {
   font-size: 11.5px;
   color: var(--text-muted);
   padding-right: 4px;
+  white-space: nowrap;
 }
 
 .table-context-bar button {
@@ -1182,6 +1186,8 @@ textarea {
   color: var(--text-primary);
   font-size: 12px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .table-context-bar button:hover {
@@ -1196,6 +1202,7 @@ textarea {
 
 .table-align-group {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 1px;
   padding: 1px;
@@ -1230,7 +1237,10 @@ textarea {
   top: 0;
   z-index: 20;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   width: fit-content;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
   margin: 0 auto 12px;
@@ -1251,6 +1261,8 @@ textarea {
   color: var(--text-primary);
   font-size: 12px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .codeblock-exit-btn:hover {
@@ -1364,6 +1376,27 @@ textarea {
   font-weight: 600;
 }
 
+/* Markdown allows a heading to open a list item (`1. # 标题`). Drop the
+   outer heading margins inside list items so the marker sits on the first
+   line and consecutive items keep normal list rhythm. */
+.noteva-prose li > h1:first-child,
+.noteva-prose li > h2:first-child,
+.noteva-prose li > h3:first-child,
+.noteva-prose li > h4:first-child,
+.noteva-prose li > h5:first-child,
+.noteva-prose li > h6:first-child {
+  margin-top: 0;
+}
+
+.noteva-prose li > h1:last-child,
+.noteva-prose li > h2:last-child,
+.noteva-prose li > h3:last-child,
+.noteva-prose li > h4:last-child,
+.noteva-prose li > h5:last-child,
+.noteva-prose li > h6:last-child {
+  margin-bottom: 0;
+}
+
 .noteva-prose p {
   margin: 0 0 12px;
 }
@@ -1434,6 +1467,10 @@ textarea {
 
 .callout-label {
   flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .callout-toggle,
@@ -1727,6 +1764,8 @@ textarea {
   border-radius: 10px;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18);
   padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .slash-menu-title {
@@ -1757,13 +1796,19 @@ textarea {
 
 .slash-menu-label {
   flex: 1;
+  min-width: 0;
   text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .slash-menu-hint {
   font-size: 11px;
   color: var(--text-muted);
   font-family: var(--font-mono);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 /* CodeMirror SQL / Python toolbar */
@@ -2615,6 +2660,10 @@ textarea {
 
 .tab-root-tag {
   flex-shrink: 0;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10px;
   font-family: var(--font-mono);
   color: var(--text-muted);
