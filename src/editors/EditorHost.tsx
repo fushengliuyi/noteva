@@ -1,9 +1,22 @@
+import { lazy, Suspense } from "react";
 import { AlertTriangle, RotateCcw } from "lucide-react";
 import { EditorErrorBoundary } from "../components/EditorErrorBoundary";
 import { languageFor } from "../core/fileKind";
 import type { CrashDraftRecord, DocumentSession } from "../types/document";
-import { CodeTextEditor } from "./CodeTextEditor";
-import { MarkdownEditor } from "./MarkdownEditor";
+
+// The two editors are the heaviest part of the bundle (TipTap/ProseMirror and
+// CodeMirror with language packs). Loading them lazily lets the app shell paint
+// immediately and keeps CodeMirror out of memory until a code/text file opens.
+const MarkdownEditor = lazy(() =>
+  import("./MarkdownEditor").then((m) => ({ default: m.MarkdownEditor })),
+);
+const CodeTextEditor = lazy(() =>
+  import("./CodeTextEditor").then((m) => ({ default: m.CodeTextEditor })),
+);
+
+function EditorLoading() {
+  return <div className="editor-loading">正在加载编辑器…</div>;
+}
 
 interface EditorHostProps {
   session: DocumentSession;
@@ -86,29 +99,31 @@ export function EditorHost({
 
       <div className="editor-canvas">
         <EditorErrorBoundary resetKey={docKey}>
-          {showWysiwyg ? (
-            <MarkdownEditor
-              key={docKey}
-              docKey={docKey}
-              docPath={session.path}
-              initialContent={session.content}
-              readOnly={readOnly}
-              typewriterMode={typewriterMode}
-              jumpToHeadingText={jumpToHeadingText}
-              onChange={onContentChange}
-            />
-          ) : (
-            <CodeTextEditor
-              key={docKey}
-              docKey={docKey}
-              editorKind={session.editorKind === "md" ? "text" : session.editorKind}
-              language={languageFor(session.extension)}
-              initialContent={session.content}
-              readOnly={readOnly}
-              jumpToLine={jumpToLine}
-              onChange={onContentChange}
-            />
-          )}
+          <Suspense fallback={<EditorLoading />}>
+            {showWysiwyg ? (
+              <MarkdownEditor
+                key={docKey}
+                docKey={docKey}
+                docPath={session.path}
+                initialContent={session.content}
+                readOnly={readOnly}
+                typewriterMode={typewriterMode}
+                jumpToHeadingText={jumpToHeadingText}
+                onChange={onContentChange}
+              />
+            ) : (
+              <CodeTextEditor
+                key={docKey}
+                docKey={docKey}
+                editorKind={session.editorKind === "md" ? "text" : session.editorKind}
+                language={languageFor(session.extension)}
+                initialContent={session.content}
+                readOnly={readOnly}
+                jumpToLine={jumpToLine}
+                onChange={onContentChange}
+              />
+            )}
+          </Suspense>
         </EditorErrorBoundary>
       </div>
     </div>

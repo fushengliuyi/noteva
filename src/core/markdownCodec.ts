@@ -44,37 +44,6 @@ function stripTextPrefix(root: Element, length: number): void {
   }
 }
 
-export interface FrontmatterSplit {
-  frontmatter: string | null;
-  body: string;
-}
-
-/**
- * Extract optional YAML frontmatter block (`---\n...\n---`) from the top of a Markdown file
- * so TipTap edits pure body content while frontmatter is preserved losslessly in a collapsible card.
- */
-export function extractFrontmatter(markdown: string): FrontmatterSplit {
-  const normalized = markdown.replace(/\r\n/g, "\n");
-  const match = normalized.match(/^---\n([\s\S]*?)\n---(?:\n+|$)/);
-  if (!match) {
-    return { frontmatter: null, body: normalized };
-  }
-  return {
-    frontmatter: match[1],
-    body: normalized.slice(match[0].length),
-  };
-}
-
-export function combineFrontmatter(
-  frontmatter: string | null,
-  body: string,
-): string {
-  if (frontmatter === null) return body;
-  const trimmedFm = frontmatter.replace(/\r\n/g, "\n").trimEnd();
-  const cleanBody = body.replace(/^\n+/, "");
-  return `---\n${trimmedFm}\n---\n\n${cleanBody}`;
-}
-
 /**
  * Convert CommonMark + GFM Markdown (including tables, task lists, ==highlight==, images)
  * into sanitized TipTap-compatible HTML.

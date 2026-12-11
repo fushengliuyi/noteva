@@ -1,5 +1,6 @@
 import type { DocumentSession } from "../types/document";
-import { extractFrontmatter, markdownToHtml } from "./markdownCodec";
+import { extractFrontmatter } from "./frontmatter";
+import { markdownToHtml } from "./markdownCodec";
 
 function escapeHtml(text: string): string {
   return text

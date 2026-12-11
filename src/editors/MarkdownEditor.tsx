@@ -50,6 +50,8 @@ import {
 import {
   combineFrontmatter,
   extractFrontmatter,
+} from "../core/frontmatter";
+import {
   markdownToHtml,
   tiptapJsonToMarkdown,
 } from "../core/markdownCodec";

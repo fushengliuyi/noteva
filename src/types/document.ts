@@ -1,4 +1,4 @@
-export type FileEncoding = "utf-8" | "utf-8-bom" | "gb18030";
+export type FileEncoding = "utf-8" | "utf-8-bom" | "gb18030" | "utf-16le" | "utf-16be";
 export type FileEol = "lf" | "crlf";
 export type ThemeMode = "paper" | "mist" | "night";
 

@@ -1,5 +1,5 @@
 import type { OutlineItem } from "../types/document";
-import { extractFrontmatter } from "./markdownCodec";
+import { extractFrontmatter } from "./frontmatter";
 
 /** `fileType` is the lowercase extension of the file being edited. */
 export function extractOutline(content: string, fileType: string): OutlineItem[] {

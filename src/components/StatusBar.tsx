@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlignCenter,
+  ArrowUpCircle,
   Code2,
   Copy,
   FileDown,
@@ -29,6 +30,7 @@ interface StatusBarProps {
   rootLabel: string;
   checkingUpdates: boolean;
   autoCheckUpdates: boolean;
+  availableUpdateVersion: string | null;
   onToggleMarkdownSourceMode: () => void;
   onSaveAs: () => void;
   onCycleEncoding: (next: FileEncoding) => void;
@@ -42,6 +44,7 @@ interface StatusBarProps {
   onPrint: () => void;
   onCheckUpdates: () => void;
   onToggleAutoCheckUpdates: () => void;
+  onOpenUpdate: () => void;
 }
 
 const THEME_LABELS: Record<ThemeMode, string> = {
@@ -54,6 +57,8 @@ const ENCODING_LABELS: Record<FileEncoding, string> = {
   "utf-8": "UTF-8",
   "utf-8-bom": "UTF-8 BOM",
   gb18030: "GB18030",
+  "utf-16le": "UTF-16 LE",
+  "utf-16be": "UTF-16 BE",
 };
 
 const ENCODING_ORDER: FileEncoding[] = ["utf-8", "utf-8-bom", "gb18030"];
@@ -91,6 +96,7 @@ export function StatusBar({
   rootLabel,
   checkingUpdates,
   autoCheckUpdates,
+  availableUpdateVersion,
   onToggleMarkdownSourceMode,
   onSaveAs,
   onCycleEncoding,
@@ -104,6 +110,7 @@ export function StatusBar({
   onPrint,
   onCheckUpdates,
   onToggleAutoCheckUpdates,
+  onOpenUpdate,
 }: StatusBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -189,6 +196,12 @@ export function StatusBar({
             aria-expanded={menuOpen}
           >
             <MoreHorizontal size={15} />
+            {availableUpdateVersion && !checkingUpdates && (
+              <span
+                className="status-update-dot"
+                title={`发现新版本 v${availableUpdateVersion}`}
+              />
+            )}
           </button>
 
           {menuOpen && (
@@ -267,6 +280,15 @@ export function StatusBar({
               </button>
               <div className="status-menu-divider" />
               <div className="status-menu-section">应用</div>
+              {availableUpdateVersion && (
+                <button type="button" onClick={runAndClose(onOpenUpdate)}>
+                  <ArrowUpCircle size={13} />
+                  <span>发现新版本</span>
+                  <span className="status-menu-value">
+                    v{availableUpdateVersion}
+                  </span>
+                </button>
+              )}
               <button type="button" onClick={runAndClose(onCheckUpdates)}>
                 <RefreshCw
                   size={13}
@@ -283,6 +305,10 @@ export function StatusBar({
                   {autoCheckUpdates ? "开" : "关"}
                 </span>
               </button>
+              <div className="status-menu-version">
+                <span>Noteva</span>
+                <span className="status-menu-value">v{__APP_VERSION__}</span>
+              </div>
             </div>
           )}
         </div>

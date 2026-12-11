@@ -16,11 +16,6 @@ import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { UpdateModal, type UpdatePhase } from "./components/UpdateModal";
-import {
-  copyAsRichText,
-  downloadStandaloneHtml,
-  printDocumentAsPdf,
-} from "./core/exportUtils";
 import { baseNameOf, editorKindFor, extensionOf } from "./core/fileKind";
 import { extractOutline } from "./core/outline";
 import { joinFolderPath, parentDirOf } from "./core/paths";
@@ -214,7 +209,9 @@ export function App() {
           setUpdatePhase("available");
           setUpdateProgress(null);
           setUpdateError(null);
-          setUpdateOpen(true);
+          // Auto checks stay in the background: the status menu shows a quiet
+          // "发现新版本" entry instead of interrupting with the modal.
+          setUpdateOpen(manual);
         } else if (manual) {
           showToast("当前已是最新版本");
         }
@@ -1208,6 +1205,7 @@ export function App() {
           rootLabel={activeLocationLabel}
           checkingUpdates={checkingUpdates}
           autoCheckUpdates={autoCheckUpdates}
+          availableUpdateVersion={updateInfo?.version ?? null}
           onToggleMarkdownSourceMode={() => setMarkdownSourceMode((v) => !v)}
           onSaveAs={() => {
             const current = activeSessionRef.current;
@@ -1225,19 +1223,31 @@ export function App() {
           onToggleTypewriterMode={() => setTypewriterMode((v) => !v)}
           onOpenShortcuts={() => setShortcutsOpen(true)}
           onCopyRichText={() => {
-            if (!activeSession) return;
-            void copyAsRichText(activeSession).then(() =>
-              showToast("已复制为富文本"),
-            );
+            const current = activeSession;
+            if (!current) return;
+            void import("./core/exportUtils")
+              .then(({ copyAsRichText }) => copyAsRichText(current))
+              .then(() => showToast("已复制为富文本"))
+              .catch(() => showToast("复制失败，请重试"));
           }}
           onExportHtml={() => {
-            if (!activeSession) return;
-            downloadStandaloneHtml(activeSession);
-            showToast("已导出 HTML");
+            const current = activeSession;
+            if (!current) return;
+            void import("./core/exportUtils").then(
+              ({ downloadStandaloneHtml }) => {
+                downloadStandaloneHtml(current);
+                showToast("已导出 HTML");
+              },
+            );
           }}
-          onPrint={() => printDocumentAsPdf()}
+          onPrint={() =>
+            void import("./core/exportUtils").then(({ printDocumentAsPdf }) =>
+              printDocumentAsPdf(),
+            )
+          }
           onCheckUpdates={() => void checkUpdates(true)}
           onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
+          onOpenUpdate={() => setUpdateOpen(true)}
         />
       </main>
 

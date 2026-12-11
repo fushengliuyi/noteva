@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  combineFrontmatter,
-  extractFrontmatter,
-  markdownToHtml,
-  tiptapJsonToMarkdown,
-} from "./markdownCodec";
+import { combineFrontmatter, extractFrontmatter } from "./frontmatter";
+import { markdownToHtml, tiptapJsonToMarkdown } from "./markdownCodec";
 
 describe("markdownCodec", () => {
   it("extracts and losslessly recombines YAML frontmatter", () => {
