@@ -2,12 +2,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import {
-  isBlockedSensitivePath,
-  scanTextForSecrets,
-} from "../core/secretScanner";
 import { extensionOf } from "../core/fileKind";
-import { makeConflictCopyPath, threeWayMerge } from "../core/threeWayMerge";
 import type {
   CrashDraftRecord,
   ReadDocumentPayload,
@@ -15,15 +10,6 @@ import type {
   SearchMatch,
   WriteDocumentPayload,
 } from "../types/document";
-import type {
-  DeviceFlowStart,
-  GithubRepoSummary,
-  SecretFinding,
-  SyncBinding,
-  SyncConflictCopy,
-  SyncExecutionReport,
-  SyncPreviewReport,
-} from "../types/sync";
 import type {
   AuthorizedPath,
   FileNode,
@@ -146,67 +132,6 @@ const tauriClient: NotevaIpcClient = {
     return invoke<void>("clear_path_crash_draft", { path });
   },
 
-  async ensureFolderWorkspace(rootPath) {
-    const ws = await invoke<{ id: string }>("open_workspace", {
-      rootPath,
-      workspaceId: null,
-    });
-    return { id: ws.id };
-  },
-
-  getSyncBinding(workspaceId) {
-    return invoke<SyncBinding | null>("get_sync_binding", { workspaceId });
-  },
-
-  checkLocalGitRepo(workspaceId) {
-    return invoke<boolean>("check_local_git_repo", { workspaceId });
-  },
-
-  githubStartDeviceFlow(clientId) {
-    return invoke<DeviceFlowStart>("github_start_device_flow", { clientId });
-  },
-
-  githubPollDeviceFlow(clientId, deviceCode) {
-    return invoke<string | null>("github_poll_device_flow", {
-      clientId,
-      deviceCode,
-    });
-  },
-
-  async githubConnectWithPat(token) {
-    const [login, repos] = await invoke<[string, GithubRepoSummary[]]>(
-      "github_connect_with_pat",
-      { token },
-    );
-    return { login, repos };
-  },
-
-  githubListRepos(accountLogin) {
-    return invoke<GithubRepoSummary[]>("github_list_repos", { accountLogin });
-  },
-
-  previewGithubSync(workspaceId, ignoreRules) {
-    return invoke<SyncPreviewReport>("preview_github_sync", {
-      workspaceId,
-      ignoreRules,
-    });
-  },
-
-  bindGithubSync(params) {
-    return invoke<SyncBinding>("bind_github_sync", params);
-  },
-
-  disconnectGithubSync(workspaceId, revokeCredentials = false) {
-    return invoke<void>("disconnect_github_sync", {
-      workspaceId,
-      revokeCredentials,
-    });
-  },
-
-  runGithubSync(workspaceId) {
-    return invoke<SyncExecutionReport>("run_github_sync", { workspaceId });
-  },
-
   async subscribeFsChanged(handler) {
     return listen<FsChangedPayload>("workspace:fs-changed", (ev) =>
       handler(ev.payload),
@@ -286,10 +211,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
   files.set(`${DEMO_FOLDER}/notes.txt`, "随手记：任何文本文件都可以打开编辑。\n");
 
   const recents: RecentFile[] = [];
-    const drafts = new Map<string, CrashDraftRecord>();
-  const bindings = new Map<string, SyncBinding>();
-  const remote = new Map<string, Record<string, string>>();
-  const base = new Map<string, Record<string, string>>();
+  const drafts = new Map<string, CrashDraftRecord>();
 
   const remember = (path: string): AuthorizedPath => {
     const name = path.split("/").pop() ?? path;
@@ -481,186 +403,6 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async clearCrashDraft(path) {
       drafts.delete(path);
-    },
-
-    async ensureFolderWorkspace(rootPath) {
-      return { id: `folder:${rootPath}` };
-    },
-
-    async getSyncBinding(workspaceId) {
-      return bindings.get(workspaceId) ?? null;
-    },
-
-    async checkLocalGitRepo() {
-      return false;
-    },
-
-    async githubStartDeviceFlow() {
-      return {
-        deviceCode: "preview-device-code",
-        userCode: "NTVA-8421",
-        verificationUri: "https://github.com/login/device",
-        expiresIn: 900,
-        interval: 5,
-      };
-    },
-
-    async githubPollDeviceFlow() {
-      return "demo-user";
-    },
-
-    async githubConnectWithPat(token) {
-      if (!token.trim()) throw new Error("请输入有效的 Fine-grained PAT");
-      return {
-        login: "demo-user",
-        repos: [
-          {
-            id: 10001,
-            owner: "demo-user",
-            name: "noteva-private-vault",
-            fullName: "demo-user/noteva-private-vault",
-            private: true,
-            defaultBranch: "main",
-          },
-        ],
-      };
-    },
-
-    async githubListRepos() {
-      return (await this.githubConnectWithPat("preview")).repos;
-    },
-
-    async previewGithubSync(workspaceId, ignoreRules) {
-      const root = workspaceId.replace(/^folder:/, "");
-      const includedFiles: string[] = [];
-      const excludedFiles: string[] = [];
-      const secretFindings: SecretFinding[] = [];
-      let totalBytes = 0;
-      for (const [path, content] of files) {
-        if (!path.startsWith(`${root}/`)) continue;
-        const relPath = path.slice(root.length + 1);
-        const ignored = ignoreRules.some(
-          (r) => r.trim() && relPath.includes(r.trim()),
-        );
-        if (ignored || isBlockedSensitivePath(relPath)) {
-          excludedFiles.push(relPath);
-          continue;
-        }
-        includedFiles.push(relPath);
-        totalBytes += new TextEncoder().encode(content).length;
-        secretFindings.push(...scanTextForSecrets(relPath, content));
-      }
-      return {
-        workspaceId,
-        hasLocalGitDir: false,
-        includedFiles: includedFiles.sort(),
-        totalBytes,
-        excludedFiles,
-        secretFindings,
-      };
-    },
-
-    async bindGithubSync(params) {
-      const record: SyncBinding = {
-        workspaceId: params.workspaceId,
-        provider: "github",
-        accountLogin: params.accountLogin,
-        repoOwner: params.repoOwner,
-        repoName: params.repoName,
-        repoId: params.repoId,
-        branch: params.branch,
-        subPath: params.subPath,
-        lastCommitSha: null,
-        autoSyncEnabled: params.autoSyncEnabled,
-        ignoreRulesJson: JSON.stringify(params.ignoreRules),
-        lastSyncedAt: null,
-      };
-      bindings.set(params.workspaceId, record);
-      return record;
-    },
-
-    async disconnectGithubSync(workspaceId) {
-      bindings.delete(workspaceId);
-    },
-
-    async runGithubSync(workspaceId) {
-      const binding = bindings.get(workspaceId);
-      if (!binding) throw new Error("尚未绑定私有仓库");
-      const root = workspaceId.replace(/^folder:/, "");
-      const preview = await this.previewGithubSync(
-        workspaceId,
-        JSON.parse(binding.ignoreRulesJson || "[]"),
-      );
-      if (preview.secretFindings.length > 0) {
-        const first = preview.secretFindings[0];
-        throw new Error(
-          `检测到疑似敏感凭证（${first.relPath} 第 ${first.line} 行：${first.rule}），已中止上传。`,
-        );
-      }
-      const localMap: Record<string, string> = {};
-      for (const [path, content] of files) {
-        if (path.startsWith(`${root}/`)) {
-          localMap[path.slice(root.length + 1)] = content;
-        }
-      }
-      const remoteMap = remote.get(workspaceId) ?? {};
-      const baseMap = base.get(workspaceId) ?? {};
-      const conflicts: SyncConflictCopy[] = [];
-      let pushed = 0;
-      let pulled = 0;
-      let merged = 0;
-      const allPaths = new Set([
-        ...Object.keys(localMap),
-        ...Object.keys(remoteMap),
-      ]);
-      for (const relPath of allPaths) {
-        if (!preview.includedFiles.includes(relPath) && !(relPath in remoteMap)) {
-          continue;
-        }
-        const localContent = localMap[relPath];
-        const remoteContent = remoteMap[relPath];
-        const baseContent = baseMap[relPath] ?? "";
-        if (localContent !== undefined && remoteContent === undefined) {
-          remoteMap[relPath] = localContent;
-          baseMap[relPath] = localContent;
-          pushed++;
-        } else if (localContent === undefined && remoteContent !== undefined) {
-          files.set(`${root}/${relPath}`, remoteContent);
-          baseMap[relPath] = remoteContent;
-          pulled++;
-        } else if (
-          localContent !== undefined &&
-          remoteContent !== undefined &&
-          localContent !== remoteContent
-        ) {
-          const outcome = threeWayMerge(baseContent, localContent, remoteContent);
-          if (outcome.status === "merged") {
-            files.set(`${root}/${relPath}`, outcome.content);
-            remoteMap[relPath] = outcome.content;
-            baseMap[relPath] = outcome.content;
-            merged++;
-            pushed++;
-          } else {
-            const copyPath = makeConflictCopyPath(relPath);
-            files.set(`${root}/${copyPath}`, remoteContent);
-            conflicts.push({ relPath, conflictCopyPath: copyPath });
-          }
-        }
-      }
-      remote.set(workspaceId, remoteMap);
-      base.set(workspaceId, baseMap);
-      const syncedAt = Date.now();
-      binding.lastCommitSha = `sim-${syncedAt.toString(16).slice(-7)}`;
-      binding.lastSyncedAt = syncedAt;
-      return {
-        pushedCount: pushed,
-        pulledCount: pulled,
-        mergedCount: merged,
-        deletedLocalCount: 0,
-        conflicts,
-        commitSha: binding.lastCommitSha,
-        syncedAt,
-      };
     },
 
     async subscribeFsChanged() {

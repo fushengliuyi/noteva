@@ -14,7 +14,6 @@ import { SearchModal } from "./components/SearchModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
-import { SyncDrawer } from "./components/SyncDrawer";
 import { TabBar } from "./components/TabBar";
 import { UpdateModal, type UpdatePhase } from "./components/UpdateModal";
 import {
@@ -115,7 +114,7 @@ function createUntitledSession(seq: number): DocumentSession {
   };
 }
 
-type RightPanelTab = "none" | "outline" | "sync";
+type RightPanelTab = "none" | "outline";
 
 export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -137,7 +136,6 @@ export function App() {
   const [tree, setTree] = useState<FileNode[]>([]);
   const [folderLoading, setFolderLoading] = useState(false);
   const [recentFiles, setRecentFiles] = useState<RecentFile[]>([]);
-  const [syncWorkspaceId, setSyncWorkspaceId] = useState<string | null>(null);
 
   const [tabs, setTabs] = useState<DocumentSession[]>([]);
   const [activeKey, setActiveKey] = useState<string | null>(null);
@@ -469,12 +467,7 @@ export function App() {
       setFolder(authorized);
       setFolderLoading(true);
       try {
-        const [nodes, workspace] = await Promise.all([
-          ipc.scanFolder(authorized.path),
-          ipc.ensureFolderWorkspace(authorized.path),
-        ]);
-        setTree(nodes);
-        setSyncWorkspaceId(workspace.id);
+        setTree(await ipc.scanFolder(authorized.path));
       } catch (err) {
         showToast(`无法打开文件夹：${(err as Error)?.message ?? err}`);
         setTree([]);
@@ -574,9 +567,7 @@ export function App() {
   const handleCloseFolder = useCallback(() => {
     setFolder(null);
     setTree([]);
-    setSyncWorkspaceId(null);
-    if (rightPanel === "sync") setRightPanel("none");
-  }, [rightPanel]);
+  }, []);
 
   // Initial load: files passed on the command line (Open with), otherwise a blank tab.
   useEffect(() => {
@@ -1074,7 +1065,7 @@ export function App() {
             <button
               type="button"
               className={`icon-btn ${rightPanel !== "none" ? "active" : ""}`}
-              title="侧栏：大纲 / 同步"
+              title="侧栏：大纲"
               onClick={() =>
                 setRightPanel((prev) => (prev === "none" ? "outline" : "none"))
               }
@@ -1165,12 +1156,10 @@ export function App() {
                 }}
               >
                 <div className="drawer-tabs" role="tablist">
-                  {(
-                    [
-                      { id: "outline", label: "大纲" },
-                      ...(folder ? [{ id: "sync", label: "同步" }] : []),
-                    ] as Array<{ id: RightPanelTab; label: string }>
-                  ).map((tab) => (
+                  {([{ id: "outline", label: "大纲" }] as Array<{
+                    id: RightPanelTab;
+                    label: string;
+                  }>).map((tab) => (
                     <button
                       key={tab.id}
                       type="button"
@@ -1202,28 +1191,6 @@ export function App() {
                   ) : (
                     <div className="right-panel-body">
                       <div className="panel-empty">请先打开一篇文档以查看大纲</div>
-                    </div>
-                  ))}
-                {rightPanel === "sync" &&
-                  (folder && syncWorkspaceId ? (
-                    <SyncDrawer
-                      workspaceId={syncWorkspaceId}
-                      rootPath={folder.path}
-                      onSyncCompleted={async () => {
-                        await refreshFolder(folder.path);
-                        await refreshRecents();
-                        if (activeSessionRef.current?.path) {
-                          await handleReloadFromDisk();
-                        }
-                        showToast("GitHub 私有仓库同步完成");
-                      }}
-                      onSyncModeChanged={() => {}}
-                    />
-                  ) : (
-                    <div className="right-panel-body">
-                      <div className="panel-empty">
-                        打开一个文件夹后即可为它配置可选的 GitHub 私有同步
-                      </div>
                     </div>
                   ))}
               </aside>

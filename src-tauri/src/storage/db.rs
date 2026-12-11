@@ -24,7 +24,6 @@ pub struct WorkspaceRecord {
     pub pinned: bool,
     pub last_opened_at: i64,
     pub ui_state_json: String,
-    pub sync_mode: String,
     pub roots_json: String,
 }
 
@@ -54,40 +53,9 @@ pub struct CrashDraftRecord {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncBindingRecord {
-    pub workspace_id: String,
-    pub provider: String,
-    pub account_login: String,
-    pub repo_owner: String,
-    pub repo_name: String,
-    pub repo_id: i64,
-    pub branch: String,
-    pub sub_path: String,
-    pub last_commit_sha: Option<String>,
-    pub last_tree_sha: Option<String>,
-    pub auto_sync_enabled: bool,
-    pub ignore_rules_json: String,
-    pub last_synced_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncFileStateRecord {
-    pub workspace_id: String,
-    pub root_path: String,
-    pub rel_path: String,
-    pub base_blob_sha256: Option<String>,
-    pub remote_git_sha: String,
-    pub local_mtime_ms: i64,
-    pub local_size: i64,
-    pub sync_status: String,
-}
-
 /// Thread-safe AppData metadata store.
 /// The inner `rusqlite::Connection` is not `Sync`, so it lives inside a `Mutex`;
-/// this lets `&AppDb` be shared safely across async sync tasks and Tauri state.
+/// this lets `&AppDb` be shared safely across async tasks and Tauri state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentFileRecord {
@@ -121,8 +89,7 @@ fn map_row_workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRecor
         pinned: row.get::<_, i64>(3)? != 0,
         last_opened_at: row.get(4)?,
         ui_state_json: row.get(5)?,
-        sync_mode: row.get(6)?,
-        roots_json: row.get(7)?,
+        roots_json: row.get(6)?,
     })
 }
 
@@ -158,7 +125,6 @@ impl AppDb {
                 pinned            INTEGER DEFAULT 0,
                 last_opened_at    INTEGER NOT NULL,
                 ui_state_json     TEXT NOT NULL,
-                sync_mode         TEXT DEFAULT 'local_only',
                 roots_json        TEXT NOT NULL DEFAULT '[]'
             );
 
@@ -183,38 +149,10 @@ impl AppDb {
                 created_at        INTEGER NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS sync_bindings (
-                workspace_id      TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
-                provider          TEXT NOT NULL DEFAULT 'github',
-                account_login     TEXT NOT NULL,
-                repo_owner        TEXT NOT NULL,
-                repo_name         TEXT NOT NULL,
-                repo_id           INTEGER NOT NULL,
-                branch            TEXT NOT NULL DEFAULT 'main',
-                sub_path          TEXT NOT NULL DEFAULT '',
-                last_commit_sha   TEXT,
-                last_tree_sha     TEXT,
-                auto_sync_enabled INTEGER DEFAULT 0,
-                ignore_rules_json TEXT NOT NULL,
-                last_synced_at    INTEGER
-            );
-
             CREATE TABLE IF NOT EXISTS recent_files (
                 path              TEXT PRIMARY KEY,
                 file_name         TEXT NOT NULL,
                 last_opened_at    INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS sync_file_states (
-                workspace_id      TEXT NOT NULL,
-                root_path         TEXT NOT NULL DEFAULT '',
-                rel_path          TEXT NOT NULL,
-                base_blob_sha256  TEXT REFERENCES content_blobs(sha256),
-                remote_git_sha    TEXT NOT NULL,
-                local_mtime_ms    INTEGER NOT NULL,
-                local_size        INTEGER NOT NULL,
-                sync_status       TEXT NOT NULL,
-                PRIMARY KEY (workspace_id, root_path, rel_path)
             );
             ",
         )?;
@@ -249,34 +187,6 @@ impl AppDb {
              CREATE INDEX IF NOT EXISTS idx_snapshots_file
                  ON file_snapshots(workspace_id, root_path, rel_path, created_at DESC);",
         )?;
-
-        if !has_column(&conn, "sync_file_states", "root_path")? {
-            conn.execute_batch(
-                "ALTER TABLE sync_file_states RENAME TO sync_file_states_legacy;
-                 CREATE TABLE sync_file_states (
-                     workspace_id      TEXT NOT NULL,
-                     root_path         TEXT NOT NULL DEFAULT '',
-                     rel_path          TEXT NOT NULL,
-                     base_blob_sha256  TEXT REFERENCES content_blobs(sha256),
-                     remote_git_sha    TEXT NOT NULL,
-                     local_mtime_ms    INTEGER NOT NULL,
-                     local_size        INTEGER NOT NULL,
-                     sync_status       TEXT NOT NULL,
-                     PRIMARY KEY (workspace_id, root_path, rel_path)
-                 );
-                 INSERT INTO sync_file_states (
-                     workspace_id, root_path, rel_path, base_blob_sha256,
-                     remote_git_sha, local_mtime_ms, local_size, sync_status
-                 )
-                 SELECT
-                     s.workspace_id,
-                     COALESCE((SELECT w.root_path FROM workspaces w WHERE w.id = s.workspace_id), ''),
-                     s.rel_path, s.base_blob_sha256,
-                     s.remote_git_sha, s.local_mtime_ms, s.local_size, s.sync_status
-                 FROM sync_file_states_legacy s;
-                 DROP TABLE sync_file_states_legacy;",
-            )?;
-        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -401,8 +311,8 @@ impl AppDb {
             None => {
                 let id = Uuid::new_v4().to_string();
                 conn.execute(
-                    "INSERT INTO workspaces (id, root_path, display_name, pinned, last_opened_at, ui_state_json, sync_mode, roots_json)
-                     VALUES (?1, ?2, ?3, 0, ?4, '{}', 'local_only', ?5)",
+                    "INSERT INTO workspaces (id, root_path, display_name, pinned, last_opened_at, ui_state_json, roots_json)
+                     VALUES (?1, ?2, ?3, 0, ?4, '{}', ?5)",
                     params![
                         &id,
                         root_path,
@@ -416,7 +326,7 @@ impl AppDb {
         };
 
         conn.query_row(
-            "SELECT id, root_path, display_name, pinned, last_opened_at, ui_state_json, sync_mode, roots_json
+            "SELECT id, root_path, display_name, pinned, last_opened_at, ui_state_json, roots_json
              FROM workspaces WHERE id = ?1",
             params![&id],
             map_row_workspace,
@@ -429,7 +339,7 @@ impl AppDb {
         let conn = self.lock()?;
         let record = conn
             .query_row(
-                "SELECT id, root_path, display_name, pinned, last_opened_at, ui_state_json, sync_mode, roots_json
+                "SELECT id, root_path, display_name, pinned, last_opened_at, ui_state_json, roots_json
                  FROM workspaces WHERE id = ?1",
                 params![id],
                 map_row_workspace,
@@ -441,7 +351,7 @@ impl AppDb {
     pub fn list_recent_workspaces(&self) -> Result<Vec<WorkspaceRecord>, AppError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, root_path, display_name, pinned, last_opened_at, ui_state_json, sync_mode, roots_json
+            "SELECT id, root_path, display_name, pinned, last_opened_at, ui_state_json, roots_json
              FROM workspaces
              ORDER BY pinned DESC, last_opened_at DESC
              LIMIT 30",
@@ -472,15 +382,6 @@ impl AppDb {
         Ok(())
     }
 
-    pub fn set_workspace_sync_mode(&self, id: &str, sync_mode: &str) -> Result<(), AppError> {
-        let conn = self.lock()?;
-        conn.execute(
-            "UPDATE workspaces SET sync_mode = ?1 WHERE id = ?2",
-            params![sync_mode, id],
-        )?;
-        Ok(())
-    }
-
     pub fn touch_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>, AppError> {
         let conn = self.lock()?;
         let now = now_ms();
@@ -493,7 +394,7 @@ impl AppDb {
         }
         let record = conn
             .query_row(
-                "SELECT id, root_path, display_name, pinned, last_opened_at, ui_state_json, sync_mode, roots_json
+                "SELECT id, root_path, display_name, pinned, last_opened_at, ui_state_json, roots_json
                  FROM workspaces WHERE id = ?1",
                 params![id],
                 map_row_workspace,
@@ -530,7 +431,7 @@ impl AppDb {
         )?;
         let record = conn
             .query_row(
-                "SELECT id, root_path, display_name, pinned, last_opened_at, ui_state_json, sync_mode, roots_json
+                "SELECT id, root_path, display_name, pinned, last_opened_at, ui_state_json, roots_json
                  FROM workspaces WHERE id = ?1",
                 params![id],
                 map_row_workspace,
@@ -892,170 +793,6 @@ impl AppDb {
             }
         }
         Ok(results)
-    }
-
-    pub fn get_sync_binding(
-        &self,
-        workspace_id: &str,
-    ) -> Result<Option<SyncBindingRecord>, AppError> {
-        let conn = self.lock()?;
-        let row = conn
-            .query_row(
-                "SELECT workspace_id, provider, account_login, repo_owner, repo_name, repo_id,
-                        branch, sub_path, last_commit_sha, last_tree_sha, auto_sync_enabled,
-                        ignore_rules_json, last_synced_at
-                 FROM sync_bindings WHERE workspace_id = ?1",
-                params![workspace_id],
-                |r| {
-                    Ok(SyncBindingRecord {
-                        workspace_id: r.get(0)?,
-                        provider: r.get(1)?,
-                        account_login: r.get(2)?,
-                        repo_owner: r.get(3)?,
-                        repo_name: r.get(4)?,
-                        repo_id: r.get(5)?,
-                        branch: r.get(6)?,
-                        sub_path: r.get(7)?,
-                        last_commit_sha: r.get(8)?,
-                        last_tree_sha: r.get(9)?,
-                        auto_sync_enabled: r.get::<_, i64>(10)? != 0,
-                        ignore_rules_json: r.get(11)?,
-                        last_synced_at: r.get(12)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(row)
-    }
-
-    pub fn save_sync_binding(&self, b: &SyncBindingRecord) -> Result<(), AppError> {
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO sync_bindings (
-                workspace_id, provider, account_login, repo_owner, repo_name, repo_id,
-                branch, sub_path, last_commit_sha, last_tree_sha, auto_sync_enabled,
-                ignore_rules_json, last_synced_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT(workspace_id) DO UPDATE SET
-                account_login = excluded.account_login,
-                repo_owner = excluded.repo_owner,
-                repo_name = excluded.repo_name,
-                repo_id = excluded.repo_id,
-                branch = excluded.branch,
-                sub_path = excluded.sub_path,
-                last_commit_sha = excluded.last_commit_sha,
-                last_tree_sha = excluded.last_tree_sha,
-                auto_sync_enabled = excluded.auto_sync_enabled,
-                ignore_rules_json = excluded.ignore_rules_json,
-                last_synced_at = excluded.last_synced_at",
-            params![
-                &b.workspace_id,
-                &b.provider,
-                &b.account_login,
-                &b.repo_owner,
-                &b.repo_name,
-                b.repo_id,
-                &b.branch,
-                &b.sub_path,
-                &b.last_commit_sha,
-                &b.last_tree_sha,
-                if b.auto_sync_enabled { 1 } else { 0 },
-                &b.ignore_rules_json,
-                b.last_synced_at
-            ],
-        )?;
-        conn.execute(
-            "UPDATE workspaces SET sync_mode = 'github_private' WHERE id = ?1",
-            params![&b.workspace_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_sync_binding(&self, workspace_id: &str) -> Result<(), AppError> {
-        let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM sync_file_states WHERE workspace_id = ?1",
-            params![workspace_id],
-        )?;
-        conn.execute(
-            "DELETE FROM sync_bindings WHERE workspace_id = ?1",
-            params![workspace_id],
-        )?;
-        conn.execute(
-            "UPDATE workspaces SET sync_mode = 'local_only' WHERE id = ?1",
-            params![workspace_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn list_sync_file_states(
-        &self,
-        workspace_id: &str,
-    ) -> Result<Vec<SyncFileStateRecord>, AppError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT workspace_id, root_path, rel_path, base_blob_sha256, remote_git_sha,
-                    local_mtime_ms, local_size, sync_status
-             FROM sync_file_states WHERE workspace_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![workspace_id], |r| {
-            Ok(SyncFileStateRecord {
-                workspace_id: r.get(0)?,
-                root_path: r.get(1)?,
-                rel_path: r.get(2)?,
-                base_blob_sha256: r.get(3)?,
-                remote_git_sha: r.get(4)?,
-                local_mtime_ms: r.get(5)?,
-                local_size: r.get(6)?,
-                sync_status: r.get(7)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
-    pub fn upsert_sync_file_state(&self, s: &SyncFileStateRecord) -> Result<(), AppError> {
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO sync_file_states (
-                workspace_id, root_path, rel_path, base_blob_sha256, remote_git_sha,
-                local_mtime_ms, local_size, sync_status
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(workspace_id, root_path, rel_path) DO UPDATE SET
-                base_blob_sha256 = excluded.base_blob_sha256,
-                remote_git_sha = excluded.remote_git_sha,
-                local_mtime_ms = excluded.local_mtime_ms,
-                local_size = excluded.local_size,
-                sync_status = excluded.sync_status",
-            params![
-                &s.workspace_id,
-                &s.root_path,
-                &s.rel_path,
-                &s.base_blob_sha256,
-                &s.remote_git_sha,
-                s.local_mtime_ms,
-                s.local_size,
-                &s.sync_status
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_sync_file_state(
-        &self,
-        workspace_id: &str,
-        root_path: &str,
-        rel_path: &str,
-    ) -> Result<(), AppError> {
-        let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM sync_file_states WHERE workspace_id = ?1 AND root_path = ?2 AND rel_path = ?3",
-            params![workspace_id, root_path, rel_path],
-        )?;
-        Ok(())
     }
 
     // ---------- Standalone-file mode (editor-first, no workspace) ----------

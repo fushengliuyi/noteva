@@ -40,17 +40,6 @@ pub(crate) fn workspace_roots(
     }
 }
 
-pub(crate) fn primary_workspace_root(
-    state: &State<'_, AppState>,
-    workspace_id: &str,
-) -> Result<String, AppError> {
-    let roots = workspace_roots(state, workspace_id)?;
-    roots
-        .into_iter()
-        .next()
-        .ok_or_else(|| AppError::InvalidPath("Workspace has no mounted folders".into()))
-}
-
 /// Verify that `root_path` is an explicitly authorized root of `workspace_id`
 /// and return its canonical filesystem `PathBuf`.
 pub(crate) fn resolve_workspace_root(

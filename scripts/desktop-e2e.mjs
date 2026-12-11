@@ -105,14 +105,6 @@ const EXPRESSION = `
       const search = await invoke('search_folder_text', { rootPath: docsRoot, query: 'Noteva' });
       out.searchHits = search.length;
 
-      const ws = await invoke('open_workspace', { rootPath: docsRoot, workspaceId: null });
-      const preview = await invoke('preview_github_sync', { workspaceId: ws.id, ignoreRules: [] });
-      out.syncPreview = {
-        hasLocalGitDir: preview.hasLocalGitDir,
-        includedCount: preview.includedFiles.length,
-        secretFindings: preview.secretFindings.length,
-      };
-
       await invoke('write_path_crash_draft', {
         path: docsRoot + '/architecture.md',
         content: 'desktop e2e draft',

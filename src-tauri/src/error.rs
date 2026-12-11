@@ -14,10 +14,6 @@ pub enum AppError {
     ExternalConflict { disk_sha256: String },
     #[error("Snapshot not found: {0}")]
     SnapshotNotFound(String),
-    #[error("Sync error: {0}")]
-    Sync(String),
-    #[error("Keyring error: {0}")]
-    Keyring(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Database error: {0}")]
@@ -50,8 +46,6 @@ impl Serialize for AppError {
                 ("EXTERNAL_CONFLICT", Some(disk_sha256.clone()))
             }
             AppError::SnapshotNotFound(_) => ("SNAPSHOT_NOT_FOUND", None),
-            AppError::Sync(_) => ("SYNC_ERROR", None),
-            AppError::Keyring(_) => ("KEYRING_ERROR", None),
             AppError::Io(_) => ("IO_ERROR", None),
             AppError::Db(_) => ("DB_ERROR", None),
             AppError::Trash(_) => ("TRASH_ERROR", None),

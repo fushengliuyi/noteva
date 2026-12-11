@@ -4,7 +4,6 @@ mod error;
 mod fs;
 mod security;
 mod storage;
-mod sync;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -104,16 +103,6 @@ pub fn run() {
             commands::snapshot::read_snapshot_content,
             commands::snapshot::set_snapshot_pinned,
             commands::snapshot::restore_snapshot,
-            commands::sync::get_sync_binding,
-            commands::sync::check_local_git_repo,
-            commands::sync::github_start_device_flow,
-            commands::sync::github_poll_device_flow,
-            commands::sync::github_connect_with_pat,
-            commands::sync::github_list_repos,
-            commands::sync::preview_github_sync,
-            commands::sync::bind_github_sync,
-            commands::sync::disconnect_github_sync,
-            commands::sync::run_github_sync,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Noteva desktop application");

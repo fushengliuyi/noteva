@@ -77,7 +77,7 @@ function formatSaveStatus(session: DocumentSession): string {
           })}`
         : "已保存";
     default:
-      return "已同步";
+      return "已保存";
   }
 }
 

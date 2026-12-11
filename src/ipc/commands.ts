@@ -8,13 +8,6 @@ import type {
   WriteDocumentPayload,
 } from "../types/document";
 import type {
-  DeviceFlowStart,
-  GithubRepoSummary,
-  SyncBinding,
-  SyncExecutionReport,
-  SyncPreviewReport,
-} from "../types/sync";
-import type {
   AuthorizedPath,
   FileNode,
   RecentFile,
@@ -66,40 +59,6 @@ export interface NotevaIpcClient {
   }): Promise<void>;
   listCrashDrafts(): Promise<CrashDraftRecord[]>;
   clearCrashDraft(path: string): Promise<void>;
-
-  // Optional per-folder GitHub private repo sync (folder must be open)
-  ensureFolderWorkspace(rootPath: string): Promise<{ id: string }>;
-  getSyncBinding(workspaceId: string): Promise<SyncBinding | null>;
-  checkLocalGitRepo(workspaceId: string): Promise<boolean>;
-  githubStartDeviceFlow(clientId: string): Promise<DeviceFlowStart>;
-  githubPollDeviceFlow(
-    clientId: string,
-    deviceCode: string,
-  ): Promise<string | null>;
-  githubConnectWithPat(
-    token: string,
-  ): Promise<{ login: string; repos: GithubRepoSummary[] }>;
-  githubListRepos(accountLogin: string): Promise<GithubRepoSummary[]>;
-  previewGithubSync(
-    workspaceId: string,
-    ignoreRules: string[],
-  ): Promise<SyncPreviewReport>;
-  bindGithubSync(params: {
-    workspaceId: string;
-    accountLogin: string;
-    repoOwner: string;
-    repoName: string;
-    repoId: number;
-    branch: string;
-    subPath: string;
-    autoSyncEnabled: boolean;
-    ignoreRules: string[];
-  }): Promise<SyncBinding>;
-  disconnectGithubSync(
-    workspaceId: string,
-    revokeCredentials?: boolean,
-  ): Promise<void>;
-  runGithubSync(workspaceId: string): Promise<SyncExecutionReport>;
 
   // Folder watching (only when a folder is open)
   subscribeFsChanged(

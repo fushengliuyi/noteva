@@ -384,24 +384,6 @@ textarea {
   cursor: not-allowed;
 }
 
-.danger-outline-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 7px 12px;
-  border: 1px solid var(--danger);
-  border-radius: 7px;
-  background: transparent;
-  color: var(--danger);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.danger-outline-btn.full {
-  width: 100%;
-}
-
 .tree-scroll {
   flex: 1;
   overflow-y: auto;
@@ -777,260 +759,6 @@ textarea {
   color: var(--text-muted);
 }
 
-.diff-viewer {
-  flex: 1;
-  margin: 0;
-  padding: 10px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.55;
-  overflow: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.diff-viewer.tall {
-  max-height: 360px;
-}
-
-.diff-added {
-  background: rgba(34, 197, 94, 0.16);
-  color: var(--text-primary);
-}
-
-.diff-removed {
-  background: rgba(239, 68, 68, 0.16);
-  text-decoration: line-through;
-  color: var(--text-secondary);
-}
-
-.diff-unchanged {
-  color: var(--text-muted);
-}
-
-/* GitHub Sync Drawer */
-.sync-privacy-note {
-  display: flex;
-  gap: 8px;
-  padding: 10px;
-  border-radius: 8px;
-  background: var(--trust-bg);
-  color: var(--trust-fg);
-  font-size: 12px;
-  line-height: 1.55;
-}
-
-.sync-privacy-note p {
-  margin: 4px 0 0;
-}
-
-.sync-auth-tabs {
-  display: flex;
-  gap: 4px;
-  margin-top: 8px;
-}
-
-.sync-auth-tabs button {
-  flex: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 6px 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.sync-auth-tabs button.active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 500;
-}
-
-.sync-form {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.sync-form label {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
-.sync-form input[type="text"],
-.sync-form input[type="password"],
-.sync-form select {
-  width: 100%;
-  padding: 6px 9px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
-  background: var(--bg-elevated);
-  color: var(--text-primary);
-  font-size: 12.5px;
-  outline: none;
-}
-
-.inline-input-row {
-  display: flex;
-  gap: 6px;
-}
-
-.inline-input-row button {
-  padding: 6px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
-  background: var(--bg-elevated);
-  color: var(--text-primary);
-  font-size: 12px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.checkbox-row,
-.checkbox-warning {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.checkbox-warning {
-  padding: 8px;
-  border-radius: 7px;
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.device-code-box {
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  font-size: 12px;
-}
-
-.device-code-value {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-family: var(--font-mono);
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: var(--accent);
-}
-
-.device-code-value button {
-  border: none;
-  background: var(--bg-hover);
-  color: var(--text-primary);
-  padding: 5px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.sync-account-badge {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--trust-fg);
-  background: var(--trust-bg);
-  padding: 5px 9px;
-  border-radius: 6px;
-}
-
-.sync-preview-card,
-.sync-status-card,
-.sync-report-card {
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.sync-preview-title,
-.sync-repo-title,
-.sync-report-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.preview-file-list {
-  margin: 0;
-  padding-left: 16px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.sync-bound-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.sync-meta-row {
-  display: flex;
-  justify-content: space-between;
-  color: var(--text-muted);
-  font-size: 11.5px;
-}
-
-.sync-report-stats {
-  display: flex;
-  gap: 10px;
-  color: var(--text-secondary);
-}
-
-.sync-alert {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.sync-alert.danger {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.conflict-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-top: 6px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.conflict-row button {
-  padding: 3px 8px;
-  border-radius: 5px;
-  border: 1px solid var(--danger);
-  background: var(--danger-soft);
-  color: var(--danger);
-  font-size: 11.5px;
-  cursor: pointer;
-}
 
 .spin {
   animation: spin 1s linear infinite;
@@ -2062,8 +1790,7 @@ textarea {
   white-space: nowrap;
 }
 
-.shortcuts-modal,
-.conflict-modal {
+.shortcuts-modal {
   padding: 16px 18px;
 }
 
@@ -2080,8 +1807,7 @@ textarea {
   gap: 8px;
 }
 
-.modal-header h3,
-.conflict-modal h3 {
+.modal-header h3 {
   margin: 0;
   font-size: 15px;
 }
@@ -2798,24 +2524,6 @@ textarea {
 }
 
 .outline-item.level-1 { font-weight: 600; color: var(--text-primary); }
-
-.sync-scope-hint {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--text-muted);
-  padding: 6px 9px;
-  border-radius: 7px;
-  background: var(--bg-hover);
-}
-
-.sync-scope-hint code {
-  font-family: var(--font-mono);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 /* ============ Status bar refinements ============ */
 .status-divider {
