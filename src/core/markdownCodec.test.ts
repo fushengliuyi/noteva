@@ -351,3 +351,82 @@ describe("markdownCodec callouts", () => {
     expect(md).toBe("> 普通引用\n");
   });
 });
+
+describe("markdownCodec highlight parsing and inline code spans", () => {
+  const codeText = (text: string) => ({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [{ type: "text", text, marks: [{ type: "code" }] }],
+      },
+    ],
+  });
+
+  it("does not turn == into highlights inside fenced code blocks", () => {
+    const md = [
+      "```js",
+      "if (a == b && c == d) {",
+      '  return "==raw==";',
+      "}",
+      "```",
+    ].join("\n");
+
+    const html = markdownToHtml(md);
+    expect(html).not.toContain("<mark>");
+    expect(html).toContain("a == b");
+    expect(html).toContain("==raw==");
+  });
+
+  it("does not turn == into highlights inside inline code spans", () => {
+    const html = markdownToHtml("Inline `a == b` and `==raw==` stay literal.");
+    expect(html).not.toContain("<mark>");
+    expect(html).toContain("<code>a == b</code>");
+    expect(html).toContain("<code>==raw==</code>");
+  });
+
+  it("still highlights ==text== outside code", () => {
+    const html = markdownToHtml("正文 ==高亮== 文本");
+    expect(html).toContain("<mark>高亮</mark>");
+  });
+
+  it("round-trips highlight marks through serialization", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "前 " },
+            { type: "text", text: "高亮", marks: [{ type: "highlight" }] },
+            { type: "text", text: " 后" },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toBe("前 ==高亮== 后\n");
+    expect(markdownToHtml(md)).toContain("<mark>高亮</mark>");
+  });
+
+  it("wraps inline code containing backticks with a longer fence", () => {
+    const md = tiptapJsonToMarkdown(codeText("a`b"));
+
+    expect(md).toBe("``a`b``\n");
+    expect(markdownToHtml(md)).toContain("<code>a`b</code>");
+  });
+
+  it("pads inline code whose content starts with a backtick", () => {
+    const md = tiptapJsonToMarkdown(codeText("`x"));
+
+    expect(md).toBe("`` `x ``\n");
+    expect(markdownToHtml(md)).toContain("<code>`x</code>");
+  });
+
+  it("pads inline code whose content has leading and trailing spaces", () => {
+    const md = tiptapJsonToMarkdown(codeText(" a "));
+
+    expect(md).toBe("`  a  `\n");
+    expect(markdownToHtml(md)).toContain("<code> a </code>");
+  });
+});

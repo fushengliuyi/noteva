@@ -1,11 +1,36 @@
 import type { JSONContent } from "@tiptap/react";
 import DOMPurify from "dompurify";
-import { marked } from "marked";
+import { marked, type TokenizerAndRendererExtension } from "marked";
 
 marked.setOptions({
   gfm: true,
   breaks: false,
 });
+
+// Parse `==highlight==` as an inline token so the lexer never applies it to
+// fenced code blocks or inline code spans (a regex pre-pass would).
+const highlightExtension: TokenizerAndRendererExtension = {
+  name: "highlight",
+  level: "inline",
+  start(src) {
+    return src.match(/==/)?.index;
+  },
+  tokenizer(src) {
+    const match = /^==([^=\n]+?)==/.exec(src);
+    if (!match) return undefined;
+    return {
+      type: "highlight",
+      raw: match[0],
+      text: match[1],
+      tokens: this.lexer.inlineTokens(match[1]),
+    };
+  },
+  renderer(token) {
+    return `<mark>${this.parser.parseInline(token.tokens ?? [])}</mark>`;
+  },
+};
+
+marked.use({ extensions: [highlightExtension] });
 
 const CALLOUT_MARKER_RE = /^\s*\[!([A-Za-z]+)\]([+-])?/;
 const CALLOUT_MARKER_TYPES = new Set([
@@ -49,12 +74,7 @@ function stripTextPrefix(root: Element, length: number): void {
  * into sanitized TipTap-compatible HTML.
  */
 export function markdownToHtml(markdown: string): string {
-  // Support ==highlighted text== outside inline code spans.
-  const withHighlights = markdown.replace(
-    /(^|[^`])==([^=\n]+?)==/g,
-    "$1<mark>$2</mark>",
-  );
-  const rawHtml = marked.parse(withHighlights, { async: false });
+  const rawHtml = marked.parse(markdown, { async: false });
   if (typeof rawHtml !== "string") return "";
 
   const sanitized = DOMPurify.sanitize(rawHtml, {
@@ -152,13 +172,31 @@ export function markdownToHtml(markdown: string): string {
   return doc.body.innerHTML;
 }
 
+/** Wrap text in a CommonMark code span; the fence must be longer than any backtick run inside. */
+function serializeCodeSpan(text: string): string {
+  const runs = text.match(/`+/g);
+  const longestRun = runs ? Math.max(...runs.map((run) => run.length)) : 0;
+  const ticks = "`".repeat(longestRun + 1);
+  const first = text.charAt(0);
+  const last = text.charAt(text.length - 1);
+  // A leading/trailing backtick, or leading/trailing space (when the content
+  // is not all spaces), needs one padding space that the parser strips.
+  const pad =
+    first === "`" ||
+    last === "`" ||
+    ((first === " " || last === " ") && text.trim() !== "")
+      ? " "
+      : "";
+  return `${ticks}${pad}${text}${pad}${ticks}`;
+}
+
 function serializeMarks(node: JSONContent): string {
   const text = node.text ?? "";
   const marks = node.marks ?? [];
   if (marks.length === 0) return text;
 
   const hasCode = marks.some((m) => m.type === "code");
-  let out = hasCode ? `\`${text.replace(/`/g, "\\`")}\`` : text;
+  let out = hasCode ? serializeCodeSpan(text) : text;
 
   for (const mark of marks) {
     if (mark.type === "code") continue;

@@ -1,6 +1,6 @@
 [package]
 name = "noteva"
-version = "0.2.4"
+version = "0.2.5"
 description = "Local-first Feishu-style WYSIWYG Markdown & lightweight SQL/Python document editor"
 authors = ["Noteva Contributors"]
 edition = "2021"
