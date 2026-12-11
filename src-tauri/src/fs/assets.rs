@@ -6,9 +6,12 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::Serialize;
 
 use crate::error::AppError;
+use crate::fs::atomic::write_binary_atomic;
 use crate::security::resolve_new_within;
 
 const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "svg"];
+/// Pasted images are bounded so a stray multi-hundred-MB paste cannot fill the disk.
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +37,13 @@ pub fn save_image_asset_to_workspace(
     let bytes = BASE64
         .decode(base64_data.trim())
         .map_err(|e| AppError::InvalidPath(format!("Invalid base64 image: {e}")))?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(AppError::AssetTooLarge(format!(
+            "image is {} bytes (limit {} bytes)",
+            bytes.len(),
+            MAX_IMAGE_BYTES
+        )));
+    }
 
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -57,7 +67,7 @@ pub fn save_image_asset_to_workspace(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&target, &bytes)?;
+    write_binary_atomic(&target, &bytes)?;
 
     Ok(SavedImageAsset {
         rel_path,

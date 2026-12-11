@@ -69,11 +69,19 @@ function stripTextPrefix(root: Element, length: number): void {
   }
 }
 
+export interface MarkdownImageOptions {
+  /** Map a relative image path to a URL the WebView can load (e.g. convertFileSrc). */
+  resolveImageSrc?: (relativeSrc: string) => string | null;
+}
+
 /**
  * Convert CommonMark + GFM Markdown (including tables, task lists, ==highlight==, images)
  * into sanitized TipTap-compatible HTML.
  */
-export function markdownToHtml(markdown: string): string {
+export function markdownToHtml(
+  markdown: string,
+  imageOptions?: MarkdownImageOptions,
+): string {
   const rawHtml = marked.parse(markdown, { async: false });
   if (typeof rawHtml !== "string") return "";
 
@@ -105,6 +113,18 @@ export function markdownToHtml(markdown: string): string {
     const src = el.getAttribute("src");
     if (src && src.trim().toLowerCase().startsWith("javascript:")) {
       el.removeAttribute("src");
+    }
+  });
+
+  // Preserve the original relative image path for serialization, and resolve it
+  // to a loadable URL (pasted images live beside the document, not in the WebView).
+  doc.querySelectorAll("img").forEach((el) => {
+    const src = el.getAttribute("src") ?? "";
+    if (!src || /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//")) return;
+    el.setAttribute("data-md-src", src);
+    const resolved = imageOptions?.resolveImageSrc?.(src);
+    if (resolved) {
+      el.setAttribute("src", resolved);
     }
   });
 
@@ -172,6 +192,13 @@ export function markdownToHtml(markdown: string): string {
   return doc.body.innerHTML;
 }
 
+/** Prefer the original relative Markdown path over the resolved display URL. */
+function imageMarkdownSrc(attrs: JSONContent["attrs"]): string {
+  const mdSrc = attrs?.mdSrc;
+  if (typeof mdSrc === "string" && mdSrc.length > 0) return mdSrc;
+  return String(attrs?.src ?? "");
+}
+
 /** Wrap text in a CommonMark code span; the fence must be longer than any backtick run inside. */
 function serializeCodeSpan(text: string): string {
   const runs = text.match(/`+/g);
@@ -224,8 +251,7 @@ function serializeInline(nodes?: JSONContent[]): string {
       if (child.type === "hardBreak") return "  \n";
       if (child.type === "image") {
         const alt = String(child.attrs?.alt ?? "");
-        const src = String(child.attrs?.src ?? "");
-        return `![${alt}](${src})`;
+        return `![${alt}](${imageMarkdownSrc(child.attrs)})`;
       }
       return serializeInline(child.content);
     })
@@ -305,8 +331,7 @@ function serializeBlock(node: JSONContent, listDepth = 0): string {
     }
     case "image": {
       const alt = String(node.attrs?.alt ?? "");
-      const src = String(node.attrs?.src ?? "");
-      return `![${alt}](${src})`;
+      return `![${alt}](${imageMarkdownSrc(node.attrs)})`;
     }
     case "horizontalRule": {
       return "---";

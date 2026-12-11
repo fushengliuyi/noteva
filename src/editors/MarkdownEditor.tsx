@@ -153,6 +153,43 @@ const NotevaTableHeader = TableHeader.extend({
   },
 });
 
+/**
+ * Image node that remembers the original relative Markdown path. The DOM `src`
+ * may be an asset:// display URL, while `mdSrc` is what gets written back.
+ */
+const MarkdownImage = Image.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      mdSrc: {
+        default: null,
+        parseHTML: (element: HTMLElement) => element.getAttribute("data-md-src"),
+        renderHTML: (attributes: Record<string, unknown>) => {
+          const value = String(attributes.mdSrc ?? "");
+          return value ? { "data-md-src": value } : {};
+        },
+      },
+    };
+  },
+});
+
+/**
+ * Give markdownToHtml a resolver so relative images in a saved document render
+ * in the WYSIWYG view while the file keeps its relative path.
+ */
+function imageOptionsForPath(docPath?: string | null) {
+  if (!docPath) return undefined;
+  const sep = Math.max(docPath.lastIndexOf("/"), docPath.lastIndexOf("\\"));
+  if (sep <= 0) return undefined;
+  const dir = docPath.slice(0, sep);
+  return {
+    resolveImageSrc: (relative: string): string | null => {
+      if (!ipc.isDesktopRuntime) return null;
+      return resolveLocalImageUrl(`${dir}/${relative.replace(/^\.\//, "")}`);
+    },
+  };
+}
+
 const TABLE_SIZE_RE = /(\d{1,2})\s*[x×*]\s*(\d{1,2})/i;
 
 /**
@@ -372,7 +409,7 @@ export function MarkdownEditor({
       TaskList,
       TaskItem.configure({ nested: true }),
       Highlight,
-      Image.configure({
+      MarkdownImage.configure({
         allowBase64: true,
         HTMLAttributes: { class: "noteva-inline-img" },
       }),
@@ -386,7 +423,7 @@ export function MarkdownEditor({
         HTMLAttributes: { rel: "noopener noreferrer nofollow" },
       }),
     ],
-    content: markdownToHtml(initialSplit.body),
+    content: markdownToHtml(initialSplit.body, imageOptionsForPath(docPath)),
     editable: !readOnly,
     editorProps: {
       attributes: {
@@ -504,6 +541,7 @@ export function MarkdownEditor({
           void (async () => {
             const b64 = await fileToBase64(imageFile);
             let src: string;
+            let mdSrc: string | undefined;
             const targetPath = docPathRef.current;
             if (targetPath) {
               const saved = await ipc.saveImageAssetForPath({
@@ -511,6 +549,9 @@ export function MarkdownEditor({
                 originalName: imageFile.name || "clipboard.png",
                 base64Data: b64,
               });
+              // Keep the relative path in the document; only the DOM `src` uses
+              // the asset:// display URL.
+              mdSrc = saved.markdownPath;
               src = ipc.isDesktopRuntime
                 ? resolveLocalImageUrl(saved.absolutePath)
                 : saved.markdownPath;
@@ -521,7 +562,10 @@ export function MarkdownEditor({
             inst
               .chain()
               .focus()
-              .setImage({ src, alt: imageFile.name || "image" })
+              .insertContent({
+                type: "image",
+                attrs: { src, alt: imageFile.name || "image", mdSrc: mdSrc ?? null },
+              })
               .run();
           })();
           return true;
@@ -671,7 +715,10 @@ export function MarkdownEditor({
     frontmatterRef.current = split.frontmatter;
     setFmExpanded(false);
     editor.setEditable(!readOnly);
-    editor.commands.setContent(markdownToHtml(split.body), false);
+    editor.commands.setContent(
+      markdownToHtml(split.body, imageOptionsForPath(docPathRef.current)),
+      false,
+    );
     syncBlockContext(editor);
     setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
   }, [docKey, initialContent, readOnly, editor]);

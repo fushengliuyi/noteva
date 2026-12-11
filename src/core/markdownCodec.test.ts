@@ -430,3 +430,46 @@ describe("markdownCodec highlight parsing and inline code spans", () => {
     expect(markdownToHtml(md)).toContain("<code> a </code>");
   });
 });
+
+describe("markdownCodec images", () => {
+  it("records relative image paths in data-md-src and resolves a display src", () => {
+    const html = markdownToHtml("![示意图](assets/img-1.png)", {
+      resolveImageSrc: (relative) => `/abs/dir/${relative}`,
+    });
+
+    expect(html).toContain('data-md-src="assets/img-1.png"');
+    expect(html).toContain('src="/abs/dir/assets/img-1.png"');
+  });
+
+  it("leaves absolute and data URLs untouched", () => {
+    const html = markdownToHtml(
+      "![a](https://example.com/x.png) ![b](data:image/png;base64,AAAA)",
+    );
+
+    expect(html).not.toContain("data-md-src");
+  });
+
+  it("serializes the original relative path instead of the resolved src", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "image",
+              attrs: {
+                src: "/abs/dir/assets/img-1.png",
+                mdSrc: "assets/img-1.png",
+                alt: "示意图",
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toBe("![示意图](assets/img-1.png)\n");
+    expect(markdownToHtml(md)).toContain('data-md-src="assets/img-1.png"');
+  });
+});

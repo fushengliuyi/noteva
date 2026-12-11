@@ -211,18 +211,31 @@ pub fn write_file_atomic(
         registry.register(target, &new_sha);
     }
 
+    write_bytes_atomic(target, &out_bytes)?;
+
+    if let Some(registry) = expected_writes {
+        registry.register(target, &new_sha);
+    }
+
+    Ok(WriteDocumentPayload {
+        sha256: new_sha,
+        size_bytes: out_bytes.len() as u64,
+    })
+}
+
+/// Write raw bytes atomically: temp file in the same directory -> fsync -> rename.
+fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
     let parent = target
         .parent()
         .ok_or_else(|| AppError::InvalidPath(target.display().to_string()))?;
-    let temp_name = format!(".noteva-tmp-{}", Uuid::new_v4());
-    let temp_path = parent.join(temp_name);
+    let temp_path = parent.join(format!(".noteva-tmp-{}", Uuid::new_v4()));
 
     {
         let mut temp_file: File = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp_path)?;
-        temp_file.write_all(&out_bytes)?;
+        temp_file.write_all(bytes)?;
         temp_file.sync_all()?;
     }
 
@@ -247,15 +260,12 @@ pub fn write_file_atomic(
         let _ = fs::remove_file(&temp_path);
         return Err(AppError::Io(err));
     }
+    Ok(())
+}
 
-    if let Some(registry) = expected_writes {
-        registry.register(target, &new_sha);
-    }
-
-    Ok(WriteDocumentPayload {
-        sha256: new_sha,
-        size_bytes: out_bytes.len() as u64,
-    })
+/// Atomically write binary content (e.g. pasted images) without text encoding.
+pub fn write_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    write_bytes_atomic(target, bytes)
 }
 
 #[cfg(test)]
