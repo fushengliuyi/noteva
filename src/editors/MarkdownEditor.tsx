@@ -58,6 +58,7 @@ import {
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
 import { CalloutBlockquote } from "./extensions/Callout";
 import { CODE_LANGUAGES, mdLowlight } from "./extensions/lowlight";
+import { alignTableColumnTransaction } from "./tableAlign";
 import { NotevaListItem } from "./extensions/NotevaListItem";
 
 interface MarkdownEditorProps {
@@ -696,50 +697,8 @@ export function MarkdownEditor({
    */
   const setColumnAlign = (align: "left" | "center" | "right") => {
     if (!editor) return;
-    const { state } = editor;
-    const { $from } = state.selection;
-
-    let cellDepth = -1;
-    let tableDepth = -1;
-    for (let depth = $from.depth; depth >= 0; depth--) {
-      const name = $from.node(depth).type.name;
-      if (
-        cellDepth < 0 &&
-        (name === "tableCell" || name === "tableHeader")
-      ) {
-        cellDepth = depth;
-      }
-      if (name === "table") {
-        tableDepth = depth;
-        break;
-      }
-    }
-    if (cellDepth < 0 || tableDepth < 0) return;
-
-    const colIndex = $from.index(cellDepth);
-    const tablePos = $from.before(tableDepth);
-    const tableNode = $from.node(tableDepth);
-    const nextTextAlign = align === "left" ? null : align;
-
-    let tr = state.tr;
-    let changed = false;
-    tableNode.forEach((row, rowOffset) => {
-      const rowPos = tablePos + 1 + rowOffset;
-      row.forEach((cell, cellOffset) => {
-        if (cellOffset !== colIndex) return;
-        if (cell.type.name !== "tableCell" && cell.type.name !== "tableHeader") {
-          return;
-        }
-        if ((cell.attrs.textAlign ?? null) === nextTextAlign) return;
-        const cellPos = rowPos + 1 + cellOffset;
-        tr = tr.setNodeMarkup(cellPos, undefined, {
-          ...cell.attrs,
-          textAlign: nextTextAlign,
-        });
-        changed = true;
-      });
-    });
-    if (changed) {
+    const tr = alignTableColumnTransaction(editor.state, align);
+    if (tr) {
       editor.view.dispatch(tr);
       editor.view.focus();
     }
