@@ -59,7 +59,18 @@ function syncLanguage(parts: CodeBlockParts, language: string) {
   parts.code.className = language ? `hljs language-${language}` : "hljs";
 }
 
-function buildCodeBlockDom(language: string): CodeBlockParts {
+/** Read-only documents keep copying but lose the language switch. */
+function syncEditable(parts: CodeBlockParts, editable: boolean) {
+  parts.select.disabled = !editable;
+  parts.select.title = editable
+    ? "切换代码块语言（影响语法高亮）"
+    : "只读文档不能切换语言";
+}
+
+function buildCodeBlockDom(
+  language: string,
+  editable: boolean,
+): CodeBlockParts {
   const wrapper = document.createElement("div");
   wrapper.className = "noteva-codeblock";
 
@@ -97,6 +108,7 @@ function buildCodeBlockDom(language: string): CodeBlockParts {
 
   const parts: CodeBlockParts = { wrapper, header, select, copy, code };
   syncLanguage(parts, language);
+  syncEditable(parts, editable);
   return parts;
 }
 
@@ -108,7 +120,7 @@ function createCodeBlockNodeView({
   let current: PMNode = node;
   let lastLanguage = String(node.attrs.language ?? "");
   let copyTimer: number | null = null;
-  const parts = buildCodeBlockDom(lastLanguage);
+  const parts = buildCodeBlockDom(lastLanguage, editor.isEditable);
 
   const setLanguage = (next: string) => {
     const pos = getPos();
@@ -154,6 +166,7 @@ function createCodeBlockNodeView({
         lastLanguage = next;
         syncLanguage(parts, next);
       }
+      syncEditable(parts, editor.isEditable);
       return true;
     },
     ignoreMutation(mutation: ViewMutationRecord): boolean {

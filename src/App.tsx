@@ -242,6 +242,7 @@ export function App() {
         encoding: tab.encoding,
         eol: tab.eol,
         dirty: tab.isDirty,
+        baseDiskSha256: tab.diskSha256,
         untitledSeq: tab.path ? null : untitledSeqOf(tab.key),
       })),
     };
@@ -789,6 +790,15 @@ export function App() {
           // A dirty buffer kept by Hot Exit wins over the disk copy; a clean
           // tab always re-reads the file so external edits are picked up.
           const useBuffer = tab.dirty && tab.content !== payload.content;
+          // The buffer was based on the disk state captured in the snapshot.
+          // If the file changed while Noteva was closed, auto-saving the
+          // buffer would silently overwrite those edits: restore it paused in
+          // conflict state so the user decides.
+          const baseDiskSha256 = tab.baseDiskSha256 ?? "";
+          const externalChange =
+            useBuffer &&
+            baseDiskSha256 !== "" &&
+            baseDiskSha256 !== payload.sha256;
           restored.push({
             key: authorized.path,
             path: authorized.path,
@@ -796,14 +806,21 @@ export function App() {
             extension,
             editorKind: editorKindFor(extension),
             content: useBuffer ? tab.content : payload.content,
-            diskSha256: payload.sha256,
+            diskSha256:
+              useBuffer && baseDiskSha256 !== ""
+                ? baseDiskSha256
+                : payload.sha256,
             encoding: useBuffer && tab.encoding ? tab.encoding : payload.encoding,
             eol: useBuffer && tab.eol ? tab.eol : payload.eol,
             sizeBytes: payload.sizeBytes,
             isLargeFile: payload.isLargeFile,
             isDirty: useBuffer,
             reloadVersion: 0,
-            saveState: useBuffer ? "dirty" : "clean",
+            saveState: useBuffer
+              ? externalChange
+                ? "external_conflict"
+                : "dirty"
+              : "clean",
             lastSavedAt: null,
           });
         } catch {
@@ -1052,6 +1069,10 @@ export function App() {
     void import("@tauri-apps/api/window")
       .then(({ getCurrentWindow }) =>
         getCurrentWindow().onCloseRequested(async () => {
+          // Startup restore is still in flight: the tab list is not the real
+          // session yet, so persisting now would overwrite the saved session
+          // with an empty one. Nothing has been edited, so closing is safe.
+          if (!sessionReadyRef.current) return;
           const dirtyNamed = tabsRef.current.filter(
             (t) => t.path && t.isDirty && t.saveState !== "external_conflict",
           );

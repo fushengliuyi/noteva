@@ -1,7 +1,11 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{State, Window};
+
+/// Only the main window owns the global session row; secondary windows
+/// ("noteva-…") must never read or overwrite it.
+const MAIN_WINDOW_LABEL: &str = "main";
 
 use crate::error::AppError;
 use crate::AppState;
@@ -23,6 +27,9 @@ pub struct SessionTabSnapshot {
     pub eol: String,
     #[serde(default)]
     pub dirty: bool,
+    /// Disk sha256 the buffered content was based on at snapshot time.
+    #[serde(default)]
+    pub base_disk_sha256: String,
     #[serde(default)]
     pub untitled_seq: Option<u32>,
 }
@@ -47,9 +54,13 @@ fn default_sidebar_open() -> bool {
 /// must never become a way to grant arbitrary paths on the next launch.
 #[tauri::command]
 pub fn save_session(
+    window: Window,
     snapshot: SessionSnapshot,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    if window.label() != MAIN_WINDOW_LABEL {
+        return Ok(());
+    }
     {
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
         if let Some(folder) = snapshot.folder.as_deref() {
@@ -76,7 +87,13 @@ pub fn save_session(
 /// Noteva itself recorded are granted, and only while they still exist; a
 /// deleted file is silently skipped later by the frontend.
 #[tauri::command]
-pub fn load_session(state: State<'_, AppState>) -> Result<Option<SessionSnapshot>, AppError> {
+pub fn load_session(
+    window: Window,
+    state: State<'_, AppState>,
+) -> Result<Option<SessionSnapshot>, AppError> {
+    if window.label() != MAIN_WINDOW_LABEL {
+        return Ok(None);
+    }
     let raw = {
         let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
         db.load_session()?

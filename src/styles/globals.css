@@ -1550,6 +1550,11 @@ textarea {
   color: var(--text-primary);
 }
 
+.noteva-codeblock-lang:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .noteva-codeblock-spacer {
   flex: 1;
 }

@@ -45,6 +45,8 @@ export interface SessionTabSnapshot {
   encoding: FileEncoding;
   eol: FileEol;
   dirty: boolean;
+  /** Disk sha256 the buffered content was based on when the snapshot was saved. */
+  baseDiskSha256?: string;
   untitledSeq?: number | null;
 }
 

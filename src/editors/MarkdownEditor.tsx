@@ -60,7 +60,9 @@ import {
   tiptapJsonToMarkdown,
 } from "../core/markdownCodec";
 import { looksLikeMarkdown } from "../core/markdownPaste";
-import { findOccurrences } from "../core/find";
+import { findRangesInSpans } from "../core/find";
+import type { FindSpan } from "../core/find";
+import { outdentWidth } from "../core/codeIndent";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
 import { CalloutBlockquote } from "./extensions/Callout";
 import { NotevaCodeBlock } from "./extensions/CodeBlockView";
@@ -349,10 +351,7 @@ function handleCodeBlockTab(view: EditorView, outdent: boolean): boolean {
         startOffset === 0
           ? 0
           : text.lastIndexOf("\n", startOffset - 1) + 1;
-      let remove = 0;
-      while (remove < 2 && text.charAt(lineStart + remove) === " ") {
-        remove += 1;
-      }
+      const remove = outdentWidth(text, lineStart);
       if (remove > 0) {
         tr.delete(blockStart + lineStart, blockStart + lineStart + remove);
       }
@@ -380,10 +379,7 @@ function handleCodeBlockTab(view: EditorView, outdent: boolean): boolean {
     for (let i = targets.length - 1; i >= 0; i--) {
       const lineStart = targets[i];
       if (outdent) {
-        let remove = 0;
-        while (remove < 2 && text.charAt(lineStart + remove) === " ") {
-          remove += 1;
-        }
+        const remove = outdentWidth(text, lineStart);
         if (remove > 0) {
           tr.delete(blockStart + lineStart, blockStart + lineStart + remove);
         }
@@ -494,6 +490,9 @@ export function MarkdownEditor({
   const [replaceText, setReplaceText] = useState("");
   const [findIndex, setFindIndex] = useState(0);
   const [findTotal, setFindTotal] = useState(0);
+  /** Bumped on every find shortcut so the focus effect re-runs even when the bar stays open. */
+  const [findFocusSeq, setFindFocusSeq] = useState(0);
+  const findFocusTargetRef = useRef<"query" | "replace">("query");
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
   const findUiRef = useRef({
@@ -584,11 +583,18 @@ export function MarkdownEditor({
     const matches: FindRange[] = [];
     if (!query) return matches;
     instance.state.doc.descendants((node, pos) => {
-      if (!node.isText || !node.text) return true;
-      for (const hit of findOccurrences(node.text, query, caseSensitive)) {
-        matches.push({ from: pos + hit.start, to: pos + hit.end });
-      }
-      return false;
+      if (!node.isTextblock) return true;
+      // Gather the block's inline text nodes in order: marks (bold, italic,
+      // links, inline code, highlight) split them while document positions
+      // stay contiguous, so a phrase crossing those boundaries still matches.
+      const spans: FindSpan[] = [];
+      node.forEach((child, offset) => {
+        if (child.isText && child.text) {
+          spans.push({ text: child.text, docFrom: pos + 1 + offset });
+        }
+      });
+      matches.push(...findRangesInSpans(spans, query, caseSensitive));
+      return false; // the whole textblock is covered; skip its inline children
     });
     return matches;
   };
@@ -707,9 +713,33 @@ export function MarkdownEditor({
   };
 
   const openFind = (withReplace: boolean) => {
+    const instance = editorRef.current;
+    // Opening fresh with document text selected starts from that selection.
+    let prefill: string | null = null;
+    if (instance && !findUiRef.current.open) {
+      const { from, to, empty } = instance.state.selection;
+      if (!empty) {
+        const selected = instance.state.doc
+          .textBetween(from, to, "\n")
+          .trim();
+        if (selected) prefill = selected.slice(0, 200);
+      }
+    }
     setFindOpen(true);
     if (withReplace) setFindReplaceOpen(true);
+    if (prefill !== null) {
+      setFindQuery(prefill);
+      runFind(prefill, findUiRef.current.caseSensitive, 0);
+    }
+    // Ctrl+H with a query goes straight to the replace field; with an empty
+    // query (or plain Ctrl+F) focus stays in the query field.
+    const effectiveQuery = prefill ?? findUiRef.current.query;
+    findFocusTargetRef.current =
+      withReplace && effectiveQuery !== "" ? "replace" : "query";
+    setFindFocusSeq((seq) => seq + 1);
   };
+  const openFindRef = useRef(openFind);
+  openFindRef.current = openFind;
 
   const closeFind = () => {
     setFindOpen(false);
@@ -1144,6 +1174,16 @@ export function MarkdownEditor({
     frontmatterRef.current = split.frontmatter;
     setFmExpanded(false);
     editor.setEditable(!readOnly);
+    // Node views are not re-run when only `editable` changes, so sync the
+    // read-only chrome of already-mounted code blocks explicitly.
+    editor.view.dom
+      .querySelectorAll<HTMLSelectElement>(".noteva-codeblock-lang")
+      .forEach((select) => {
+        select.disabled = readOnly;
+        select.title = readOnly
+          ? "只读文档不能切换语言"
+          : "切换代码块语言（影响语法高亮）";
+      });
     editor.commands.setContent(
       markdownToHtml(split.body, imageOptionsForPath(docPathRef.current)),
       false,
@@ -1480,24 +1520,57 @@ export function MarkdownEditor({
       ?.scrollIntoView({ block: "nearest" });
   }, [slashState.open, slashState.selectedIndex]);
 
-  // Opening the find bar moves focus into its query field.
+  // One deterministic focus step per shortcut: the intent recorded by
+  // openFind() decides between the query and replace fields, and the sequence
+  // counter re-runs it when the same shortcut fires while the bar is open.
   useEffect(() => {
     if (!findOpen) return;
     const timer = window.setTimeout(() => {
-      findInputRef.current?.focus();
-      findInputRef.current?.select();
+      const wantReplace =
+        findFocusTargetRef.current === "replace" && findReplaceOpen;
+      const target = wantReplace
+        ? replaceInputRef.current
+        : findInputRef.current;
+      target?.focus();
+      if (!wantReplace) target?.select();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [findOpen]);
+  }, [findOpen, findReplaceOpen, findFocusSeq]);
 
-  // Showing the replace row (Ctrl+H) moves focus into its input.
+  // Window-level find shortcuts: with focus outside the ProseMirror surface
+  // (sidebar, tab bar, the find bar itself) WebView2 would run its own find
+  // dialog, so the in-app find bar wins instead. CodeMirror keeps its own
+  // search panel, and form controls are never hijacked.
   useEffect(() => {
-    if (!findOpen || !findReplaceOpen) return;
-    const timer = window.setTimeout(() => {
-      replaceInputRef.current?.focus();
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, [findOpen, findReplaceOpen]);
+    if (!ipc.isDesktopRuntime) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (key !== "f" && key !== "h") return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target?.closest(".cm-editor")) return;
+      const insideFindBar = Boolean(target?.closest(".editor-find-bar"));
+      if (!insideFindBar && target) {
+        const tag = target.tagName.toLowerCase();
+        if (
+          tag === "input" ||
+          tag === "textarea" ||
+          tag === "select" ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      openFindRef.current(key === "h");
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
 
   const handleFrontmatterChange = (nextFm: string) => {
     setFrontmatter(nextFm);
