@@ -6,7 +6,6 @@ import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
 import { Decoration, DecorationSet, EditorView } from "@tiptap/pm/view";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
-import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
 import Placeholder from "@tiptap/extension-placeholder";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
@@ -64,7 +63,8 @@ import { looksLikeMarkdown } from "../core/markdownPaste";
 import { findOccurrences } from "../core/find";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
 import { CalloutBlockquote } from "./extensions/Callout";
-import { CODE_LANGUAGES, mdLowlight } from "./extensions/lowlight";
+import { NotevaCodeBlock } from "./extensions/CodeBlockView";
+import { mdLowlight } from "./extensions/lowlight";
 import { alignTableColumnTransaction } from "./tableAlign";
 import { NotevaListItem } from "./extensions/NotevaListItem";
 
@@ -309,6 +309,97 @@ function insertParagraphAfterBlock(view: EditorView, depth: number): boolean {
   }
 }
 
+/**
+ * Tab / Shift+Tab inside a code block. Wide selections indent or outdent every
+ * touched line by two spaces in a single undoable transaction; a bare caret
+ * inserts two spaces (Tab) or removes up to two leading spaces of its line
+ * (Shift+Tab). Returns false outside code blocks so Tab keeps its normal
+ * focus-movement behavior.
+ */
+function handleCodeBlockTab(view: EditorView, outdent: boolean): boolean {
+  if (!view.editable) return false;
+  const { state } = view;
+  const selection = state.selection;
+  const { $from, $to } = selection;
+
+  let depth = -1;
+  for (let d = $from.depth; d >= 1; d--) {
+    if ($from.node(d).type.name === "codeBlock") {
+      depth = d;
+      break;
+    }
+  }
+  if (depth < 0) return false;
+
+  const blockStart = $from.start(depth);
+  const blockEnd = blockStart + $from.node(depth).content.size;
+  if ($to.pos < blockStart || $to.pos > blockEnd) return false;
+
+  const text = $from.node(depth).textContent;
+  const startOffset = selection.from - blockStart;
+  const endOffset = selection.to - blockStart;
+  const tr = state.tr;
+
+  if (selection.empty) {
+    if (!outdent) {
+      tr.insertText("  ", selection.from);
+      tr.setSelection(TextSelection.create(tr.doc, selection.from + 2));
+    } else {
+      const lineStart =
+        startOffset === 0
+          ? 0
+          : text.lastIndexOf("\n", startOffset - 1) + 1;
+      let remove = 0;
+      while (remove < 2 && text.charAt(lineStart + remove) === " ") {
+        remove += 1;
+      }
+      if (remove > 0) {
+        tr.delete(blockStart + lineStart, blockStart + lineStart + remove);
+      }
+      tr.setSelection(
+        TextSelection.create(
+          tr.doc,
+          Math.max(blockStart + lineStart, selection.from - remove),
+        ),
+      );
+    }
+  } else {
+    // Every line the selection touches, found from the block's own text.
+    const lineStarts: number[] = [0];
+    for (let i = 0; i < text.length; i++) {
+      if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
+    }
+    const targets = lineStarts.filter((lineStart) => {
+      if (lineStart >= endOffset) return false;
+      const newlineAt = text.indexOf("\n", lineStart);
+      const lineEnd = newlineAt < 0 ? text.length : newlineAt;
+      return lineEnd > startOffset;
+    });
+
+    // Bottom-up so earlier offsets stay valid while the transaction grows.
+    for (let i = targets.length - 1; i >= 0; i--) {
+      const lineStart = targets[i];
+      if (outdent) {
+        let remove = 0;
+        while (remove < 2 && text.charAt(lineStart + remove) === " ") {
+          remove += 1;
+        }
+        if (remove > 0) {
+          tr.delete(blockStart + lineStart, blockStart + lineStart + remove);
+        }
+      } else {
+        tr.insertText("  ", blockStart + lineStart);
+      }
+    }
+    const anchor = tr.mapping.map(selection.anchor, -1);
+    const head = tr.mapping.map(selection.head, 1);
+    tr.setSelection(TextSelection.create(tr.doc, anchor, head));
+  }
+
+  view.dispatch(tr);
+  return true;
+}
+
 const RECENT_SLASH_KEY = "noteva-recent-slash";
 
 function loadRecentSlash(): string[] {
@@ -381,8 +472,6 @@ export function MarkdownEditor({
   );
   const [fmExpanded, setFmExpanded] = useState(false);
   const [inTable, setInTable] = useState(false);
-  const [inCodeBlock, setInCodeBlock] = useState(false);
-  const [codeLanguage, setCodeLanguage] = useState<string>("");
   const [linkInputOpen, setLinkInputOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState("");
   /**
@@ -478,17 +567,12 @@ export function MarkdownEditor({
   };
 
   /**
-   * Keep the block context bars (code language / table tools) in sync with the
-   * document. Inserting a code block or table does not necessarily move the
-   * selection, so `onSelectionUpdate` alone is not enough.
+   * Keep the table context bar in sync with the document. Inserting a table
+   * does not necessarily move the selection, so `onSelectionUpdate` alone is
+   * not enough. Code-block chrome now lives inside the node view itself.
    */
   const syncBlockContext = (instance: NonNullable<ReturnType<typeof useEditor>>) => {
-    const codeActive = instance.isActive("codeBlock");
-    setInCodeBlock(codeActive);
     setInTable(instance.isActive("table"));
-    if (codeActive) {
-      setCodeLanguage(String(instance.getAttributes("codeBlock").language ?? ""));
-    }
   };
 
   /** All non-overlapping matches of `query` inside the current document. */
@@ -654,7 +738,7 @@ export function MarkdownEditor({
         listItem: false,
       }),
       NotevaListItem,
-      CodeBlockLowlight.configure({
+      NotevaCodeBlock.configure({
         lowlight: mdLowlight,
         defaultLanguage: null,
         HTMLAttributes: { class: "noteva-code-block" },
@@ -732,6 +816,21 @@ export function MarkdownEditor({
             openFind(true);
             return true;
           }
+        }
+
+        // Tab indents code (two spaces); outside code it keeps its default
+        // focus-movement behavior.
+        if (
+          event.key === "Tab" &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey
+        ) {
+          if (handleCodeBlockTab(view, event.shiftKey)) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
         }
 
         const { state } = view;
@@ -1562,41 +1661,6 @@ export function MarkdownEditor({
               </button>
             </div>
           )}
-        </div>
-      )}
-
-      {inCodeBlock && !readOnly && (
-        <div className="codeblock-context-bar">
-          <span className="table-bar-label">代码语言</span>
-          <select
-            className="code-dialect-select"
-            value={codeLanguage}
-            onChange={(e) => {
-              const next = e.target.value;
-              setCodeLanguage(next);
-              editor
-                .chain()
-                .focus()
-                .updateAttributes("codeBlock", { language: next || null })
-                .run();
-            }}
-            title="选择代码块语言（影响语法高亮）"
-          >
-            {CODE_LANGUAGES.map((lang) => (
-              <option key={lang.value || "plain"} value={lang.value}>
-                {lang.label}
-              </option>
-            ))}
-          </select>
-          <span className="table-bar-divider" />
-          <button
-            type="button"
-            className="codeblock-exit-btn"
-            onClick={() => editor.chain().focus().toggleCodeBlock().run()}
-            title="将代码块转换回正文段落"
-          >
-            转为正文
-          </button>
         </div>
       )}
 
