@@ -103,7 +103,7 @@ Noteva 定位为面向技术从业者、数据分析师与高频知识工作者�
 ```text
 %APPDATA%/Noteva/  (macOS: ~/Library/Application Support/Noteva/)
 ├── config.json                  # 全局外观、字体、快捷键、保存间隔偏好
-├── state.db                     # SQLite 主库（WAL 模式，仅最近文件）
+├── state.db                     # SQLite 主库（WAL 模式，最近文件 + Hot Exit 会话）
 └── crash-recovery/              # 崩溃保护临时草稿（落盘后自动清理）
 ```
 
@@ -116,6 +116,14 @@ CREATE TABLE recent_files (
     path              TEXT PRIMARY KEY,
     file_name         TEXT NOT NULL,
     last_opened_at    INTEGER NOT NULL
+);
+
+-- Hot Exit 会话快照（单行）：打开的目录、标签列表、激活标签与
+-- 未落盘缓冲区。写入前每个路径都必须已在本次会话的路径白名单内。
+CREATE TABLE session_state (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    payload    TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 ```
 
@@ -130,6 +138,8 @@ CREATE TABLE recent_files (
 第一层为崩溃恢复草稿（WAL）：缓冲区变脏后停顿 400ms 写入 AppData 草稿区，独立于磁盘原文件，进程异常崩溃后重启可一键恢复。
 
 第二层为防抖原子落盘：停顿 1.5s、切换标签、失焦或退出时触发。写入严格执行同目录临时文件写入、`fsync` 刷盘、原子重命名覆盖（Windows 句柄短暂锁定时指数退避重试），并在写入前校验磁盘 SHA-256，若外部程序已修改文件则拒绝覆盖并提示冲突。仅查看未编辑的 `.md` 文档严禁触发序列化回写。
+
+Hot Exit 会话恢复横跨上述两层：标签、激活标签、打开的目录与侧栏状态在停顿 800ms 后快照到 AppData 的 `session_state` 表，退出前再强制写入一次。脏文件与未命名缓冲区保存完整文本，干净文件只记录路径，下次启动时从磁盘重新读取；已被删除的文件静默跳过。Rust 侧在写入时校验白名单、在读回时只为仍然存在的路径恢复授权，会话数据绝不进入用户目录。
 
 第三层为内容寻址本地快照（早期设计基线，现已按“极致轻量”要求移除）：在会话首次修改前、持续编辑每隔 5 分钟、主动保存打标、恢复前与删除前自动生成快照。基于 SHA-256 去重压缩存储，执行 24h 全量、7d 按小时、30d 按天及容量上限的分层淘汰策略（置顶快照豁免）。
 

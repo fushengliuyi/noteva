@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::AppError;
 use crate::fs::atomic::sha256_hex;
 
-/// The only state Noteva persists in AppData: the recent-files list and
-/// per-file crash drafts. Everything else (open tabs, editor state) lives in
-/// the frontend; user documents are the single source of truth.
+/// The state Noteva persists in AppData: the recent-files list, per-file crash
+/// drafts, and one Hot Exit session snapshot (open folder/tabs). User
+/// documents remain the single source of truth.
 ///
 /// The inner `rusqlite::Connection` is not `Sync`, so it lives inside a
 /// `Mutex`; this keeps `&AppDb` shareable across threads and async tasks.
@@ -51,6 +51,11 @@ impl AppDb {
                  path              TEXT PRIMARY KEY,
                  file_name         TEXT NOT NULL,
                  last_opened_at    INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS session_state (
+                 id                INTEGER PRIMARY KEY CHECK (id = 1),
+                 payload           TEXT NOT NULL,
+                 updated_at        INTEGER NOT NULL
              );",
         )?;
 
@@ -107,6 +112,28 @@ impl AppDb {
         let conn = self.lock()?;
         conn.execute("DELETE FROM recent_files WHERE path = ?1", params![path])?;
         Ok(())
+    }
+
+    pub fn save_session(&self, payload: &str) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO session_state (id, payload, updated_at) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+                payload = excluded.payload,
+                updated_at = excluded.updated_at",
+            params![payload, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_session(&self) -> Result<Option<String>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT payload FROM session_state WHERE id = 1")?;
+        let mut rows = stmt.query([])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
     }
 
     fn path_crash_draft_path(&self, path: &str) -> PathBuf {

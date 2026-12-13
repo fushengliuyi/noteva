@@ -6,6 +6,7 @@ import type {
   ReadDocumentPayload,
   SavedImageAsset,
   SearchMatch,
+  SessionSnapshot,
   WriteDocumentPayload,
 } from "../types/document";
 import type {
@@ -24,6 +25,9 @@ export interface NotevaIpcClient {
   authorizePath(path: string): Promise<AuthorizedPath>;
   /** Files/folders passed when the app was launched ("Open with Noteva"). */
   takePendingOpenPaths(): Promise<string[]>;
+  /** Hot Exit: persist/restore the open folder, tabs, and unsaved drafts. */
+  saveSession(snapshot: SessionSnapshot): Promise<void>;
+  loadSession(): Promise<SessionSnapshot | null>;
   readDocument(path: string): Promise<ReadDocumentPayload>;
   /** mtime/size without contents, used to detect external changes on focus. */
   diskFingerprint(path: string): Promise<DiskFingerprint>;

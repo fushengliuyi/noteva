@@ -35,12 +35,15 @@ import type {
   FileEncoding,
   FileEol,
   OutlineItem,
+  SessionSnapshot,
   ThemeMode,
 } from "./types/document";
 import type { AuthorizedPath, FileNode, RecentFile } from "./types/workspace";
 
 const CRASH_WAL_DEBOUNCE_MS = 400;
 const AUTO_SAVE_DEBOUNCE_MS = 1500;
+const SESSION_SAVE_DEBOUNCE_MS = 800;
+const CLOSED_TAB_STACK_LIMIT = 20;
 const THEME_CYCLE: ThemeMode[] = ["paper", "mist", "night"];
 
 const PANEL_WIDTH_KEY = "noteva-panel-widths";
@@ -83,6 +86,11 @@ function pathIsUnder(target: string, base: string): boolean {
 function replacePathPrefix(target: string, oldBase: string, newBase: string): string {
   if (!pathIsUnder(target, oldBase)) return target;
   return `${newBase}${target.replace(/\\/g, "/").slice(oldBase.replace(/\\/g, "/").length)}`;
+}
+
+function untitledSeqOf(key: string): number | null {
+  const match = /^untitled:(\d+)$/.exec(key);
+  return match ? Number(match[1]) : null;
 }
 
 function createUntitledSession(seq: number): DocumentSession {
@@ -189,6 +197,16 @@ export function App() {
   // write is never mistaken for an external change (state updates are async
   // and `saveState: "saving"` may not have rendered yet).
   const savingPathsRef = useRef<Set<string>>(new Set());
+  const sidebarOpenRef = useRef(sidebarOpen);
+  sidebarOpenRef.current = sidebarOpen;
+  // Hot Exit: the session snapshot must not be written before the previous
+  // one has been read and restored, or startup would erase it.
+  const sessionReadyRef = useRef(false);
+  // Most recently closed buffers, for Ctrl+Shift+T (Sublime-style).
+  const closedTabsRef = useRef<DocumentSession[]>([]);
+  // handleCloseTab is defined below the keyboard effect; the effect calls it
+  // through this ref so a stale closure can never bind to an old tab list.
+  const handleCloseTabRef = useRef<(key: string | null) => void>(() => {});
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -204,6 +222,38 @@ export function App() {
     },
     [],
   );
+
+  /**
+   * Hot Exit snapshot: the open folder, every tab's identity and unsaved
+   * buffer, and the active tab. Clean file tabs store no content (they are
+   * re-read from disk on the next launch); dirty named tabs and untitled
+   * buffers keep their text so nothing typed can be lost on quit. The whole
+   * snapshot lives in AppData behind `save_session`.
+   */
+  const buildSessionSnapshot = useCallback((): SessionSnapshot => {
+    return {
+      folder: folderRef.current?.path ?? null,
+      activeTab: activeKeyRef.current,
+      sidebarOpen: sidebarOpenRef.current,
+      tabs: tabsRef.current.map((tab) => ({
+        path: tab.path,
+        fileName: tab.fileName,
+        content: tab.path ? (tab.isDirty ? tab.content : "") : tab.content,
+        encoding: tab.encoding,
+        eol: tab.eol,
+        dirty: tab.isDirty,
+        untitledSeq: tab.path ? null : untitledSeqOf(tab.key),
+      })),
+    };
+  }, []);
+
+  const persistSessionNow = useCallback(async () => {
+    try {
+      await ipc.saveSession(buildSessionSnapshot());
+    } catch {
+      // Session persistence is a convenience; never surface failures.
+    }
+  }, [buildSessionSnapshot]);
 
   const checkUpdates = useCallback(
     async (manual: boolean) => {
@@ -689,6 +739,128 @@ export function App() {
   const openPathRef = useRef(openPath);
   openPathRef.current = openPath;
 
+  /**
+   * Rebuild the last session in place of an empty workspace: reopen the
+   * folder, then every file tab (re-reading clean ones from disk so external
+   * edits are not overwritten by a stale snapshot), plus unsaved untitled
+   * buffers. Files deleted since the last run are skipped silently.
+   */
+  const restoreSession = useCallback(
+    async (
+      snapshot: SessionSnapshot,
+      isActive: () => boolean,
+    ): Promise<{ tabs: DocumentSession[]; activeKey: string | null } | null> => {
+      if (snapshot.folder) {
+        try {
+          const authorized = await ipc.authorizePath(snapshot.folder);
+          if (authorized.isDir) await openFolderPath(authorized);
+        } catch {
+          // Folder vanished since the last session; restore the tabs only.
+        }
+      }
+      if (!isActive()) return null;
+      setSidebarOpen(snapshot.sidebarOpen);
+
+      const restored: DocumentSession[] = [];
+      for (const tab of snapshot.tabs) {
+        if (!isActive()) return null;
+        if (!tab.path) {
+          const seq = tab.untitledSeq ?? untitledSeqRef.current + 1;
+          untitledSeqRef.current = Math.max(untitledSeqRef.current, seq);
+          restored.push({
+            ...createUntitledSession(seq),
+            fileName: tab.fileName || `未命名-${seq}.md`,
+            content: tab.content,
+            isDirty: tab.content.length > 0,
+            saveState: tab.content.length > 0 ? "dirty" : "clean",
+          });
+          continue;
+        }
+        try {
+          const authorized = await ipc.authorizePath(tab.path);
+          if (authorized.isDir) continue;
+          const payload = await ipc.readDocument(authorized.path);
+          recordDiskFingerprint(authorized.path, {
+            exists: true,
+            modifiedMs: payload.modifiedMs,
+            sizeBytes: payload.sizeBytes,
+          });
+          const extension = extensionOf(authorized.path);
+          // A dirty buffer kept by Hot Exit wins over the disk copy; a clean
+          // tab always re-reads the file so external edits are picked up.
+          const useBuffer = tab.dirty && tab.content !== payload.content;
+          restored.push({
+            key: authorized.path,
+            path: authorized.path,
+            fileName: authorized.name || baseNameOf(authorized.path),
+            extension,
+            editorKind: editorKindFor(extension),
+            content: useBuffer ? tab.content : payload.content,
+            diskSha256: payload.sha256,
+            encoding: useBuffer && tab.encoding ? tab.encoding : payload.encoding,
+            eol: useBuffer && tab.eol ? tab.eol : payload.eol,
+            sizeBytes: payload.sizeBytes,
+            isLargeFile: payload.isLargeFile,
+            isDirty: useBuffer,
+            reloadVersion: 0,
+            saveState: useBuffer ? "dirty" : "clean",
+            lastSavedAt: null,
+          });
+        } catch {
+          // File was deleted or is no longer accessible: skip it silently.
+        }
+      }
+
+      if (!isActive()) return null;
+      const savedActive = snapshot.activeTab;
+      const activeKey =
+        (savedActive &&
+          restored.find(
+            (t) =>
+              t.key === savedActive ||
+              normalizePath(t.key) === normalizePath(savedActive),
+          )?.key) ||
+        restored[0]?.key ||
+        null;
+      setTabs(restored);
+      setActiveKey(activeKey);
+      setMarkdownSourceMode(false);
+      return { tabs: restored, activeKey };
+    },
+    [openFolderPath, recordDiskFingerprint],
+  );
+
+  const cycleTab = useCallback((delta: number) => {
+    const list = tabsRef.current;
+    if (list.length < 2) return;
+    const index = list.findIndex((t) => t.key === activeKeyRef.current);
+    const next =
+      index < 0 ? list[0] : list[(index + delta + list.length) % list.length];
+    setActiveKey(next.key);
+  }, []);
+
+  const reopenClosedTab = useCallback(() => {
+    const snapshot = closedTabsRef.current.pop();
+    if (!snapshot) {
+      showToast("没有可重新打开的标签页");
+      return;
+    }
+    if (
+      snapshot.path &&
+      !(snapshot.isDirty && snapshot.saveState === "external_conflict")
+    ) {
+      // Clean/named tabs reopen from disk; a conflicted buffer is restored
+      // as captured so the unsaved edits are not lost.
+      void openPathRef.current(snapshot.path);
+      return;
+    }
+    setTabs((prev) =>
+      prev.some((t) => t.key === snapshot.key) ? prev : [...prev, snapshot],
+    );
+    setActiveKey(snapshot.key);
+    setMarkdownSourceMode(false);
+  }, [showToast]);
+
   const handleNewUntitled = useCallback(() => {
     const seq = untitledSeqRef.current + 1;
     untitledSeqRef.current = seq;
@@ -721,34 +893,55 @@ export function App() {
     setTree([]);
   }, []);
 
-  // Initial load: files passed on the command line (Open with), otherwise a blank tab.
+  // Initial load: rebuild the previous Hot Exit session, then open any files
+  // passed on the command line ("Open with"); only a truly empty start gets a
+  // blank untitled buffer.
   useEffect(() => {
     let active = true;
     (async () => {
-      const [recent, drafts, pending] = await Promise.all([
+      const [recent, drafts, pending, savedSession] = await Promise.all([
         ipc.listRecentFiles().catch(() => [] as RecentFile[]),
         ipc.listCrashDrafts().catch(() => [] as CrashDraftRecord[]),
         ipc.takePendingOpenPaths().catch(() => [] as string[]),
+        ipc.loadSession().catch(() => null as SessionSnapshot | null),
       ]);
       if (!active) return;
       setRecentFiles(recent);
       setCrashDrafts(drafts);
-      if (pending.length > 0) {
-        for (const path of pending) {
-          if (!active) return;
-          await openPathRef.current(path);
-        }
-        return;
+
+      const restored = savedSession
+        ? await restoreSession(savedSession, () => active)
+        : null;
+      if (!active) return;
+
+      for (const path of pending) {
+        if (!active) return;
+        await openPathRef.current(path);
       }
-      const seq = untitledSeqRef.current + 1;
-      untitledSeqRef.current = seq;
-      setTabs([createUntitledSession(seq)]);
-      setActiveKey(`untitled:${seq}`);
+      if (!active) return;
+
+      if ((restored?.tabs.length ?? 0) === 0 && pending.length === 0) {
+        const seq = untitledSeqRef.current + 1;
+        untitledSeqRef.current = seq;
+        setTabs([createUntitledSession(seq)]);
+        setActiveKey(`untitled:${seq}`);
+      }
+      sessionReadyRef.current = true;
     })();
     return () => {
       active = false;
     };
-  }, []);
+  }, [restoreSession]);
+
+  // Hot Exit: debounce a session snapshot after any tab/selection change so a
+  // crash or a force-close loses at most the last few keystrokes.
+  useEffect(() => {
+    if (!sessionReadyRef.current) return;
+    const timer = window.setTimeout(() => {
+      void persistSessionNow();
+    }, SESSION_SAVE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [tabs, activeKey, folder, sidebarOpen, persistSessionNow]);
 
   // Drag & drop from Explorer / Finder: open dropped files or folders.
   useEffect(() => {
@@ -819,25 +1012,16 @@ export function App() {
 
   // Closing the OS window must not drop pending writes. Tauri awaits this
   // handler and only destroys the window when preventDefault() was not called.
+  // Dirty named files are flushed to disk; everything else (untitled buffers,
+  // tabs, folder, active tab) is covered by the Hot Exit session, so no
+  // confirmation dialog is needed.
   useEffect(() => {
     if (!ipc.isDesktopRuntime) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void import("@tauri-apps/api/window")
       .then(({ getCurrentWindow }) =>
-        getCurrentWindow().onCloseRequested(async (event) => {
-          const dirtyUntitled = tabsRef.current.filter(
-            (t) => !t.path && t.isDirty,
-          );
-          if (dirtyUntitled.length > 0) {
-            const ok = window.confirm(
-              `有 ${dirtyUntitled.length} 个未命名文档尚未保存，关闭窗口后将丢失内容。确定关闭吗？`,
-            );
-            if (!ok) {
-              event.preventDefault();
-              return;
-            }
-          }
+        getCurrentWindow().onCloseRequested(async () => {
           const dirtyNamed = tabsRef.current.filter(
             (t) => t.path && t.isDirty && t.saveState !== "external_conflict",
           );
@@ -847,6 +1031,7 @@ export function App() {
               return persistPathSession(tab);
             }),
           );
+          await persistSessionNow();
         }),
       )
       .then((fn) => {
@@ -858,11 +1043,23 @@ export function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [clearTabTimers, persistPathSession]);
+  }, [clearTabTimers, persistPathSession, persistSessionNow]);
 
   // Global keyboard shortcuts.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Alt+1…Alt+9 jumps straight to the n-th tab (Sublime-style).
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const digit = Number(e.key);
+        if (Number.isInteger(digit) && digit >= 1 && digit <= 9) {
+          const target = tabsRef.current[digit - 1];
+          if (target) {
+            e.preventDefault();
+            setActiveKey(target.key);
+          }
+        }
+        return;
+      }
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const key = e.key.toLowerCase();
@@ -894,6 +1091,15 @@ export function App() {
       } else if (key === "f" && e.shiftKey) {
         e.preventDefault();
         if (folderRef.current) setSearchModal("content");
+      } else if (key === "w" && !e.shiftKey) {
+        e.preventDefault();
+        handleCloseTabRef.current(activeKeyRef.current);
+      } else if (key === "tab") {
+        e.preventDefault();
+        cycleTab(e.shiftKey ? -1 : 1);
+      } else if (key === "t" && e.shiftKey) {
+        e.preventDefault();
+        reopenClosedTab();
       } else if (key === "/") {
         if (activeSessionRef.current?.editorKind === "md") {
           e.preventDefault();
@@ -907,10 +1113,12 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    cycleTab,
     flushActiveSave,
     handleNewUntitled,
     handleOpenFileDialog,
     handleOpenFolderDialog,
+    reopenClosedTab,
     saveAsSession,
     showToast,
   ]);
@@ -977,6 +1185,10 @@ export function App() {
         if (!ok) return;
       }
     }
+    closedTabsRef.current.push(closing);
+    if (closedTabsRef.current.length > CLOSED_TAB_STACK_LIMIT) {
+      closedTabsRef.current.shift();
+    }
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.key === key);
       const remaining = prev.filter((t) => t.key !== key);
@@ -986,6 +1198,9 @@ export function App() {
       }
       return remaining;
     });
+  };
+  handleCloseTabRef.current = (key) => {
+    if (key) void handleCloseTab(key);
   };
 
   const handleReloadFromDisk = async () => {

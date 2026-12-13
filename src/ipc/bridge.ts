@@ -7,6 +7,7 @@ import type {
   ReadDocumentPayload,
   SavedImageAsset,
   SearchMatch,
+  SessionSnapshot,
   WriteDocumentPayload,
 } from "../types/document";
 import type {
@@ -56,6 +57,14 @@ const tauriClient: NotevaIpcClient = {
 
   takePendingOpenPaths() {
     return invoke<string[]>("take_pending_open_paths");
+  },
+
+  saveSession(snapshot) {
+    return invoke<void>("save_session", { snapshot });
+  },
+
+  loadSession() {
+    return invoke<SessionSnapshot | null>("load_session");
   },
 
   readDocument(path) {
@@ -196,6 +205,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
   const drafts = new Map<string, CrashDraftRecord>();
   // In-memory stand-in for file mtimes so the mock payloads stay complete.
   const mtimes = new Map<string, number>();
+  let mockSession: SessionSnapshot | null = null;
 
   const remember = (path: string): AuthorizedPath => {
     const name = path.split("/").pop() ?? path;
@@ -407,6 +417,14 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async clearCrashDraft(path) {
       drafts.delete(path);
+    },
+
+    async saveSession(snapshot) {
+      mockSession = snapshot;
+    },
+
+    async loadSession() {
+      return mockSession;
     },
 
     async openNewWindow() {

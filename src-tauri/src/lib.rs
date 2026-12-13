@@ -77,6 +77,8 @@ pub fn run() {
             commands::picker::authorize_path,
             commands::window::open_new_window,
             commands::paths::take_pending_open_paths,
+            commands::session::save_session,
+            commands::session::load_session,
             commands::paths::path_disk_fingerprint,
             commands::paths::read_path_document,
             commands::paths::write_path_document,

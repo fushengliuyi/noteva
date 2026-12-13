@@ -37,6 +37,24 @@ export interface DiskFingerprint {
   sizeBytes: number;
 }
 
+/** One tab in the Hot Exit session snapshot (stored only in AppData). */
+export interface SessionTabSnapshot {
+  path: string | null;
+  fileName: string;
+  content: string;
+  encoding: FileEncoding;
+  eol: FileEol;
+  dirty: boolean;
+  untitledSeq?: number | null;
+}
+
+export interface SessionSnapshot {
+  folder: string | null;
+  activeTab: string | null;
+  sidebarOpen: boolean;
+  tabs: SessionTabSnapshot[];
+}
+
 export interface SavedImageAsset {
   relPath: string;
   markdownPath: string;
