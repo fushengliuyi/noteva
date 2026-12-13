@@ -30,10 +30,33 @@ interface EditorHostProps {
     seq: number;
   } | null;
   onContentChange: (content: string) => void;
+  /** Ctrl+click on a relative `.md` link inside the rich editor. */
+  onOpenLocalLink?: (href: string) => void;
+  /** Drag-drop image archived into assets/, to insert at the caret. */
+  pendingImageInsert?: {
+    src: string;
+    mdSrc: string | null;
+    alt: string;
+    seq: number;
+    docKey: string;
+  } | null;
+  onPendingImageConsumed?: () => void;
   onReloadFromDisk: () => void;
   onForceSaveOverwrite: () => void;
   onRestoreCrashDraft: (draft: CrashDraftRecord) => void;
   onDiscardCrashDraft: (draft: CrashDraftRecord) => void;
+}
+
+/**
+ * Stable identity of the editor instance for a session. A reload (version
+ * bump) or a source/rich switch remounts the editor, so the key must change
+ * with it; drag-drop insert requests are addressed to one exact key.
+ */
+export function editorDocKey(
+  session: DocumentSession,
+  markdownSourceMode: boolean,
+): string {
+  return `${session.key}::v${session.reloadVersion}::${markdownSourceMode ? "src" : "rich"}`;
 }
 
 export function EditorHost({
@@ -44,12 +67,15 @@ export function EditorHost({
   jumpToLine,
   jumpToHeadingText,
   onContentChange,
+  onOpenLocalLink,
+  pendingImageInsert,
+  onPendingImageConsumed,
   onReloadFromDisk,
   onForceSaveOverwrite,
   onRestoreCrashDraft,
   onDiscardCrashDraft,
 }: EditorHostProps) {
-  const docKey = `${session.key}::v${session.reloadVersion}::${markdownSourceMode ? "src" : "rich"}`;
+  const docKey = editorDocKey(session, markdownSourceMode);
   const readOnly = session.isLargeFile;
   const showWysiwyg =
     session.editorKind === "md" && !markdownSourceMode && !readOnly;
@@ -113,6 +139,9 @@ export function EditorHost({
                 readOnly={readOnly}
                 typewriterMode={typewriterMode}
                 jumpToHeadingText={jumpToHeadingText}
+                onOpenLocalLink={onOpenLocalLink}
+                pendingImageInsert={pendingImageInsert}
+                onPendingImageConsumed={onPendingImageConsumed}
                 onChange={onContentChange}
               />
             ) : (

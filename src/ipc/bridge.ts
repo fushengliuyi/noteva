@@ -109,6 +109,10 @@ const tauriClient: NotevaIpcClient = {
     return invoke<SavedImageAsset>("save_image_asset_for_path", params);
   },
 
+  saveImageAssetFromSource(params) {
+    return invoke<SavedImageAsset>("archive_image_asset_for_path", params);
+  },
+
   renamePath(oldPath, newPath) {
     return invoke<string>("rename_path", { oldPath, newPath });
   },
@@ -404,6 +408,16 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         relPath: `assets/${Date.now()}.${ext}`,
         markdownPath: url,
         absolutePath: url,
+      };
+    },
+
+    async saveImageAssetFromSource({ sourcePath }) {
+      // Browser preview has no filesystem or drag-drop; keep the source URL.
+      const ext = sourcePath.split(".").pop()?.toLowerCase() || "png";
+      return {
+        relPath: `assets/${Date.now()}.${ext}`,
+        markdownPath: sourcePath,
+        absolutePath: sourcePath,
       };
     },
 

@@ -18,7 +18,7 @@ import { TabBar } from "./components/TabBar";
 import { UpdateModal, type UpdatePhase } from "./components/UpdateModal";
 import { baseNameOf, editorKindFor, extensionOf } from "./core/fileKind";
 import { extractOutline, outlineOccurrence } from "./core/outline";
-import { joinFolderPath, parentDirOf } from "./core/paths";
+import { joinFolderPath, parentDirOf, resolveDocumentLink } from "./core/paths";
 import {
   checkForUpdate,
   discardPendingUpdate,
@@ -26,8 +26,8 @@ import {
   updateChecksSupported,
   type AvailableUpdate,
 } from "./core/updater";
-import { EditorHost } from "./editors/EditorHost";
-import { ipc } from "./ipc/bridge";
+import { EditorHost, editorDocKey } from "./editors/EditorHost";
+import { ipc, resolveLocalImageUrl } from "./ipc/bridge";
 import type {
   CrashDraftRecord,
   DiskFingerprint,
@@ -82,6 +82,9 @@ function pathIsUnder(target: string, base: string): boolean {
   const b = normalizePath(base);
   return t === b || t.startsWith(`${b}/`);
 }
+
+/** Image formats that can be archived into `assets/` when dropped. */
+const DROPPABLE_IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg"]);
 
 function replacePathPrefix(target: string, oldBase: string, newBase: string): string {
   if (!pathIsUnder(target, oldBase)) return target;
@@ -168,6 +171,15 @@ export function App() {
     occurrence: number;
     seq: number;
   } | null>(null);
+  /** Drag-drop image archived into assets/, waiting to be inserted at the caret. */
+  const [pendingImageInsert, setPendingImageInsert] = useState<{
+    src: string;
+    mdSrc: string | null;
+    alt: string;
+    seq: number;
+    docKey: string;
+  } | null>(null);
+  const imageInsertSeqRef = useRef(0);
 
   const activeSession = useMemo(
     () => tabs.find((t) => t.key === activeKey) ?? null,
@@ -178,6 +190,8 @@ export function App() {
   tabsRef.current = tabs;
   const activeSessionRef = useRef<DocumentSession | null>(activeSession);
   activeSessionRef.current = activeSession;
+  const markdownSourceModeRef = useRef(markdownSourceMode);
+  markdownSourceModeRef.current = markdownSourceMode;
   const activeKeyRef = useRef<string | null>(activeKey);
   activeKeyRef.current = activeKey;
   const folderRef = useRef<AuthorizedPath | null>(folder);
@@ -975,8 +989,52 @@ export function App() {
         } else if (payload.type === "drop") {
           setDragActive(false);
           void (async () => {
+            const session = activeSessionRef.current;
+            const canInsertImages =
+              session !== null &&
+              session.editorKind === "md" &&
+              !session.isLargeFile &&
+              !markdownSourceModeRef.current;
+            let promptedUntitled = false;
             for (const path of payload.paths) {
-              await openPathRef.current(path);
+              if (!DROPPABLE_IMAGE_EXTS.has(extensionOf(path))) {
+                await openPathRef.current(path);
+                continue;
+              }
+              if (!canInsertImages || !session) {
+                showToast(
+                  "请先切换到一篇 Markdown 文档的所见即所得视图，再拖入图片",
+                );
+                continue;
+              }
+              if (!session.path) {
+                if (!promptedUntitled) {
+                  promptedUntitled = true;
+                  showToast(
+                    "请先保存文档（Ctrl+S）再拖入图片，图片会归档到文档旁的 assets 文件夹",
+                  );
+                }
+                continue;
+              }
+              try {
+                const saved = await ipc.saveImageAssetFromSource({
+                  docPath: session.path,
+                  sourcePath: path,
+                });
+                const src = ipc.isDesktopRuntime
+                  ? resolveLocalImageUrl(saved.absolutePath)
+                  : saved.markdownPath;
+                imageInsertSeqRef.current += 1;
+                setPendingImageInsert({
+                  src,
+                  mdSrc: saved.markdownPath,
+                  alt: baseNameOf(path),
+                  seq: imageInsertSeqRef.current,
+                  docKey: editorDocKey(session, markdownSourceModeRef.current),
+                });
+              } catch (err) {
+                showToast(`图片插入失败：${(err as Error)?.message ?? err}`);
+              }
             }
           })();
         }
@@ -990,7 +1048,42 @@ export function App() {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [showToast]);
+
+  /**
+   * Ctrl+click on a relative `.md` link: resolve it against the current
+   * document, verify the target is already inside the session's allow-list,
+   * then open it like any other file tab. Trust never broadens on request —
+   * an unauthorized target is refused with a hint instead of a raw error.
+   */
+  const handleOpenLocalLink = useCallback(
+    async (href: string) => {
+      const current = activeSessionRef.current;
+      if (!current?.path) {
+        showToast("请先保存当前文档，再跳转本地链接");
+        return;
+      }
+      const target = resolveDocumentLink(current.path, href);
+      if (!target) {
+        showToast("无法解析这个本地链接");
+        return;
+      }
+      try {
+        const authorized = await ipc.authorizePath(target);
+        if (authorized.isDir) return;
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        showToast(
+          code === "PATH_OUTSIDE_WORKSPACE"
+            ? "请先打开目标文件所在的文件夹，再跳转本地链接"
+            : `无法跳转本地链接：${(err as Error)?.message ?? err}`,
+        );
+        return;
+      }
+      await openPathRef.current(target);
+    },
+    [showToast],
+  );
 
   // Single instance: when the user double-clicks another `.md` (or runs
   // `noteva.exe <path>`) while Noteva is already open, the second process
@@ -1567,6 +1660,9 @@ export function App() {
                 jumpToLine={jumpToLine}
                 jumpToHeadingText={jumpToHeadingText}
                 onContentChange={handleContentChange}
+                onOpenLocalLink={(href) => void handleOpenLocalLink(href)}
+                pendingImageInsert={pendingImageInsert}
+                onPendingImageConsumed={() => setPendingImageInsert(null)}
                 onReloadFromDisk={() => void handleReloadFromDisk()}
                 onForceSaveOverwrite={() =>
                   activeSession.path

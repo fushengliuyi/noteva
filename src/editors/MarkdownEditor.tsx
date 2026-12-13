@@ -63,6 +63,8 @@ import { looksLikeMarkdown } from "../core/markdownPaste";
 import { findRangesInSpans } from "../core/find";
 import type { FindSpan } from "../core/find";
 import { outdentWidth } from "../core/codeIndent";
+import { planSiblingMove } from "../core/blockMove";
+import { isRelativeMarkdownLink } from "../core/paths";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
 import { CalloutBlockquote } from "./extensions/Callout";
 import { NotevaCodeBlock } from "./extensions/CodeBlockView";
@@ -82,6 +84,18 @@ interface MarkdownEditorProps {
     occurrence: number;
     seq: number;
   } | null;
+  /** Ctrl+click on a relative `.md` link; App resolves and opens the target. */
+  onOpenLocalLink?: (href: string) => void;
+  /** Drag & drop asked for an archived image to be inserted at the caret. */
+  pendingImageInsert?: {
+    src: string;
+    mdSrc: string | null;
+    alt: string;
+    seq: number;
+    /** Editor instance the request was made for; stale keys are ignored. */
+    docKey: string;
+  } | null;
+  onPendingImageConsumed?: () => void;
   onChange: (markdown: string) => void;
 }
 
@@ -106,6 +120,31 @@ function fileToBase64(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+
+/**
+ * Link targets typed into Ctrl+K: keep explicit schemes, anchors and local
+ * relative paths (so `./other.md` stays a working local link); everything
+ * else is treated as a web address and gets an `https://` prefix.
+ */
+function normalizeLinkUrl(raw: string): string {
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (/^(mailto:|tel:|#)/i.test(raw)) return raw;
+  const isLocalTarget =
+    /^\.{1,2}[\\/]/.test(raw) ||
+    /^(?:[\w.-]+[\\/])+[\w.-]+\.(?:md|markdown)(?:#.*)?$/i.test(raw) ||
+    /^[\w.-]+\.(?:md|markdown)(?:#.*)?$/i.test(raw);
+  if (isLocalTarget) return raw.replace(/\\/g, "/");
+  return `https://${raw}`;
+}
+
+/** Top-level block types Alt+↑/↓ may reorder (tables are left alone). */
+const MOVABLE_TOP_LEVEL = new Set([
+  "paragraph",
+  "heading",
+  "codeBlock",
+  "blockquote",
+  "horizontalRule",
+]);
 
 const ALIGN_VALUES = new Set(["left", "center", "right"]);
 
@@ -454,6 +493,9 @@ export function MarkdownEditor({
   readOnly = false,
   typewriterMode = false,
   jumpToHeadingText,
+  onOpenLocalLink,
+  pendingImageInsert,
+  onPendingImageConsumed,
   onChange,
 }: MarkdownEditorProps) {
   const initialSplit = useMemo(
@@ -517,6 +559,12 @@ export function MarkdownEditor({
   const editorRef = useRef<ReturnType<typeof useEditor>>(null);
   const docPathRef = useRef<string | null>(docPath ?? null);
   docPathRef.current = docPath ?? null;
+  const onOpenLocalLinkRef = useRef(onOpenLocalLink);
+  onOpenLocalLinkRef.current = onOpenLocalLink;
+  const onPendingImageConsumedRef = useRef(onPendingImageConsumed);
+  onPendingImageConsumedRef.current = onPendingImageConsumed;
+  /** Highest drag-drop image seq already inserted; the prop is replayable. */
+  const pendingImageSeqRef = useRef(0);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -756,6 +804,88 @@ export function MarkdownEditor({
     }
   };
 
+  /**
+   * Open the link URL popover (toolbar button or Ctrl+K). Anchors it at the
+   * current selection even when the selection is empty, so Ctrl+K works
+   * without a text selection; an existing link's URL is prefilled.
+   */
+  const openLinkPopover = () => {
+    const instance = editorRef.current;
+    if (!instance) return;
+    const { from, to } = instance.state.selection;
+    setLinkUrl(String(instance.getAttributes("link").href ?? ""));
+    try {
+      const start = instance.view.coordsAtPos(from);
+      const end = instance.view.coordsAtPos(to);
+      const top = Math.max(8, Math.min(start.top, end.top) - 46);
+      const center = (start.left + end.right) / 2;
+      setBubbleState({
+        visible: true,
+        top,
+        left: Math.max(12, Math.min(center - 130, window.innerWidth - 280)),
+      });
+    } catch {
+      setBubbleState({ visible: true, top: 96, left: 140 });
+    }
+    setLinkInputOpen(true);
+  };
+
+  /** Close the link popover; a bare caret must not leave the toolbar behind. */
+  const closeLinkPopover = () => {
+    setLinkInputOpen(false);
+    const instance = editorRef.current;
+    if (instance?.state.selection.empty) {
+      setBubbleState((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+    }
+  };
+
+  /**
+   * Alt+↑/↓: swap the current list item (or top-level block) with its
+   * neighbour in a single transaction, keeping the caret's offset inside the
+   * block. Returns false when the block sits at an edge or is not movable.
+   */
+  const moveBlockSelection = (view: EditorView, delta: -1 | 1): boolean => {
+    const { state } = view;
+    const { $from } = state.selection;
+    let depth = -1;
+    for (let d = $from.depth; d >= 1; d--) {
+      const name = $from.node(d).type.name;
+      if (name === "listItem" || name === "taskItem") {
+        depth = d;
+        break;
+      }
+    }
+    if (depth < 0) {
+      depth = 1;
+      if (!MOVABLE_TOP_LEVEL.has($from.node(depth).type.name)) return false;
+    }
+    const node = $from.node(depth);
+    const parent = $from.node(depth - 1);
+    const index = $from.index(depth - 1);
+    const prev = index > 0 ? parent.child(index - 1) : null;
+    const next = index < parent.childCount - 1 ? parent.child(index + 1) : null;
+    const nodeStart = $from.before(depth);
+    const plan = planSiblingMove({
+      index,
+      count: parent.childCount,
+      delta,
+      nodeStart,
+      nodeSize: node.nodeSize,
+      offsetInNode: $from.pos - nodeStart,
+      prevSize: prev?.nodeSize,
+      nextSize: next?.nodeSize,
+    });
+    if (!plan) return false;
+    const { tr } = state;
+    // `insertPos`/`caret` are in post-deletion coordinates, which is exactly
+    // how later steps of the same transaction read their positions.
+    tr.delete(plan.from, plan.to);
+    tr.insert(plan.insertPos, node);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(plan.caret)));
+    view.dispatch(tr.scrollIntoView());
+    return true;
+  };
+
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
@@ -813,6 +943,21 @@ export function MarkdownEditor({
           queueMicrotask(flushPendingEmit);
           return false;
         },
+        // Ctrl/Cmd+click on a relative `.md` link asks the app to open the
+        // target in a tab. Plain clicks keep the caret-editing behavior.
+        click: (view, event) => {
+          if (!(event.ctrlKey || event.metaKey) || event.altKey) return false;
+          const target =
+            event.target instanceof HTMLElement ? event.target : null;
+          const anchor = target?.closest<HTMLAnchorElement>("a[href]");
+          if (!anchor || !view.dom.contains(anchor)) return false;
+          const href = anchor.getAttribute("href") ?? "";
+          if (!isRelativeMarkdownLink(href)) return false;
+          event.preventDefault();
+          event.stopPropagation();
+          onOpenLocalLinkRef.current?.(href);
+          return true;
+        },
       },
       handleKeyDown: (view, event) => {
         // Let the IME own Enter/arrow keys while composing; never intercept them.
@@ -848,6 +993,80 @@ export function MarkdownEditor({
           }
         }
 
+        const isMod = event.ctrlKey || event.metaKey;
+        const { state } = view;
+        const { $from } = state.selection;
+        const inCodeBlock = $from.parent.type.name === "codeBlock";
+        const parentAbove =
+          $from.depth >= 1 ? $from.node($from.depth - 1).type.name : "";
+        const inTable =
+          $from.parent.type.name === "paragraph" &&
+          (parentAbove === "tableCell" || parentAbove === "tableHeader");
+
+        // Typora/Feishu writing shortcuts. Handled before the empty-selection
+        // guard so they also apply to a selected phrase; IME composition was
+        // filtered at the top. Code blocks ignore marks and headings (nothing
+        // there can carry them), and headings are skipped inside table cells.
+        if (isMod && !event.altKey) {
+          const key = event.key.toLowerCase();
+          if (event.shiftKey) {
+            if (key === "k") {
+              event.preventDefault();
+              editorRef.current?.chain().focus().toggleCodeBlock().run();
+              return true;
+            }
+            if (inCodeBlock) return false;
+            if (key === "q") {
+              event.preventDefault();
+              editorRef.current?.chain().focus().toggleBlockquote().run();
+              return true;
+            }
+            if (key === "x") {
+              event.preventDefault();
+              editorRef.current?.chain().focus().toggleStrike().run();
+              return true;
+            }
+            if (key === "h") {
+              event.preventDefault();
+              editorRef.current?.chain().focus().toggleHighlight().run();
+              return true;
+            }
+          } else if (/^[0-6]$/.test(event.key) && !inCodeBlock && !inTable) {
+            event.preventDefault();
+            const level = Number(event.key);
+            if (level === 0) {
+              editorRef.current?.chain().focus().setParagraph().run();
+            } else {
+              editorRef.current
+                ?.chain()
+                .focus()
+                .toggleHeading({ level: level as 1 | 2 | 3 | 4 | 5 | 6 })
+                .run();
+            }
+            return true;
+          } else if (key === "k" && !inCodeBlock) {
+            event.preventDefault();
+            openLinkPopover();
+            return true;
+          }
+        }
+
+        // Alt+↑/↓ swaps the current list item or top-level block with its
+        // neighbour; the caret keeps its offset and one undo reverts the move.
+        if (
+          event.altKey &&
+          !isMod &&
+          !event.shiftKey &&
+          (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+          !readOnly
+        ) {
+          if (moveBlockSelection(view, event.key === "ArrowUp" ? -1 : 1)) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        }
+
         // Tab indents code (two spaces); outside code it keeps its default
         // focus-movement behavior.
         if (
@@ -863,17 +1082,8 @@ export function MarkdownEditor({
           return false;
         }
 
-        const { state } = view;
-        const { $from, empty } = state.selection;
+        const { empty } = state.selection;
         if (!empty) return false;
-
-        const isMod = event.ctrlKey || event.metaKey;
-        const inCodeBlock = $from.parent.type.name === "codeBlock";
-        const parentAbove =
-          $from.depth >= 1 ? $from.node($from.depth - 1).type.name : "";
-        const inTable =
-          $from.parent.type.name === "paragraph" &&
-          (parentAbove === "tableCell" || parentAbove === "tableHeader");
 
         // Locate the nearest enclosing table so we can insert after the whole table,
         // not after the paragraph inside the cell.
@@ -1200,6 +1410,26 @@ export function MarkdownEditor({
     clearFindTr.setMeta(findHighlightKey, { matches: [], activeIndex: 0 });
     editor.view.dispatch(clearFindTr);
   }, [docKey, initialContent, readOnly, editor]);
+
+  // Images dropped from the OS: App archived the file into assets/ and hands
+  // the result here. `seq` makes the prop replayable without double-inserting
+  // when the editor or document re-renders.
+  useEffect(() => {
+    if (!editor || readOnly) return;
+    const pending = pendingImageInsert;
+    if (!pending || pending.docKey !== docKey) return;
+    if (pending.seq <= pendingImageSeqRef.current) return;
+    pendingImageSeqRef.current = pending.seq;
+    editor
+      .chain()
+      .focus()
+      .insertContent({
+        type: "image",
+        attrs: { src: pending.src, alt: pending.alt, mdSrc: pending.mdSrc },
+      })
+      .run();
+    onPendingImageConsumedRef.current?.();
+  }, [editor, pendingImageInsert, readOnly, docKey]);
 
   // Smooth jump to heading when user clicks an item in the Outline drawer.
   useEffect(() => {
@@ -1582,17 +1812,33 @@ export function MarkdownEditor({
   };
 
   const applyLink = () => {
-    if (!editor) return;
+    const instance = editorRef.current;
+    if (!instance) return;
     const trimmed = linkUrl.trim();
+    const { selection } = instance.state;
     if (!trimmed) {
-      editor.chain().focus().unsetLink().run();
-    } else {
-      const href = /^https?:\/\//i.test(trimmed)
-        ? trimmed
-        : `https://${trimmed}`;
-      editor.chain().focus().setLink({ href }).run();
+      if (instance.isActive("link")) {
+        instance.chain().focus().extendMarkRange("link").unsetLink().run();
+      }
+      closeLinkPopover();
+      return;
     }
-    setLinkInputOpen(false);
+    const href = normalizeLinkUrl(trimmed);
+    if (selection.empty && !instance.isActive("link")) {
+      // Ctrl+K with a bare caret: insert the address itself as linked text.
+      instance
+        .chain()
+        .focus()
+        .insertContent({
+          type: "text",
+          text: trimmed,
+          marks: [{ type: "link", attrs: { href } }],
+        })
+        .run();
+    } else {
+      instance.chain().focus().extendMarkRange("link").setLink({ href }).run();
+    }
+    closeLinkPopover();
     setLinkUrl("");
   };
 
@@ -1870,12 +2116,12 @@ export function MarkdownEditor({
                   onChange={(e) => setLinkUrl(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") applyLink();
-                    if (e.key === "Escape") setLinkInputOpen(false);
+                    if (e.key === "Escape") closeLinkPopover();
                   }}
                   onBlur={() => {
                     // Clicking outside the popover closes it. The toolbar's own
                     // mousedown is prevented, so its buttons never trigger this.
-                    setLinkInputOpen(false);
+                    closeLinkPopover();
                   }}
                 />
                 <button type="button" onClick={applyLink}>
@@ -1939,11 +2185,7 @@ export function MarkdownEditor({
                 <button
                   type="button"
                   className={editor.isActive("link") ? "active" : ""}
-                  onClick={() => {
-                    const prev = String(editor.getAttributes("link").href ?? "");
-                    setLinkUrl(prev);
-                    setLinkInputOpen(true);
-                  }}
+                  onClick={() => openLinkPopover()}
                   title="插入或编辑超链接"
                 >
                   <Link2 size={15} />

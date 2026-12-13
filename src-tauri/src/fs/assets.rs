@@ -21,22 +21,18 @@ pub struct SavedImageAsset {
     pub absolute_path: String,
 }
 
-/// Write a pasted image into `<document folder>/assets/` atomically.
-pub fn save_image_asset_to_folder(
-    folder: &Path,
-    original_name: &str,
-    base64_data: &str,
-) -> Result<SavedImageAsset, AppError> {
-    let ext = Path::new(original_name)
+/// Lowercased extension when it names a supported image type.
+fn image_ext(original_name: &str) -> Option<String> {
+    Path::new(original_name)
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| ALLOWED_IMAGE_EXTS.contains(&s.as_str()))
-        .unwrap_or_else(|| "png".to_string());
+}
 
-    let bytes = BASE64
-        .decode(base64_data.trim())
-        .map_err(|e| AppError::InvalidPath(format!("Invalid base64 image: {e}")))?;
+/// Write image bytes into `<folder>/assets/` under a unique name and return
+/// the document-relative path used in Markdown.
+fn write_asset_bytes(folder: &Path, ext: &str, bytes: &[u8]) -> Result<SavedImageAsset, AppError> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(AppError::AssetTooLarge(format!(
             "image is {} bytes (limit {} bytes)",
@@ -57,11 +53,57 @@ pub fn save_image_asset_to_folder(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    write_binary_atomic(&target, &bytes)?;
+    write_binary_atomic(&target, bytes)?;
 
     Ok(SavedImageAsset {
         rel_path,
         markdown_path: format!("assets/{generated_name}"),
         absolute_path: target.to_string_lossy().into_owned(),
     })
+}
+
+/// Write a pasted image into `<document folder>/assets/` atomically.
+pub fn save_image_asset_to_folder(
+    folder: &Path,
+    original_name: &str,
+    base64_data: &str,
+) -> Result<SavedImageAsset, AppError> {
+    let ext = image_ext(original_name).unwrap_or_else(|| "png".to_string());
+    let bytes = BASE64
+        .decode(base64_data.trim())
+        .map_err(|e| AppError::InvalidPath(format!("Invalid base64 image: {e}")))?;
+    write_asset_bytes(folder, &ext, &bytes)
+}
+
+/// Copy a dragged local image into `<document folder>/assets/` atomically.
+/// Both paths are validated by the caller against the session allow-list; this
+/// helper only checks the source really is a supported image within the size cap.
+pub fn archive_image_asset_from_path(
+    source: &Path,
+    folder: &Path,
+) -> Result<SavedImageAsset, AppError> {
+    let original_name = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let ext = image_ext(original_name).ok_or_else(|| {
+        AppError::InvalidPath(format!("Not a supported image type: {}", source.display()))
+    })?;
+    let metadata = fs::metadata(source)?;
+    if !metadata.is_file() {
+        return Err(AppError::InvalidPath(format!(
+            "Not a file: {}",
+            source.display()
+        )));
+    }
+    if metadata.len() > MAX_IMAGE_BYTES as u64 {
+        return Err(AppError::AssetTooLarge(format!(
+            "image is {} bytes (limit {} bytes)",
+            metadata.len(),
+            MAX_IMAGE_BYTES
+        )));
+    }
+    // Re-check after reading: the file may have grown between stat and read.
+    let bytes = fs::read(source)?;
+    write_asset_bytes(folder, &ext, &bytes)
 }

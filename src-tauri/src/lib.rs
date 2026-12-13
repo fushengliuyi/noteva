@@ -139,6 +139,7 @@ pub fn run() {
             commands::paths::list_path_crash_drafts,
             commands::paths::clear_path_crash_draft,
             commands::paths::save_image_asset_for_path,
+            commands::paths::archive_image_asset_for_path,
             commands::paths::rename_path,
             commands::paths::trash_path,
         ])

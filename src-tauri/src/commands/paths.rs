@@ -240,6 +240,39 @@ pub fn save_image_asset_for_path(
     Ok(saved)
 }
 
+/// Archive a dragged local image beside the document without a base64 round
+/// trip. The dropped source was granted by the window's DragDrop handler and
+/// the document by whatever opened it; both are re-validated here so neither
+/// path can be trusted on request alone.
+#[tauri::command]
+pub async fn archive_image_asset_for_path(
+    app: AppHandle,
+    doc_path: String,
+    source_path: String,
+    state: State<'_, AppState>,
+) -> Result<crate::fs::assets::SavedImageAsset, AppError> {
+    let (doc_target, source_target) = {
+        let allowed = state
+            .allowed
+            .lock()
+            .map_err(|_| AppError::LockPoisoned)?;
+        (
+            allowed.ensure(Path::new(&doc_path))?,
+            allowed.ensure(Path::new(&source_path))?,
+        )
+    };
+    let folder = doc_target
+        .parent()
+        .ok_or_else(|| AppError::InvalidPath(doc_path.clone()))?
+        .to_path_buf();
+    let saved = run_blocking(move || {
+        crate::fs::assets::archive_image_asset_from_path(&source_target, &folder)
+    })
+    .await?;
+    allow_asset_dir(&app, &doc_target);
+    Ok(saved)
+}
+
 #[tauri::command]
 pub fn rename_path(
     old_path: String,

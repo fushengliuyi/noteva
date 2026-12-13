@@ -50,6 +50,11 @@ export interface NotevaIpcClient {
     originalName: string;
     base64Data: string;
   }): Promise<SavedImageAsset>;
+  /** Copy a dragged local image from an authorized path into assets/. */
+  saveImageAssetFromSource(params: {
+    docPath: string;
+    sourcePath: string;
+  }): Promise<SavedImageAsset>;
 
   // Crash drafts (keyed by absolute path)
   writeCrashDraft(params: {
