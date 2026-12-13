@@ -461,6 +461,12 @@ textarea {
   outline: none;
 }
 
+.tree-create-row {
+  display: flex;
+  align-items: center;
+  padding-right: 8px;
+}
+
 .tree-label {
   flex: 1;
   overflow: hidden;
@@ -3439,7 +3445,14 @@ textarea {
   .table-context-bar,
   .frontmatter-card,
   .editor-banner,
-  .doc-breadcrumb {
+  .doc-breadcrumb,
+  .editor-find-bar,
+  .noteva-codeblock-copy,
+  .callout-add-below,
+  .callout-toggle,
+  .floating-toolbar,
+  .slash-menu,
+  .panel-resizer {
     display: none !important;
   }
 
@@ -3462,6 +3475,96 @@ textarea {
 
   .md-editor-sheet {
     max-width: 100% !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: #ffffff !important;
+  }
+
+  /* Printing is always light-on-white, whichever theme is active. */
+  .noteva-prose,
+  .noteva-prose * {
+    color: #1f1e1b !important;
+  }
+
+  .noteva-prose a {
+    color: #1d4ed8 !important;
+  }
+
+  .noteva-prose code {
+    background: #f1f0ec !important;
+    color: #1f1e1b !important;
+  }
+
+  .noteva-prose pre,
+  .noteva-prose .noteva-codeblock,
+  .noteva-prose .noteva-codeblock pre {
+    background: #f5f4f0 !important;
+    border-color: #e2e8f0 !important;
+    color: #1f1e1b !important;
+  }
+
+  .noteva-codeblock-header {
+    background: transparent !important;
+    border-color: #e2e8f0 !important;
+  }
+
+  .noteva-codeblock-lang {
+    appearance: none !important;
+    -webkit-appearance: none !important;
+    background: transparent !important;
+    border: none !important;
+    color: #64748b !important;
+    pointer-events: none !important;
+  }
+
+  .noteva-prose blockquote {
+    background: #f8fafc !important;
+    border-left-color: #94a3b8 !important;
+    color: #475569 !important;
+  }
+
+  .noteva-prose blockquote.noteva-callout,
+  .noteva-prose blockquote[data-callout] {
+    background: #f8fafc !important;
+    border-color: #cbd5e1 !important;
+    border-left-color: #64748b !important;
+    color: #1f1e1b !important;
+  }
+
+  .noteva-prose .callout-header {
+    color: #334155 !important;
+  }
+
+  .noteva-prose table th,
+  .noteva-prose table td {
+    border-color: #d8dee6 !important;
+    color: #1f1e1b !important;
+    background: #ffffff !important;
+  }
+
+  .noteva-prose table th {
+    background: #f8fafc !important;
+  }
+
+  .noteva-prose mark {
+    background: #fef08a !important;
+  }
+
+  img,
+  pre,
+  blockquote,
+  tr,
+  .noteva-callout {
+    break-inside: avoid;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    break-after: avoid;
   }
 }
 

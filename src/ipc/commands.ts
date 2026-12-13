@@ -55,6 +55,16 @@ export interface NotevaIpcClient {
     docPath: string;
     sourcePath: string;
   }): Promise<SavedImageAsset>;
+  /** Create an empty document or folder inside an authorized folder. */
+  createPathEntry(params: {
+    parentDir: string;
+    name: string;
+    kind: "file" | "folder";
+  }): Promise<string>;
+  /** Reveal an authorized file or folder in the OS file manager. */
+  revealInFileManager(path: string): Promise<void>;
+  /** Read an authorized local image as a data URI (standalone HTML export). */
+  readImageDataUrl(path: string): Promise<string>;
 
   // Crash drafts (keyed by absolute path)
   writeCrashDraft(params: {

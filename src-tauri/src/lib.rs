@@ -140,6 +140,9 @@ pub fn run() {
             commands::paths::clear_path_crash_draft,
             commands::paths::save_image_asset_for_path,
             commands::paths::archive_image_asset_for_path,
+            commands::paths::create_path_entry,
+            commands::paths::reveal_in_file_manager,
+            commands::paths::read_image_data_url,
             commands::paths::rename_path,
             commands::paths::trash_path,
         ])

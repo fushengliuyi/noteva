@@ -1534,6 +1534,66 @@ export function App() {
     }
   };
 
+  const handleCreateEntry = async (
+    parentRelPath: string,
+    name: string,
+    kind: "file" | "folder",
+  ) => {
+    const currentFolder = folderRef.current;
+    if (!currentFolder) return;
+    const parentAbs = joinFolderPath(currentFolder.path, parentRelPath);
+    try {
+      const created = await ipc.createPathEntry({
+        parentDir: parentAbs,
+        name,
+        kind,
+      });
+      await refreshFolder(currentFolder.path);
+      if (kind === "file") {
+        showToast("已新建文档");
+        void openPath(created);
+      } else {
+        showToast("已新建文件夹");
+      }
+    } catch (err) {
+      showToast(`新建失败：${(err as Error)?.message ?? err}`);
+    }
+  };
+
+  const handleRevealInExplorer = async () => {
+    const current = activeSessionRef.current;
+    if (!current?.path) return;
+    try {
+      await ipc.revealInFileManager(current.path);
+    } catch (err) {
+      showToast(`无法在资源管理器中显示：${(err as Error)?.message ?? err}`);
+    }
+  };
+
+  const handleCopyFilePath = async () => {
+    const path = activeSessionRef.current?.path;
+    if (!path) return;
+    try {
+      await navigator.clipboard.writeText(path);
+      showToast("已复制文件路径");
+    } catch {
+      // Older WebView clipboard fallback, same approach as code-block copy.
+      try {
+        const area = document.createElement("textarea");
+        area.value = path;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand("copy");
+        area.remove();
+        showToast(ok ? "已复制文件路径" : "复制失败，请重试");
+      } catch {
+        showToast("复制失败，请重试");
+      }
+    }
+  };
+
   const handleRemoveRecent = async (path: string) => {
     await ipc.removeRecentFile(path);
     setRecentFiles((prev) => prev.filter((r) => r.path !== path));
@@ -1584,6 +1644,9 @@ export function App() {
               void handleRenamePath(relPath, newName)
             }
             onTrashPath={(relPath) => void handleTrashPath(relPath)}
+            onCreateEntry={(parentRel, name, kind) =>
+              void handleCreateEntry(parentRel, name, kind)
+            }
           />
           <PanelResizer
             edge="right"
@@ -1813,18 +1876,24 @@ export function App() {
           onExportHtml={() => {
             const current = activeSession;
             if (!current) return;
-            void import("./core/exportUtils").then(
-              ({ downloadStandaloneHtml }) => {
-                downloadStandaloneHtml(current);
+            void import("./core/exportUtils")
+              .then(async ({ exportStandaloneHtml }) => {
+                await exportStandaloneHtml(current, (path) =>
+                  ipc.readImageDataUrl(path),
+                );
                 showToast("已导出 HTML");
-              },
-            );
+              })
+              .catch((err) =>
+                showToast(`导出失败：${(err as Error)?.message ?? err}`),
+              );
           }}
           onPrint={() =>
             void import("./core/exportUtils").then(({ printDocumentAsPdf }) =>
               printDocumentAsPdf(),
             )
           }
+          onRevealInExplorer={() => void handleRevealInExplorer()}
+          onCopyFilePath={() => void handleCopyFilePath()}
           onCheckUpdates={() => void checkUpdates(true)}
           onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
           onOpenUpdate={() => setUpdateOpen(true)}

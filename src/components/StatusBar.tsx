@@ -5,6 +5,7 @@ import {
   Code2,
   Copy,
   FileDown,
+  FolderOpen,
   Keyboard,
   Maximize2,
   MoreHorizontal,
@@ -42,6 +43,8 @@ interface StatusBarProps {
   onCopyRichText: () => void;
   onExportHtml: () => void;
   onPrint: () => void;
+  onRevealInExplorer: () => void;
+  onCopyFilePath: () => void;
   onCheckUpdates: () => void;
   onToggleAutoCheckUpdates: () => void;
   onOpenUpdate: () => void;
@@ -108,6 +111,8 @@ export function StatusBar({
   onCopyRichText,
   onExportHtml,
   onPrint,
+  onRevealInExplorer,
+  onCopyFilePath,
   onCheckUpdates,
   onToggleAutoCheckUpdates,
   onOpenUpdate,
@@ -262,6 +267,24 @@ export function StatusBar({
                     <Printer size={13} />
                     <span>打印 / 导出 PDF</span>
                   </button>
+                  {session.path && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={runAndClose(onRevealInExplorer)}
+                      >
+                        <FolderOpen size={13} />
+                        <span>在资源管理器中显示</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={runAndClose(onCopyFilePath)}
+                      >
+                        <Copy size={13} />
+                        <span>复制文件路径</span>
+                      </button>
+                    </>
+                  )}
                   <div className="status-menu-divider" />
                 </>
               )}

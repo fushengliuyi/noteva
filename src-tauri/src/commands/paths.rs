@@ -273,6 +273,135 @@ pub async fn archive_image_asset_for_path(
     Ok(saved)
 }
 
+/// Windows reserved device names, case-insensitive and regardless of extension
+/// (`CON.txt` is just as reserved as `CON`).
+const RESERVED_WINDOWS_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Validate a user-typed entry name before it is joined onto a granted parent.
+/// Blocks path separators, control characters, reserved device names, and the
+/// trailing dots/spaces Windows silently strips (which would make the created
+/// path differ from what the user asked for).
+fn validate_entry_name(name: &str) -> Result<String, AppError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidPath("Name cannot be empty".to_string()));
+    }
+    if trimmed.chars().count() > 200 {
+        return Err(AppError::InvalidPath("Name is too long".to_string()));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.ends_with('.') {
+        return Err(AppError::InvalidPath(format!(
+            "Name is not allowed: {trimmed}"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err(AppError::InvalidPath(format!(
+            "Name contains characters that are not allowed: {trimmed}"
+        )));
+    }
+    let stem = trimmed.split('.').next().unwrap_or("");
+    if RESERVED_WINDOWS_NAMES.contains(&stem.to_ascii_uppercase().as_str()) {
+        return Err(AppError::InvalidPath(format!(
+            "Name is reserved by Windows: {trimmed}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Create an empty document or a folder inside a folder the user opened.
+/// Files are created with `create_new` so an existing path can never be
+/// truncated; extension-less names become Markdown documents.
+#[tauri::command]
+pub fn create_path_entry(
+    parent_dir: String,
+    name: String,
+    kind: String,
+    state: State<'_, AppState>,
+) -> Result<String, AppError> {
+    let parent = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&parent_dir))?
+    };
+    if !parent.is_dir() {
+        return Err(AppError::InvalidPath(format!(
+            "Not a folder: {}",
+            parent.display()
+        )));
+    }
+    match kind.as_str() {
+        "file" => {
+            let mut file_name = validate_entry_name(&name)?;
+            if Path::new(&file_name).extension().is_none() {
+                file_name.push_str(".md");
+            }
+            let target = parent.join(&file_name);
+            if target.exists() {
+                return Err(AppError::InvalidPath(format!(
+                    "Target already exists: {}",
+                    target.display()
+                )));
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            Ok(display_root_path(&target))
+        }
+        "folder" => {
+            let dir_name = validate_entry_name(&name)?;
+            let target = parent.join(&dir_name);
+            if target.exists() {
+                return Err(AppError::InvalidPath(format!(
+                    "Target already exists: {}",
+                    target.display()
+                )));
+            }
+            std::fs::create_dir(&target)?;
+            Ok(display_root_path(&target))
+        }
+        other => Err(AppError::InvalidPath(format!(
+            "Unknown entry kind: {other}"
+        ))),
+    }
+}
+
+/// Reveal an authorized file or folder in the OS file manager.
+#[tauri::command]
+pub fn reveal_in_file_manager(
+    app: AppHandle,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let target = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&path))?
+    };
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .reveal_item_in_dir(&target)
+        .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))
+}
+
+/// Read an authorized local image as a `data:` URI for the standalone HTML
+/// export so exported documents keep their pictures when opened elsewhere.
+#[tauri::command]
+pub async fn read_image_data_url(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<String, AppError> {
+    let target = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&path))?
+    };
+    run_blocking(move || crate::fs::assets::image_data_url_from_path(&target)).await
+}
+
 #[tauri::command]
 pub fn rename_path(
     old_path: String,
@@ -344,4 +473,29 @@ pub fn trash_path(path: String, state: State<'_, AppState>) -> Result<(), AppErr
         let _ = db.remove_recent_file(&crate::security::display_root_path(&target));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_entry_name;
+
+    #[test]
+    fn entry_names_are_trimmed_and_kept() {
+        assert_eq!(validate_entry_name("  计划  ").unwrap(), "计划");
+        assert_eq!(validate_entry_name("notes.md").unwrap(), "notes.md");
+        assert_eq!(validate_entry_name("项目 笔记").unwrap(), "项目 笔记");
+    }
+
+    #[test]
+    fn entry_names_reject_unsafe_input() {
+        for bad in [
+            "", "   ", ".", "..", "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b",
+            "name.", "CON", "con.txt", "LPT9.md", "a\nb",
+        ] {
+            assert!(
+                validate_entry_name(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
 }

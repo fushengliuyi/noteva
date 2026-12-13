@@ -5,10 +5,12 @@ import {
   Clock,
   File,
   FileCode2,
+  FilePlus,
   FilePlus2,
   FileText,
   Folder,
   FolderOpen,
+  FolderPlus,
   Image as ImageIcon,
   Pencil,
   RefreshCw,
@@ -38,6 +40,12 @@ interface SidebarProps {
   onRemoveRecent: (path: string) => void;
   onRenamePath: (relPath: string, newName: string) => void;
   onTrashPath: (relPath: string) => void;
+  /** Create a document/folder inside `parentRelPath` ("" = folder root). */
+  onCreateEntry: (
+    parentRelPath: string,
+    name: string,
+    kind: "file" | "folder",
+  ) => void;
 }
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]);
@@ -90,6 +98,7 @@ export function Sidebar({
   onRemoveRecent,
   onRenamePath,
   onTrashPath,
+  onCreateEntry,
 }: SidebarProps) {
   const [filter, setFilter] = useState("");
   /**
@@ -99,6 +108,12 @@ export function Sidebar({
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  /** Inline "new document/folder" input; `parent` is "" for the folder root. */
+  const [creating, setCreating] = useState<{
+    parent: string;
+    kind: "file" | "folder";
+  } | null>(null);
+  const [createValue, setCreateValue] = useState("");
 
   const trimmedFilter = filter.trim();
   const folderPath = folder?.path ?? null;
@@ -143,6 +158,53 @@ export function Sidebar({
     }
     setExpandedDirs((prev) => ({ ...prev, ...ancestors }));
   }, [folderPath, activePath]);
+
+  const startCreate = (parent: string, kind: "file" | "folder") => {
+    setCreating({ parent, kind });
+    setCreateValue("");
+    if (parent) {
+      setExpandedDirs((prev) => ({ ...prev, [parent]: true }));
+    }
+  };
+
+  const cancelCreate = () => {
+    setCreating(null);
+    setCreateValue("");
+  };
+
+  const commitCreate = () => {
+    const target = creating;
+    const trimmed = createValue.trim();
+    if (!target) return;
+    cancelCreate();
+    if (!trimmed) return;
+    onCreateEntry(target.parent, trimmed, target.kind);
+  };
+
+  const renderCreateRow = (depth: number) => (
+    <div
+      className="tree-row-wrap tree-create-row"
+      style={{ paddingLeft: `${22 + depth * 14}px` }}
+    >
+      <input
+        type="text"
+        className="tree-rename-input"
+        value={createValue}
+        autoFocus
+        placeholder={
+          creating?.kind === "folder" ? "新建文件夹…" : "新建文档…"
+        }
+        onChange={(e) =>
+          setCreateValue(e.target.value.replace(/[\\/:*?"<>|]/g, ""))
+        }
+        onBlur={cancelCreate}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") commitCreate();
+          if (e.key === "Escape") cancelCreate();
+        }}
+      />
+    </div>
+  );
 
   const commitRename = (relPath: string) => {
     const trimmed = renameValue.trim();
@@ -199,6 +261,16 @@ export function Sidebar({
                   <div className="tree-row-actions">
                     <button
                       type="button"
+                      title="在此新建文档"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startCreate(node.relPath, "file");
+                      }}
+                    >
+                      <FilePlus2 size={12} />
+                    </button>
+                    <button
+                      type="button"
                       title="重命名文件夹"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -222,16 +294,20 @@ export function Sidebar({
                 </>
               )}
             </div>
-            {!isCollapsed && node.children && node.children.length > 0 && (
-              <div
-                className="tree-children"
-                style={
-                  { "--guide-left": `${17 + depth * 14}px` } as CSSProperties
-                }
-              >
-                {renderNodes(node.children, depth + 1)}
-              </div>
-            )}
+            {!isCollapsed &&
+              ((node.children && node.children.length > 0) ||
+                creating?.parent === node.relPath) && (
+                <div
+                  className="tree-children"
+                  style={
+                    { "--guide-left": `${17 + depth * 14}px` } as CSSProperties
+                  }
+                >
+                  {creating?.parent === node.relPath &&
+                    renderCreateRow(depth + 1)}
+                  {node.children && renderNodes(node.children, depth + 1)}
+                </div>
+              )}
           </div>
         );
       }
@@ -311,6 +387,26 @@ export function Sidebar({
           </span>
         </span>
         <span className="sidebar-head-actions">
+          {folder && (
+            <>
+              <button
+                type="button"
+                className="icon-btn subtle"
+                title="在此文件夹新建文档"
+                onClick={() => startCreate("", "file")}
+              >
+                <FilePlus size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn subtle"
+                title="新建文件夹"
+                onClick={() => startCreate("", "folder")}
+              >
+                <FolderPlus size={14} />
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="icon-btn subtle"
@@ -380,14 +476,19 @@ export function Sidebar({
             <div className="tree-empty">
               <p>正在读取文件夹...</p>
             </div>
-          ) : visibleTree.length > 0 ? (
-            renderNodes(visibleTree)
           ) : (
-            <div className="tree-empty">
-              <p>
-                {trimmedFilter ? "没有匹配的文件" : "此文件夹为空"}
-              </p>
-            </div>
+            <>
+              {creating?.parent === "" && renderCreateRow(0)}
+              {visibleTree.length > 0 ? (
+                renderNodes(visibleTree)
+              ) : (
+                <div className="tree-empty">
+                  <p>
+                    {trimmedFilter ? "没有匹配的文件" : "此文件夹为空"}
+                  </p>
+                </div>
+              )}
+            </>
           )
         ) : recentFiles.length > 0 ? (
           <div className="recent-list">

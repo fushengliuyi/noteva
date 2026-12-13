@@ -1,6 +1,7 @@
 import type { DocumentSession } from "../types/document";
 import { extractFrontmatter } from "./frontmatter";
 import { markdownToHtml } from "./markdownCodec";
+import { resolveDocumentLink } from "./paths";
 
 function escapeHtml(text: string): string {
   return text
@@ -17,9 +18,40 @@ function buildRenderedBodyHtml(session: DocumentSession): string {
   return `<pre><code>${escapeHtml(session.content)}</code></pre>`;
 }
 
-export function buildStandaloneHtml(session: DocumentSession): string {
-  const bodyHtml = buildRenderedBodyHtml(session);
-  const title = escapeHtml(session.fileName);
+/**
+ * Swap every relative image in the rendered body for a `data:` URI read from
+ * disk, so a single exported .html file keeps its pictures anywhere.
+ * `readImageData` is the desktop IPC; in the browser preview it rejects and
+ * the relative path is kept as a graceful fallback.
+ */
+export async function inlineLocalImages(
+  bodyHtml: string,
+  docPath: string,
+  readImageData: (absolutePath: string) => Promise<string>,
+): Promise<string> {
+  const doc = new DOMParser().parseFromString(
+    `<body>${bodyHtml}</body>`,
+    "text/html",
+  );
+  const images = Array.from(doc.querySelectorAll("img[src]"));
+  await Promise.all(
+    images.map(async (img) => {
+      const src = img.getAttribute("src") ?? "";
+      const resolved = resolveDocumentLink(docPath, src);
+      if (!resolved) return;
+      try {
+        const dataUrl = await readImageData(resolved);
+        if (dataUrl.startsWith("data:")) img.setAttribute("src", dataUrl);
+      } catch {
+        // Unauthorized or unreadable image: keep the relative path so the
+        // exported file still opens instead of failing the whole export.
+      }
+    }),
+  );
+  return doc.body.innerHTML;
+}
+
+function composeStandaloneHtml(title: string, bodyHtml: string): string {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -43,6 +75,41 @@ export function buildStandaloneHtml(session: DocumentSession): string {
       background: #f8fafc;
       color: #475569;
     }
+    /* Callouts: mirror the editor's five palettes. */
+    blockquote[data-callout] {
+      padding: 10px 14px;
+      border: 1px solid #d8dee6;
+      border-left-width: 3px;
+      border-radius: 8px;
+      color: #1f1e1b;
+    }
+    blockquote[data-callout] > :first-child { margin-top: 0; }
+    blockquote[data-callout] > :last-child { margin-bottom: 0; }
+    blockquote[data-callout="info"] {
+      background: rgba(47, 111, 208, 0.07);
+      border-color: rgba(47, 111, 208, 0.24);
+      border-left-color: #2f6fd0;
+    }
+    blockquote[data-callout="tip"] {
+      background: rgba(15, 118, 110, 0.07);
+      border-color: rgba(15, 118, 110, 0.24);
+      border-left-color: #0f766e;
+    }
+    blockquote[data-callout="success"] {
+      background: rgba(47, 125, 79, 0.08);
+      border-color: rgba(47, 125, 79, 0.26);
+      border-left-color: #2f7d4f;
+    }
+    blockquote[data-callout="warning"] {
+      background: rgba(180, 83, 9, 0.08);
+      border-color: rgba(180, 83, 9, 0.26);
+      border-left-color: #b45309;
+    }
+    blockquote[data-callout="danger"] {
+      background: rgba(185, 28, 28, 0.07);
+      border-color: rgba(185, 28, 28, 0.24);
+      border-left-color: #b91c1c;
+    }
     pre {
       background: #f5f4f0;
       padding: 14px 16px;
@@ -50,6 +117,7 @@ export function buildStandaloneHtml(session: DocumentSession): string {
       overflow-x: auto;
       font-family: "JetBrains Mono", Consolas, monospace;
       font-size: 13.5px;
+      break-inside: avoid;
     }
     code {
       font-family: "JetBrains Mono", Consolas, monospace;
@@ -61,6 +129,47 @@ export function buildStandaloneHtml(session: DocumentSession): string {
     table { border-collapse: collapse; width: 100%; margin: 16px 0; }
     th, td { border: 1px solid #e2e8f0; padding: 8px 12px; text-align: left; }
     th { background: #f8fafc; }
+    th[data-align="center"], td[data-align="center"] { text-align: center; }
+    th[data-align="right"], td[data-align="right"] { text-align: right; }
+    /* Task lists: the editor removes the real checkboxes, so draw them. */
+    ul[data-type="taskList"] {
+      list-style: none;
+      padding-left: 2px;
+    }
+    ul[data-type="taskList"] li {
+      position: relative;
+      margin: 6px 0;
+      padding-left: 26px;
+    }
+    ul[data-type="taskList"] li::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 5px;
+      width: 14px;
+      height: 14px;
+      border: 1.5px solid #94a3b8;
+      border-radius: 4px;
+      background: #ffffff;
+    }
+    ul[data-type="taskList"] li[data-checked="true"]::before {
+      background: #3b82f6;
+      border-color: #3b82f6;
+    }
+    ul[data-type="taskList"] li[data-checked="true"]::after {
+      content: "✓";
+      position: absolute;
+      left: 3px;
+      top: 2px;
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1;
+    }
+    ul[data-type="taskList"] li[data-checked="true"] {
+      color: #64748b;
+      text-decoration: line-through;
+    }
     img { max-width: 100%; border-radius: 6px; }
     mark { background: #fef08a; padding: 0 3px; border-radius: 3px; }
   </style>
@@ -71,17 +180,38 @@ ${bodyHtml}
 </html>`;
 }
 
-export function downloadStandaloneHtml(session: DocumentSession): void {
-  const html = buildStandaloneHtml(session);
+export function buildStandaloneHtml(session: DocumentSession): string {
+  return composeStandaloneHtml(
+    escapeHtml(session.fileName),
+    buildRenderedBodyHtml(session),
+  );
+}
+
+function downloadHtml(fileName: string, html: string): void {
   const blob = new Blob([html], { type: "text/html;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${session.fileName.replace(/\.[^.]+$/, "")}.html`;
+  a.download = `${fileName.replace(/\.[^.]+$/, "")}.html`;
   document.body.appendChild(a);
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+}
+
+/**
+ * Export the document as one self-contained .html file. On the desktop, local
+ * images beside the document are inlined as data URIs via `readImageData`.
+ */
+export async function exportStandaloneHtml(
+  session: DocumentSession,
+  readImageData?: (absolutePath: string) => Promise<string>,
+): Promise<void> {
+  let bodyHtml = buildRenderedBodyHtml(session);
+  if (session.path && session.editorKind === "md" && readImageData) {
+    bodyHtml = await inlineLocalImages(bodyHtml, session.path, readImageData);
+  }
+  downloadHtml(session.fileName, composeStandaloneHtml(escapeHtml(session.fileName), bodyHtml));
 }
 
 /**

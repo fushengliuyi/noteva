@@ -107,3 +107,92 @@ pub fn archive_image_asset_from_path(
     let bytes = fs::read(source)?;
     write_asset_bytes(folder, &ext, &bytes)
 }
+
+fn image_mime(ext: &str) -> &'static str {
+    match ext {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        _ => "image/png",
+    }
+}
+
+/// Read an image as a `data:` URI so the standalone HTML export can embed it
+/// and the file keeps working away from its `assets/` folder. Callers validate
+/// the path against the session allow-list first; this helper only enforces
+/// the image allow-list and the same size cap as pasted images.
+pub fn image_data_url_from_path(source: &Path) -> Result<String, AppError> {
+    let original_name = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let ext = image_ext(original_name).ok_or_else(|| {
+        AppError::InvalidPath(format!("Not a supported image type: {}", source.display()))
+    })?;
+    let metadata = fs::metadata(source)?;
+    if !metadata.is_file() {
+        return Err(AppError::InvalidPath(format!(
+            "Not a file: {}",
+            source.display()
+        )));
+    }
+    if metadata.len() > MAX_IMAGE_BYTES as u64 {
+        return Err(AppError::AssetTooLarge(format!(
+            "image is {} bytes (limit {} bytes)",
+            metadata.len(),
+            MAX_IMAGE_BYTES
+        )));
+    }
+    let bytes = fs::read(source)?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(AppError::AssetTooLarge(format!(
+            "image is {} bytes (limit {} bytes)",
+            bytes.len(),
+            MAX_IMAGE_BYTES
+        )));
+    }
+    Ok(format!(
+        "data:{};base64,{}",
+        image_mime(&ext),
+        BASE64.encode(bytes)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "noteva-assets-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn image_data_url_encodes_supported_images() {
+        let dir = temp_dir();
+        let png = dir.join("pic.png");
+        fs::write(&png, [0x89, b'P', b'N', b'G']).unwrap();
+        let url = image_data_url_from_path(&png).unwrap();
+        assert!(url.starts_with("data:image/png;base64,"), "{url}");
+        assert_eq!(url, "data:image/png;base64,iVBORw==");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn image_data_url_rejects_non_images_and_folders() {
+        let dir = temp_dir();
+        let txt = dir.join("note.txt");
+        fs::write(&txt, "hello").unwrap();
+        assert!(image_data_url_from_path(&txt).is_err());
+        assert!(image_data_url_from_path(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

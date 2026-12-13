@@ -113,6 +113,18 @@ const tauriClient: NotevaIpcClient = {
     return invoke<SavedImageAsset>("archive_image_asset_for_path", params);
   },
 
+  createPathEntry(params) {
+    return invoke<string>("create_path_entry", params);
+  },
+
+  revealInFileManager(path) {
+    return invoke<void>("reveal_in_file_manager", { path });
+  },
+
+  readImageDataUrl(path) {
+    return invoke<string>("read_image_data_url", { path });
+  },
+
   renamePath(oldPath, newPath) {
     return invoke<string>("rename_path", { oldPath, newPath });
   },
@@ -419,6 +431,25 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         markdownPath: sourcePath,
         absolutePath: sourcePath,
       };
+    },
+
+    async createPathEntry({ parentDir, name, kind }) {
+      if (kind === "folder") throw new Error("浏览器预览不支持新建文件夹");
+      const fileName = /\.[^.\\/]+$/.test(name) ? name : `${name}.md`;
+      const path = `${parentDir}/${fileName}`;
+      if (files.has(path)) throw new Error("已存在同名文件");
+      files.set(path, "");
+      mtimes.set(path, Date.now());
+      remember(path);
+      return path;
+    },
+
+    async revealInFileManager() {
+      throw new Error("仅在桌面版可用");
+    },
+
+    async readImageDataUrl() {
+      throw new Error("仅在桌面版可用");
     },
 
     async writeCrashDraft(params) {
