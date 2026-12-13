@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { EditorContent, useEditor } from "@tiptap/react";
-import { TextSelection } from "@tiptap/pm/state";
-import type { EditorView } from "@tiptap/pm/view";
+import { Extension } from "@tiptap/core";
+import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
+import { Decoration, DecorationSet, EditorView } from "@tiptap/pm/view";
+import type { Node as PMNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
 import Placeholder from "@tiptap/extension-placeholder";
@@ -25,6 +27,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Code,
   Code2,
   Columns,
@@ -43,9 +46,11 @@ import {
   OctagonAlert,
   Quote,
   Rows,
+  Search,
   Strikethrough,
   Table as TableIcon,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   combineFrontmatter,
@@ -56,6 +61,7 @@ import {
   tiptapJsonToMarkdown,
 } from "../core/markdownCodec";
 import { looksLikeMarkdown } from "../core/markdownPaste";
+import { findOccurrences } from "../core/find";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
 import { CalloutBlockquote } from "./extensions/Callout";
 import { CODE_LANGUAGES, mdLowlight } from "./extensions/lowlight";
@@ -177,6 +183,75 @@ const MarkdownImage = Image.extend({
     };
   },
 });
+
+interface FindRange {
+  from: number;
+  to: number;
+}
+
+interface FindDecorationMeta {
+  matches: FindRange[];
+  activeIndex: number;
+}
+
+const findHighlightKey = new PluginKey<DecorationSet>("notevaFindHighlight");
+
+/**
+ * Highlight every match with a subtle background and paint the active match
+ * with a stronger color. The decoration set lives in plugin state so it can be
+ * cleared on close (or after a document switch) with one meta transaction.
+ */
+function buildFindDecorations(
+  doc: PMNode,
+  matches: FindRange[],
+  activeIndex: number,
+): DecorationSet {
+  if (matches.length === 0) return DecorationSet.empty;
+  const decorations = matches.map((match, index) =>
+    Decoration.inline(match.from, match.to, {
+      class:
+        index === activeIndex
+          ? "noteva-find-match noteva-find-match-active"
+          : "noteva-find-match",
+    }),
+  );
+  return DecorationSet.create(doc, decorations);
+}
+
+const FindHighlightExtension = Extension.create({
+  name: "notevaFindHighlight",
+  addProseMirrorPlugins() {
+    return [
+      new Plugin<DecorationSet>({
+        key: findHighlightKey,
+        state: {
+          init: () => DecorationSet.empty,
+          apply(tr, previous) {
+            const meta = tr.getMeta(findHighlightKey) as
+              | FindDecorationMeta
+              | undefined;
+            if (meta) {
+              return buildFindDecorations(
+                tr.doc,
+                meta.matches,
+                meta.activeIndex,
+              );
+            }
+            if (tr.docChanged) return previous.map(tr.mapping, tr.doc);
+            return previous;
+          },
+        },
+        props: {
+          decorations(state) {
+            return findHighlightKey.getState(state) ?? DecorationSet.empty;
+          },
+        },
+      }),
+    ];
+  },
+});
+
+type EditorInstance = NonNullable<ReturnType<typeof useEditor>>;
 
 /**
  * Give markdownToHtml a resolver so relative images in a saved document render
@@ -323,6 +398,27 @@ export function MarkdownEditor({
     left: number;
   }>({ visible: false, top: 0, left: 0 });
   const [recentSlash, setRecentSlash] = useState<string[]>(loadRecentSlash);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findReplaceOpen, setFindReplaceOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [replaceText, setReplaceText] = useState("");
+  const [findIndex, setFindIndex] = useState(0);
+  const [findTotal, setFindTotal] = useState(0);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceInputRef = useRef<HTMLInputElement | null>(null);
+  const findUiRef = useRef({
+    open: false,
+    query: "",
+    caseSensitive: false,
+    index: 0,
+  });
+  findUiRef.current = {
+    open: findOpen,
+    query: findQuery,
+    caseSensitive: findCaseSensitive,
+    index: findIndex,
+  };
 
   const frontmatterRef = useRef<string | null>(initialSplit.frontmatter);
   frontmatterRef.current = frontmatter;
@@ -395,6 +491,157 @@ export function MarkdownEditor({
     }
   };
 
+  /** All non-overlapping matches of `query` inside the current document. */
+  const collectFindMatches = (
+    instance: EditorInstance,
+    query: string,
+    caseSensitive: boolean,
+  ): FindRange[] => {
+    const matches: FindRange[] = [];
+    if (!query) return matches;
+    instance.state.doc.descendants((node, pos) => {
+      if (!node.isText || !node.text) return true;
+      for (const hit of findOccurrences(node.text, query, caseSensitive)) {
+        matches.push({ from: pos + hit.start, to: pos + hit.end });
+      }
+      return false;
+    });
+    return matches;
+  };
+
+  const applyFindDecorations = (
+    instance: EditorInstance,
+    matches: FindRange[],
+    activeIndex: number,
+    scrollActive: boolean,
+  ) => {
+    const { tr } = instance.state;
+    tr.setMeta(findHighlightKey, { matches, activeIndex });
+    instance.view.dispatch(tr);
+    if (scrollActive && matches.length > 0) {
+      const target = Math.min(Math.max(activeIndex, 0), matches.length - 1);
+      try {
+        const domAt = instance.view.domAtPos(matches[target].from);
+        const el =
+          domAt.node.nodeType === Node.TEXT_NODE
+            ? domAt.node.parentElement
+            : (domAt.node as HTMLElement);
+        el?.scrollIntoView({ block: "center" });
+      } catch {
+        // A stale position during a concurrent edit is harmless: the next
+        // refresh scrolls again.
+      }
+    }
+  };
+
+  /** Recompute highlights for the current query, clamping the active index. */
+  const refreshFind = (instance: EditorInstance, scrollActive: boolean) => {
+    const { query, caseSensitive, index } = findUiRef.current;
+    const matches = collectFindMatches(instance, query, caseSensitive);
+    const total = matches.length;
+    const active = total === 0 ? 0 : Math.min(index, total - 1);
+    applyFindDecorations(instance, matches, active, scrollActive);
+    setFindTotal(total);
+    setFindIndex(active);
+  };
+
+  const runFind = (query: string, caseSensitive: boolean, target = 0) => {
+    const instance = editorRef.current;
+    if (!instance) return;
+    const matches = collectFindMatches(instance, query, caseSensitive);
+    const total = matches.length;
+    if (total === 0) {
+      applyFindDecorations(instance, [], 0, false);
+      setFindTotal(0);
+      setFindIndex(0);
+      return;
+    }
+    const active = ((target % total) + total) % total;
+    applyFindDecorations(instance, matches, active, true);
+    setFindTotal(total);
+    setFindIndex(active);
+  };
+
+  /** Enter / Shift+Enter in the find input: next / previous match, wrapping. */
+  const stepFind = (delta: number) => {
+    const instance = editorRef.current;
+    if (!instance) return;
+    const { query, caseSensitive, index } = findUiRef.current;
+    const matches = collectFindMatches(instance, query, caseSensitive);
+    const total = matches.length;
+    if (total === 0) {
+      applyFindDecorations(instance, [], 0, false);
+      setFindTotal(0);
+      setFindIndex(0);
+      return;
+    }
+    const active = (index + delta + total) % total;
+    applyFindDecorations(instance, matches, active, true);
+    setFindTotal(total);
+    setFindIndex(active);
+  };
+
+  /**
+   * Replace the active match in one transaction so Ctrl+Z reverts exactly one
+   * replacement, then re-run the query to keep the highlights truthful.
+   */
+  const replaceCurrentMatch = () => {
+    const instance = editorRef.current;
+    if (!instance || readOnly) return;
+    const { query, caseSensitive, index } = findUiRef.current;
+    const matches = collectFindMatches(instance, query, caseSensitive);
+    if (matches.length === 0) return;
+    const active = Math.min(index, matches.length - 1);
+    const { tr } = instance.state;
+    tr.insertText(replaceText, matches[active].from, matches[active].to);
+    instance.view.dispatch(tr);
+    const remaining = collectFindMatches(instance, query, caseSensitive);
+    const next =
+      remaining.length === 0 ? 0 : Math.min(active, remaining.length - 1);
+    applyFindDecorations(instance, remaining, next, remaining.length > 0);
+    setFindTotal(remaining.length);
+    setFindIndex(next);
+  };
+
+  /** Replace every match in one transaction (a single undo step). */
+  const replaceAllMatches = () => {
+    const instance = editorRef.current;
+    if (!instance || readOnly) return;
+    const { query, caseSensitive } = findUiRef.current;
+    const matches = collectFindMatches(instance, query, caseSensitive);
+    if (matches.length === 0) return;
+    const { tr } = instance.state;
+    // Walk backwards so earlier ranges stay valid as later text changes.
+    for (let i = matches.length - 1; i >= 0; i--) {
+      tr.insertText(replaceText, matches[i].from, matches[i].to);
+    }
+    instance.view.dispatch(tr);
+    const remaining = collectFindMatches(instance, query, caseSensitive);
+    applyFindDecorations(instance, remaining, 0, remaining.length > 0);
+    setFindTotal(remaining.length);
+    setFindIndex(0);
+  };
+
+  const openFind = (withReplace: boolean) => {
+    setFindOpen(true);
+    if (withReplace) setFindReplaceOpen(true);
+  };
+
+  const closeFind = () => {
+    setFindOpen(false);
+    setFindReplaceOpen(false);
+    setFindQuery("");
+    setFindTotal(0);
+    setFindIndex(0);
+    const instance = editorRef.current;
+    if (instance) {
+      const { tr } = instance.state;
+      tr.setMeta(findHighlightKey, { matches: [], activeIndex: 0 });
+      instance.view.dispatch(tr);
+      if (!readOnly) instance.commands.focus();
+    }
+  };
+
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
@@ -413,6 +660,7 @@ export function MarkdownEditor({
         HTMLAttributes: { class: "noteva-code-block" },
       }),
       CalloutBlockquote,
+      FindHighlightExtension,
       Placeholder.configure({
         placeholder:
           "开始输入，或按 Ctrl+O / 拖入 .md 文件打开预览；键入 / 插入标题、表格、代码块...",
@@ -467,6 +715,22 @@ export function MarkdownEditor({
             window.setTimeout(() => {
               plainPasteRef.current = false;
             }, 1000);
+          }
+        }
+
+        // Document find/replace. Handled before the empty-selection guard so
+        // Ctrl+F also works with text selected.
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+          const key = event.key.toLowerCase();
+          if (key === "f") {
+            event.preventDefault();
+            openFind(false);
+            return true;
+          }
+          if (key === "h") {
+            event.preventDefault();
+            openFind(true);
+            return true;
           }
         }
 
@@ -685,6 +949,13 @@ export function MarkdownEditor({
     onUpdate: ({ editor: instance }) => {
       syncBlockContext(instance);
       if (isComposingRef.current) return;
+      // Keep find highlights aligned with edits while the find bar is open.
+      if (findUiRef.current.open) {
+        queueMicrotask(() => {
+          const inst = editorRef.current;
+          if (inst && findUiRef.current.open) refreshFind(inst, false);
+        });
+      }
       // Defer to the next microtask so React never flushes inside ProseMirror's update.
       queueMicrotask(() => emitRef.current(instance));
 
@@ -780,6 +1051,15 @@ export function MarkdownEditor({
     );
     syncBlockContext(editor);
     setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
+    // A new document starts with a clean find state and no stale highlights.
+    setFindOpen(false);
+    setFindReplaceOpen(false);
+    setFindQuery("");
+    setFindTotal(0);
+    setFindIndex(0);
+    const clearFindTr = editor.state.tr;
+    clearFindTr.setMeta(findHighlightKey, { matches: [], activeIndex: 0 });
+    editor.view.dispatch(clearFindTr);
   }, [docKey, initialContent, readOnly, editor]);
 
   // Smooth jump to heading when user clicks an item in the Outline drawer.
@@ -1101,6 +1381,25 @@ export function MarkdownEditor({
       ?.scrollIntoView({ block: "nearest" });
   }, [slashState.open, slashState.selectedIndex]);
 
+  // Opening the find bar moves focus into its query field.
+  useEffect(() => {
+    if (!findOpen) return;
+    const timer = window.setTimeout(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [findOpen]);
+
+  // Showing the replace row (Ctrl+H) moves focus into its input.
+  useEffect(() => {
+    if (!findOpen || !findReplaceOpen) return;
+    const timer = window.setTimeout(() => {
+      replaceInputRef.current?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [findOpen, findReplaceOpen]);
+
   const handleFrontmatterChange = (nextFm: string) => {
     setFrontmatter(nextFm);
     frontmatterRef.current = nextFm;
@@ -1132,6 +1431,140 @@ export function MarkdownEditor({
       ref={scrollWrapRef}
       className={`md-editor-scroll ${typewriterMode ? "typewriter" : ""}`}
     >
+      {findOpen && (
+        <div
+          className="editor-find-bar"
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              closeFind();
+            }
+          }}
+        >
+          <div className="editor-find-row">
+            <Search size={14} className="editor-find-icon" />
+            <input
+              ref={findInputRef}
+              className="editor-find-input"
+              type="text"
+              value={findQuery}
+              placeholder="在当前文档中查找…"
+              spellCheck={false}
+              onChange={(e) => {
+                setFindQuery(e.target.value);
+                runFind(e.target.value, findCaseSensitive, 0);
+              }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                const mod = e.ctrlKey || e.metaKey;
+                const key = e.key.toLowerCase();
+                if (mod && key === "f" && !e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  e.currentTarget.select();
+                  return;
+                }
+                if (mod && key === "h" && !e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  setFindReplaceOpen(true);
+                  replaceInputRef.current?.focus();
+                  return;
+                }
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  stepFind(e.shiftKey ? -1 : 1);
+                }
+              }}
+            />
+            <span className="editor-find-count">
+              {findQuery
+                ? findTotal > 0
+                  ? `${findIndex + 1}/${findTotal}`
+                  : "无结果"
+                : ""}
+            </span>
+            <button
+              type="button"
+              className={`editor-find-case ${findCaseSensitive ? "active" : ""}`}
+              onClick={() => {
+                const next = !findCaseSensitive;
+                setFindCaseSensitive(next);
+                runFind(findQuery, next, findIndex);
+              }}
+              title="区分大小写"
+            >
+              Aa
+            </button>
+            <button
+              type="button"
+              className="editor-find-btn"
+              onClick={() => stepFind(-1)}
+              disabled={findTotal === 0}
+              title="上一个匹配（Shift+Enter）"
+            >
+              <ChevronUp size={14} />
+            </button>
+            <button
+              type="button"
+              className="editor-find-btn"
+              onClick={() => stepFind(1)}
+              disabled={findTotal === 0}
+              title="下一个匹配（Enter）"
+            >
+              <ChevronDown size={14} />
+            </button>
+            <button
+              type="button"
+              className="editor-find-btn"
+              onClick={closeFind}
+              title="关闭（Esc）"
+            >
+              <X size={14} />
+            </button>
+          </div>
+          {findReplaceOpen && (
+            <div className="editor-find-row replace">
+              <input
+                ref={replaceInputRef}
+                className="editor-find-input"
+                type="text"
+                value={replaceText}
+                placeholder="替换为…"
+                spellCheck={false}
+                onChange={(e) => setReplaceText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    if (e.shiftKey) replaceAllMatches();
+                    else replaceCurrentMatch();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="editor-find-action"
+                onClick={replaceCurrentMatch}
+                disabled={readOnly || findTotal === 0}
+                title="替换当前匹配（Enter）"
+              >
+                替换
+              </button>
+              <button
+                type="button"
+                className="editor-find-action"
+                onClick={replaceAllMatches}
+                disabled={readOnly || findTotal === 0}
+                title="替换全部匹配（Shift+Enter）"
+              >
+                全部替换
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {inCodeBlock && !readOnly && (
         <div className="codeblock-context-bar">
           <span className="table-bar-label">代码语言</span>

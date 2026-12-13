@@ -10,6 +10,8 @@ const SHORTCUTS = [
   { keys: "Ctrl / Cmd + Shift + O", desc: "打开文件夹（侧边栏显示全部文件）" },
   { keys: "Ctrl / Cmd + P", desc: "在已打开的文件夹内快速跳转文件" },
   { keys: "Ctrl / Cmd + Shift + F", desc: "在已打开的文件夹内全文检索" },
+  { keys: "Ctrl / Cmd + F", desc: "在当前文档中查找（回车跳到下一个）" },
+  { keys: "Ctrl / Cmd + H", desc: "在当前文档中查找并替换" },
   { keys: "Ctrl / Cmd + S", desc: "立即保存到磁盘（首次保存会询问位置）" },
   { keys: "Ctrl / Cmd + Shift + S", desc: "另存为新的本地文件" },
   { keys: "Ctrl / Cmd + W", desc: "关闭当前标签页（未命名的改动会先确认）" },

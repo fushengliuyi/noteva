@@ -22,6 +22,7 @@ import {
   HighlightStyle,
   syntaxHighlighting,
 } from "@codemirror/language";
+import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { tags as t } from "@lezer/highlight";
 import type { EditorKind } from "../types/document";
 
@@ -179,7 +180,16 @@ export function CodeTextEditor({
         history(),
         drawSelection(),
         EditorView.lineWrapping,
-        keymap.of([...defaultKeymap, ...historyKeymap, ...foldKeymap, indentWithTab]),
+        search({ top: true }),
+        keymap.of([
+          // Ctrl+H opens the same panel, which carries the replace controls.
+          { key: "Mod-h", run: openSearchPanel },
+          ...defaultKeymap,
+          ...historyKeymap,
+          ...foldKeymap,
+          indentWithTab,
+          ...searchKeymap,
+        ]),
         EditorState.readOnly.of(readOnly),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) onChangeRef.current(update.state.doc.toString());
