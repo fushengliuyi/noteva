@@ -23,6 +23,7 @@ pub struct ReadDocumentPayload {
     pub eol: String,
     pub size_bytes: u64,
     pub is_large_file: bool,
+    pub modified_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -30,6 +31,19 @@ pub struct ReadDocumentPayload {
 pub struct WriteDocumentPayload {
     pub sha256: String,
     pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+/// Modification time in milliseconds since the Unix epoch (0 when the
+/// platform does not report one). Used as the cheap half of the
+/// external-change fingerprint together with the file size.
+pub fn modified_ms(metadata: &fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -97,11 +111,13 @@ fn decode_text(raw: &[u8], path: &Path) -> Result<(String, &'static str), AppErr
 }
 
 pub fn read_text_document(path: &Path) -> Result<ReadDocumentPayload, AppError> {
+    // Read first, stat second: the reported size/mtime then describe at least
+    // the version whose bytes were hashed, instead of a possibly older stat.
+    let raw = fs::read(path)?;
     let metadata = fs::metadata(path)?;
-    let size_bytes = metadata.len();
+    let size_bytes = raw.len() as u64;
     let is_large_file = size_bytes > MAX_RICH_EDIT_BYTES;
 
-    let raw = fs::read(path)?;
     let (decoded, encoding) = decode_text(&raw, path)?;
     let sha256 = sha256_hex(&raw);
 
@@ -119,6 +135,7 @@ pub fn read_text_document(path: &Path) -> Result<ReadDocumentPayload, AppError> 
         eol,
         size_bytes,
         is_large_file,
+        modified_ms: modified_ms(&metadata),
     })
 }
 
@@ -186,10 +203,12 @@ pub fn write_file_atomic(
 
     let new_sha = sha256_hex(&out_bytes);
     write_bytes_atomic(target, &out_bytes)?;
+    let metadata = fs::metadata(target)?;
 
     Ok(WriteDocumentPayload {
         sha256: new_sha,
         size_bytes: out_bytes.len() as u64,
+        modified_ms: modified_ms(&metadata),
     })
 }
 
@@ -311,6 +330,19 @@ mod tests {
             read_text_document(&path),
             Err(AppError::BinaryFile(_))
         ));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn payloads_carry_the_disk_modification_time() {
+        let path = temp_file("mtime.txt", b"");
+        let written = write_file_atomic(&path, "hello", "lf", "utf-8", None).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(written.modified_ms, modified_ms(&metadata));
+        assert!(written.modified_ms > 0);
+        let doc = read_text_document(&path).unwrap();
+        assert_eq!(doc.modified_ms, written.modified_ms);
+        assert_eq!(doc.size_bytes, written.size_bytes);
         cleanup(&path);
     }
 

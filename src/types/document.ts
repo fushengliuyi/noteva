@@ -20,10 +20,20 @@ export interface ReadDocumentPayload {
   eol: FileEol;
   sizeBytes: number;
   isLargeFile: boolean;
+  /** Disk modification time (Unix ms) at the moment of the read. */
+  modifiedMs: number;
 }
 
 export interface WriteDocumentPayload {
   sha256: string;
+  sizeBytes: number;
+  modifiedMs: number;
+}
+
+/** Cheap disk state used for external-change detection (no file contents). */
+export interface DiskFingerprint {
+  exists: boolean;
+  modifiedMs: number;
   sizeBytes: number;
 }
 

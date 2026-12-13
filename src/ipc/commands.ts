@@ -1,5 +1,6 @@
 import type {
   CrashDraftRecord,
+  DiskFingerprint,
   FileEncoding,
   FileEol,
   ReadDocumentPayload,
@@ -24,6 +25,8 @@ export interface NotevaIpcClient {
   /** Files/folders passed when the app was launched ("Open with Noteva"). */
   takePendingOpenPaths(): Promise<string[]>;
   readDocument(path: string): Promise<ReadDocumentPayload>;
+  /** mtime/size without contents, used to detect external changes on focus. */
+  diskFingerprint(path: string): Promise<DiskFingerprint>;
   saveDocument(params: {
     path: string;
     content: string;

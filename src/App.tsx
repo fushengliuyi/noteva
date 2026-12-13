@@ -30,6 +30,7 @@ import { EditorHost } from "./editors/EditorHost";
 import { ipc } from "./ipc/bridge";
 import type {
   CrashDraftRecord,
+  DiskFingerprint,
   DocumentSession,
   FileEncoding,
   FileEol,
@@ -180,6 +181,14 @@ export function App() {
   // could silently drop that tab's save/WAL.
   const walTimersRef = useRef<Map<string, number>>(new Map());
   const saveTimersRef = useRef<Map<string, number>>(new Map());
+  // Last known on-disk state per open document (keyed by normalized path).
+  // Written on every read/write, compared on window focus so external edits
+  // are noticed without a filesystem watcher and without polling.
+  const diskFingerprintsRef = useRef<Map<string, DiskFingerprint>>(new Map());
+  // Paths with a save in flight. The focus check skips them so Noteva's own
+  // write is never mistaken for an external change (state updates are async
+  // and `saveState: "saving"` may not have rendered yet).
+  const savingPathsRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -187,6 +196,14 @@ export function App() {
       setToast((prev) => (prev === msg ? null : prev));
     }, 2400);
   }, []);
+
+  const recordDiskFingerprint = useCallback(
+    (path: string | null | undefined, fingerprint: DiskFingerprint) => {
+      if (!path) return;
+      diskFingerprintsRef.current.set(normalizePath(path), { ...fingerprint });
+    },
+    [],
+  );
 
   const checkUpdates = useCallback(
     async (manual: boolean) => {
@@ -310,6 +327,113 @@ export function App() {
     }
   }, []);
 
+  /**
+   * External-change awareness without a filesystem watcher: when the window
+   * regains focus, refresh the open folder tree and compare every tab's
+   * mtime/size fingerprint with the disk. Clean tabs hot-reload silently,
+   * dirty tabs are protected by switching to `external_conflict`, and a file
+   * deleted outside Noteva keeps its buffer with a gentle toast. Our own
+   * writes record the new fingerprint immediately, so they never echo back as
+   * external changes.
+   */
+  const syncExternalChanges = useCallback(async () => {
+    const currentFolder = folderRef.current;
+    if (currentFolder) void refreshFolder(currentFolder.path);
+
+    // A pending auto-save timer is fine to check: nothing has been written
+    // yet, and the write itself is excluded through `savingPathsRef` below.
+    const candidates = tabsRef.current.filter(
+      (t) =>
+        t.path !== null &&
+        t.saveState !== "saving" &&
+        t.saveState !== "external_conflict" &&
+        !savingPathsRef.current.has(normalizePath(t.path)),
+    );
+    for (const tab of candidates) {
+      if (!tab.path) continue;
+      let fingerprint: DiskFingerprint;
+      try {
+        fingerprint = await ipc.diskFingerprint(tab.path);
+      } catch {
+        continue;
+      }
+      const key = normalizePath(tab.path);
+      const known = diskFingerprintsRef.current.get(key);
+
+      if (!known) {
+        // First observation (e.g. a tab opened before its first save).
+        diskFingerprintsRef.current.set(key, fingerprint);
+        continue;
+      }
+      if (known.exists && !fingerprint.exists) {
+        diskFingerprintsRef.current.set(key, fingerprint);
+        showToast(`「${tab.fileName}」已从磁盘删除，当前内容仍保留在标签页`);
+        continue;
+      }
+      if (
+        fingerprint.exists &&
+        known.exists &&
+        known.modifiedMs === fingerprint.modifiedMs &&
+        known.sizeBytes === fingerprint.sizeBytes
+      ) {
+        continue;
+      }
+
+      const latest = tabsRef.current.find((t) => t.key === tab.key);
+      if (!latest?.path) continue;
+
+      if (latest.isDirty) {
+        diskFingerprintsRef.current.set(key, fingerprint);
+        updateTab(latest.key, (t) =>
+          t.saveState === "external_conflict"
+            ? t
+            : { ...t, saveState: "external_conflict" },
+        );
+        showToast(`「${latest.fileName}」已在外部修改，已暂停自动保存`);
+        continue;
+      }
+
+      try {
+        const fresh = await ipc.readDocument(latest.path);
+        const after = tabsRef.current.find((t) => t.key === latest.key);
+        if (!after?.path) continue;
+        // The user typed while we were reading: keep their buffer and let the
+        // next focus pass (or the save conflict check) handle the disk state.
+        if (after.isDirty) continue;
+        updateTab(latest.key, (t) => {
+          if (t.isDirty || t.diskSha256 !== after.diskSha256) return t;
+          return {
+            ...t,
+            content: fresh.content,
+            diskSha256: fresh.sha256,
+            encoding: fresh.encoding,
+            eol: fresh.eol,
+            sizeBytes: fresh.sizeBytes,
+            isLargeFile: fresh.isLargeFile,
+            isDirty: false,
+            reloadVersion: t.reloadVersion + 1,
+            saveState: "clean",
+            errorMessage: undefined,
+          };
+        });
+        diskFingerprintsRef.current.set(key, {
+          exists: true,
+          modifiedMs: fresh.modifiedMs,
+          sizeBytes: fresh.sizeBytes,
+        });
+        if (fresh.sha256 !== after.diskSha256) {
+          showToast(`「${after.fileName}」已从磁盘同步更新`);
+        }
+      } catch {
+        // The file may have vanished or turned binary mid-check; the next
+        // focus pass retries with the same fingerprint comparison.
+      }
+    }
+  }, [refreshFolder, showToast, updateTab]);
+  const syncExternalChangesRef = useRef(syncExternalChanges);
+  syncExternalChangesRef.current = syncExternalChanges;
+  const lastFocusSyncRef = useRef(0);
+
   const persistPanelWidth = useCallback(
     (key: "sidebar" | "right", value: number) => {
       try {
@@ -336,6 +460,8 @@ export function App() {
         return;
       }
       const key = target.key;
+      const pathKey = normalizePath(target.path);
+      savingPathsRef.current.add(pathKey);
       updateTab(key, (t) => ({ ...t, saveState: "saving" }));
       try {
         const saved = await ipc.saveDocument({
@@ -349,6 +475,11 @@ export function App() {
         });
 
         const now = Date.now();
+        recordDiskFingerprint(target.path, {
+          exists: true,
+          modifiedMs: saved.modifiedMs,
+          sizeBytes: saved.sizeBytes,
+        });
         setCrashDrafts((prev) => prev.filter((d) => d.path !== target.path));
         updateTab(key, (t) => {
           const stillMatching = t.content === target.content;
@@ -370,9 +501,11 @@ export function App() {
           saveState: isConflict ? "external_conflict" : "error",
           errorMessage: raw?.message ?? "保存失败",
         }));
+      } finally {
+        savingPathsRef.current.delete(pathKey);
       }
     },
-    [updateTab],
+    [recordDiskFingerprint, updateTab],
   );
 
   const clearSaveTimer = useCallback((key: string) => {
@@ -437,6 +570,11 @@ export function App() {
           eol: target.eol,
           encoding: target.encoding,
         });
+        recordDiskFingerprint(authorized.path, {
+          exists: true,
+          modifiedMs: saved.modifiedMs,
+          sizeBytes: saved.sizeBytes,
+        });
         const extension = extensionOf(authorized.path);
         const updated: DocumentSession = {
           ...target,
@@ -468,7 +606,7 @@ export function App() {
         return null;
       }
     },
-    [folder, refreshFolder, refreshRecents, showToast],
+    [folder, recordDiskFingerprint, refreshFolder, refreshRecents, showToast],
   );
 
   const openFolderPath = useCallback(
@@ -509,6 +647,11 @@ export function App() {
           return;
         }
         const payload = await ipc.readDocument(authorized.path);
+        recordDiskFingerprint(authorized.path, {
+          exists: true,
+          modifiedMs: payload.modifiedMs,
+          sizeBytes: payload.sizeBytes,
+        });
         const extension = extensionOf(authorized.path);
         const session: DocumentSession = {
           key: authorized.path,
@@ -541,7 +684,7 @@ export function App() {
         showToast(`无法打开文件：${(err as Error)?.message ?? err}`);
       }
     },
-    [flushActiveSave, openFolderPath, refreshRecents, showToast],
+    [flushActiveSave, openFolderPath, recordDiskFingerprint, refreshRecents, showToast],
   );
   const openPathRef = useRef(openPath);
   openPathRef.current = openPath;
@@ -647,6 +790,20 @@ export function App() {
     window.addEventListener("blur", onBlur);
     return () => window.removeEventListener("blur", onBlur);
   }, [flushActiveSave]);
+
+  // External edits are picked up when the user comes back to the window:
+  // event-driven, throttled, and silent unless the disk actually changed.
+  useEffect(() => {
+    if (!ipc.isDesktopRuntime) return;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusSyncRef.current < 500) return;
+      lastFocusSyncRef.current = now;
+      void syncExternalChangesRef.current();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
 
   // Drop any pending debounce timers when the app unmounts (dev reloads, tests).
   useEffect(() => {
@@ -836,6 +993,11 @@ export function App() {
     if (!current?.path) return;
     try {
       const fresh = await ipc.readDocument(current.path);
+      recordDiskFingerprint(current.path, {
+        exists: true,
+        modifiedMs: fresh.modifiedMs,
+        sizeBytes: fresh.sizeBytes,
+      });
       updateTab(current.key, (t) => ({
         ...t,
         content: fresh.content,
@@ -933,6 +1095,23 @@ export function App() {
     await flushActiveSave();
     try {
       const finalPath = await ipc.renamePath(oldAbs, newAbs);
+      // Fingerprints follow their files across the rename (a folder rename
+      // moves every file beneath it).
+      const movedFingerprints = new Map<string, DiskFingerprint>();
+      for (const [key, value] of diskFingerprintsRef.current) {
+        if (pathIsUnder(key, oldAbs)) {
+          movedFingerprints.set(
+            normalizePath(replacePathPrefix(key, oldAbs, finalPath)),
+            value,
+          );
+        }
+      }
+      for (const key of Array.from(diskFingerprintsRef.current.keys())) {
+        if (pathIsUnder(key, oldAbs)) diskFingerprintsRef.current.delete(key);
+      }
+      for (const [key, value] of movedFingerprints) {
+        diskFingerprintsRef.current.set(key, value);
+      }
       const activeBefore = activeSessionRef.current;
       let nextActiveKey: string | null = null;
       if (activeBefore?.path && pathIsUnder(activeBefore.path, oldAbs)) {
@@ -973,6 +1152,9 @@ export function App() {
     await flushActiveSave();
     try {
       await ipc.trashPath(abs);
+      for (const key of Array.from(diskFingerprintsRef.current.keys())) {
+        if (pathIsUnder(key, abs)) diskFingerprintsRef.current.delete(key);
+      }
       setTabs((prev) => {
         const remaining = prev.filter(
           (t) => !(t.path && pathIsUnder(t.path, abs)),
@@ -1031,6 +1213,9 @@ export function App() {
             onOpenFile={() => void handleOpenFileDialog()}
             onOpenFolder={() => void handleOpenFolderDialog()}
             onCloseFolder={handleCloseFolder}
+            onRefreshFolder={() => {
+              if (folder) void refreshFolder(folder.path);
+            }}
             onSelectFile={(relPath) => {
               if (folder) void openPath(joinFolderPath(folder.path, relPath));
             }}

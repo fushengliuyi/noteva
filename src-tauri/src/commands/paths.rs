@@ -1,10 +1,11 @@
 use std::path::Path;
 
+use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
 use crate::error::AppError;
 use crate::fs::atomic::{
-    read_text_document, write_file_atomic, ReadDocumentPayload, WriteDocumentPayload,
+    modified_ms, read_text_document, write_file_atomic, ReadDocumentPayload, WriteDocumentPayload,
 };
 use crate::fs::search::{search_workspace, SearchMatch};
 use crate::fs::tree::{scan_any_tree, FileNode};
@@ -31,6 +32,43 @@ fn allow_asset_dir(app: &AppHandle, file: &Path) {
     if let Some(parent) = file.parent() {
         let _ = app.asset_protocol_scope().allow_directory(parent, true);
     }
+}
+
+/// Cheap on-disk fingerprint for external-change detection. No file contents
+/// cross the IPC boundary; the frontend compares this against what it last
+/// read or wrote. A missing file reports `exists: false` so a tab whose file
+/// was deleted outside Noteva can keep its buffer and warn the user.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskFingerprint {
+    pub exists: bool,
+    pub modified_ms: u64,
+    pub size_bytes: u64,
+}
+
+#[tauri::command]
+pub async fn path_disk_fingerprint(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<DiskFingerprint, AppError> {
+    let target = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&path))?
+    };
+    run_blocking(move || match std::fs::metadata(&target) {
+        Ok(metadata) => Ok(DiskFingerprint {
+            exists: true,
+            modified_ms: modified_ms(&metadata),
+            size_bytes: metadata.len(),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(DiskFingerprint {
+            exists: false,
+            modified_ms: 0,
+            size_bytes: 0,
+        }),
+        Err(err) => Err(AppError::Io(err)),
+    })
+    .await
 }
 
 /// Files/folders passed on the command line at launch ("Open with Noteva").

@@ -11,6 +11,7 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Pencil,
+  RefreshCw,
   Search,
   Trash2,
   X,
@@ -30,6 +31,8 @@ interface SidebarProps {
   onOpenFile: () => void;
   onOpenFolder: () => void;
   onCloseFolder: () => void;
+  /** Re-scan the open folder so external additions/removals show up. */
+  onRefreshFolder: () => void;
   onSelectFile: (relPath: string) => void;
   onOpenRecent: (path: string) => void;
   onRemoveRecent: (path: string) => void;
@@ -81,6 +84,7 @@ export function Sidebar({
   onOpenFile,
   onOpenFolder,
   onCloseFolder,
+  onRefreshFolder,
   onSelectFile,
   onOpenRecent,
   onRemoveRecent,
@@ -323,6 +327,16 @@ export function Sidebar({
           >
             <FolderOpen size={14} />
           </button>
+          {folder && (
+            <button
+              type="button"
+              className="icon-btn subtle"
+              title="刷新文件列表"
+              onClick={onRefreshFolder}
+            >
+              <RefreshCw size={14} />
+            </button>
+          )}
           {folder && (
             <button
               type="button"

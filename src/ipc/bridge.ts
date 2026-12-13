@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { extensionOf } from "../core/fileKind";
 import type {
   CrashDraftRecord,
+  DiskFingerprint,
   ReadDocumentPayload,
   SavedImageAsset,
   SearchMatch,
@@ -59,6 +60,10 @@ const tauriClient: NotevaIpcClient = {
 
   readDocument(path) {
     return invoke<ReadDocumentPayload>("read_path_document", { path });
+  },
+
+  diskFingerprint(path) {
+    return invoke<DiskFingerprint>("path_disk_fingerprint", { path });
   },
 
   saveDocument(params) {
@@ -189,6 +194,8 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
   const recents: RecentFile[] = [];
   const drafts = new Map<string, CrashDraftRecord>();
+  // In-memory stand-in for file mtimes so the mock payloads stay complete.
+  const mtimes = new Map<string, number>();
 
   const remember = (path: string): AuthorizedPath => {
     const name = path.split("/").pop() ?? path;
@@ -285,16 +292,32 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         eol: "lf",
         sizeBytes: new TextEncoder().encode(content).length,
         isLargeFile: false,
+        modifiedMs: mtimes.get(path) ?? 0,
+      };
+    },
+
+    async diskFingerprint(path) {
+      const content = files.get(path);
+      if (content === undefined) {
+        return { exists: false, modifiedMs: 0, sizeBytes: 0 };
+      }
+      return {
+        exists: true,
+        modifiedMs: mtimes.get(path) ?? 0,
+        sizeBytes: new TextEncoder().encode(content).length,
       };
     },
 
     async saveDocument({ path, content }) {
+      const now = Date.now();
       files.set(path, content);
+      mtimes.set(path, now);
       drafts.delete(path);
       remember(path);
       return {
         sha256: simpleHash(content),
         sizeBytes: new TextEncoder().encode(content).length,
+        modifiedMs: now,
       };
     },
 
@@ -346,6 +369,9 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       if (content === undefined) throw new Error("文件不存在");
       files.delete(oldPath);
       files.set(newPath, content);
+      const mtime = mtimes.get(oldPath) ?? Date.now();
+      mtimes.delete(oldPath);
+      mtimes.set(newPath, mtime);
       const idx = recents.findIndex((r) => r.path === oldPath);
       if (idx >= 0) recents.splice(idx, 1);
       remember(newPath);
@@ -354,6 +380,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async trashPath(path) {
       files.delete(path);
+      mtimes.delete(path);
       const idx = recents.findIndex((r) => r.path === path);
       if (idx >= 0) recents.splice(idx, 1);
     },

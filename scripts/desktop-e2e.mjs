@@ -114,6 +114,7 @@ const EXPRESSION = `
         eol: doc.eol,
         sizeBytes: doc.sizeBytes,
         startsWith: doc.content.slice(0, 24),
+        modifiedMsPositive: doc.modifiedMs > 0,
       };
 
       out.historyPanelRemoved = !Array.from(document.querySelectorAll('.drawer-tabs button')).some((b) => b.textContent === '历史');
@@ -145,7 +146,18 @@ const EXPRESSION = `
         bytes: written.sizeBytes,
         ok: round.content === '# e2e\\n\\nroundtrip',
       };
+
+      // External-change fingerprint: mtime/size only, and a deleted file must
+      // report exists:false so the UI can keep its buffer instead of erroring.
+      const fingerprint = await invoke('path_disk_fingerprint', { path: tmpPath });
+      out.fingerprint = {
+        exists: fingerprint.exists,
+        hasModifiedMs: fingerprint.modifiedMs > 0,
+        sizeBytes: fingerprint.sizeBytes,
+      };
       await invoke('trash_path', { path: tmpPath });
+      const afterTrash = await invoke('path_disk_fingerprint', { path: tmpPath });
+      out.deletedFingerprint = afterTrash.exists === false;
     }
   } catch (err) {
     out.error = String(err?.message ?? err);
@@ -166,12 +178,16 @@ const failed =
   !String(result.documentTitle ?? "").includes("Noteva") ||
   !result.doc ||
   result.doc.sizeBytes <= 0 ||
+  result.doc.modifiedMsPositive !== true ||
   result.historyPanelRemoved !== true ||
   !result.folder?.isDir ||
   result.outsideRefused !== true ||
   !(result.treeFiles > 0) ||
   !(result.crashDrafts > 0) ||
-  !result.writeRoundTrip?.ok;
+  !result.writeRoundTrip?.ok ||
+  result.fingerprint?.exists !== true ||
+  result.fingerprint?.hasModifiedMs !== true ||
+  result.deletedFingerprint !== true;
 
 if (failed) {
   console.error("[e2e] FAILED");
