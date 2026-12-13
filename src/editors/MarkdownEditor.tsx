@@ -68,7 +68,11 @@ interface MarkdownEditorProps {
   initialContent: string;
   readOnly?: boolean;
   typewriterMode?: boolean;
-  jumpToHeadingText?: { text: string; seq: number } | null;
+  jumpToHeadingText?: {
+    text: string;
+    occurrence: number;
+    seq: number;
+  } | null;
   onChange: (markdown: string) => void;
 }
 
@@ -726,12 +730,11 @@ export function MarkdownEditor({
   // Smooth jump to heading when user clicks an item in the Outline drawer.
   useEffect(() => {
     if (!jumpToHeadingText || !scrollWrapRef.current) return;
-    const headings = Array.from(
+    const label = jumpToHeadingText.text.trim();
+    const matches = Array.from(
       scrollWrapRef.current.querySelectorAll("h1, h2, h3, h4, h5, h6"),
-    );
-    const target = headings.find(
-      (el) => el.textContent?.trim() === jumpToHeadingText.text.trim(),
-    );
+    ).filter((el) => el.textContent?.trim() === label);
+    const target = matches[jumpToHeadingText.occurrence];
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "center" });
     }

@@ -24,7 +24,11 @@ interface EditorHostProps {
   typewriterMode: boolean;
   pendingCrashDraft: CrashDraftRecord | null;
   jumpToLine: { line: number; seq: number } | null;
-  jumpToHeadingText: { text: string; seq: number } | null;
+  jumpToHeadingText: {
+    text: string;
+    occurrence: number;
+    seq: number;
+  } | null;
   onContentChange: (content: string) => void;
   onReloadFromDisk: () => void;
   onForceSaveOverwrite: () => void;

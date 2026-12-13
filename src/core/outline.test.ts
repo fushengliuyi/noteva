@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractOutline } from "./outline";
+import { extractOutline, outlineOccurrence } from "./outline";
 
 describe("extractOutline", () => {
   it("extracts Markdown headings while ignoring frontmatter and fenced code blocks", () => {
@@ -57,5 +57,21 @@ describe("extractOutline", () => {
       "CTE active_orders",
       "VIEW v_summary",
     ]);
+  });
+});
+
+describe("outlineOccurrence", () => {
+  it("counts earlier items with the same label so duplicate headings jump correctly", () => {
+    const items = extractOutline(
+      ["# Intro", "", "## Notes", "", "## Notes", "", "## Notes"].join("\n"),
+      "md",
+    );
+    expect(items).toHaveLength(4);
+    expect(outlineOccurrence(items, 0)).toBe(0);
+    expect(outlineOccurrence(items, 1)).toBe(0);
+    expect(outlineOccurrence(items, 2)).toBe(1);
+    expect(outlineOccurrence(items, 3)).toBe(2);
+    expect(outlineOccurrence(items, -1)).toBe(0);
+    expect(outlineOccurrence(items, 99)).toBe(0);
   });
 });

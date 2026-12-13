@@ -17,7 +17,7 @@ import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { UpdateModal, type UpdatePhase } from "./components/UpdateModal";
 import { baseNameOf, editorKindFor, extensionOf } from "./core/fileKind";
-import { extractOutline } from "./core/outline";
+import { extractOutline, outlineOccurrence } from "./core/outline";
 import { joinFolderPath, parentDirOf } from "./core/paths";
 import {
   checkForUpdate,
@@ -161,6 +161,7 @@ export function App() {
   } | null>(null);
   const [jumpToHeadingText, setJumpToHeadingText] = useState<{
     text: string;
+    occurrence: number;
     seq: number;
   } | null>(null);
 
@@ -179,8 +180,11 @@ export function App() {
   folderRef.current = folder;
 
   const untitledSeqRef = useRef(0);
-  const walTimerRef = useRef<number | null>(null);
-  const saveTimerRef = useRef<number | null>(null);
+  // Debounced WAL/auto-save timers keyed by tab key. A single shared timer let a
+  // quick edit in one tab cancel the pending write of another, so switching tabs
+  // could silently drop that tab's save/WAL.
+  const walTimersRef = useRef<Map<string, number>>(new Map());
+  const saveTimersRef = useRef<Map<string, number>>(new Map());
   const folderRefreshTimerRef = useRef<number | null>(null);
   
   const showToast = useCallback((msg: string) => {
@@ -373,12 +377,31 @@ export function App() {
     [updateTab],
   );
 
-  const flushActiveSave = useCallback(async () => {
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
+  const clearSaveTimer = useCallback((key: string) => {
+    const save = saveTimersRef.current.get(key);
+    if (save !== undefined) {
+      window.clearTimeout(save);
+      saveTimersRef.current.delete(key);
     }
+  }, []);
+
+  const clearTabTimers = useCallback(
+    (key: string) => {
+      const wal = walTimersRef.current.get(key);
+      if (wal !== undefined) {
+        window.clearTimeout(wal);
+        walTimersRef.current.delete(key);
+      }
+      clearSaveTimer(key);
+    },
+    [clearSaveTimer],
+  );
+
+  const flushActiveSave = useCallback(async () => {
     const current = activeSessionRef.current;
+    // Clear only the save timer: if this explicit save fails, the pending WAL
+    // draft is still written and protects the unsaved edits.
+    if (current) clearSaveTimer(current.key);
     if (
       current &&
       current.path &&
@@ -387,7 +410,7 @@ export function App() {
     ) {
       await persistPathSession(current);
     }
-  }, [persistPathSession]);
+  }, [clearSaveTimer, persistPathSession]);
 
   const saveAsSession = useCallback(
     async (target: DocumentSession): Promise<DocumentSession | null> => {
@@ -691,6 +714,61 @@ export function App() {
     return () => window.removeEventListener("blur", onBlur);
   }, [flushActiveSave]);
 
+  // Drop any pending debounce timers when the app unmounts (dev reloads, tests).
+  useEffect(() => {
+    const walTimers = walTimersRef.current;
+    const saveTimers = saveTimersRef.current;
+    return () => {
+      walTimers.forEach((id) => window.clearTimeout(id));
+      walTimers.clear();
+      saveTimers.forEach((id) => window.clearTimeout(id));
+      saveTimers.clear();
+    };
+  }, []);
+
+  // Closing the OS window must not drop pending writes. Tauri awaits this
+  // handler and only destroys the window when preventDefault() was not called.
+  useEffect(() => {
+    if (!ipc.isDesktopRuntime) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) =>
+        getCurrentWindow().onCloseRequested(async (event) => {
+          const dirtyUntitled = tabsRef.current.filter(
+            (t) => !t.path && t.isDirty,
+          );
+          if (dirtyUntitled.length > 0) {
+            const ok = window.confirm(
+              `有 ${dirtyUntitled.length} 个未命名文档尚未保存，关闭窗口后将丢失内容。确定关闭吗？`,
+            );
+            if (!ok) {
+              event.preventDefault();
+              return;
+            }
+          }
+          const dirtyNamed = tabsRef.current.filter(
+            (t) => t.path && t.isDirty && t.saveState !== "external_conflict",
+          );
+          await Promise.all(
+            dirtyNamed.map((tab) => {
+              clearTabTimers(tab.key);
+              return persistPathSession(tab);
+            }),
+          );
+        }),
+      )
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [clearTabTimers, persistPathSession]);
+
   // Global keyboard shortcuts.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -761,32 +839,43 @@ export function App() {
 
     if (!current.path) return;
 
-    if (walTimerRef.current !== null) window.clearTimeout(walTimerRef.current);
-    walTimerRef.current = window.setTimeout(() => {
-      const latest = tabsRef.current.find((t) => t.key === key);
-      if (latest && latest.path && latest.isDirty) {
-        void ipc.writeCrashDraft({
-          path: latest.path,
-          content: latest.content,
-          baseDiskSha256: latest.diskSha256,
-        });
-      }
-    }, CRASH_WAL_DEBOUNCE_MS);
+    const pendingWal = walTimersRef.current.get(key);
+    if (pendingWal !== undefined) window.clearTimeout(pendingWal);
+    walTimersRef.current.set(
+      key,
+      window.setTimeout(() => {
+        walTimersRef.current.delete(key);
+        const latest = tabsRef.current.find((t) => t.key === key);
+        if (latest && latest.path && latest.isDirty) {
+          void ipc.writeCrashDraft({
+            path: latest.path,
+            content: latest.content,
+            baseDiskSha256: latest.diskSha256,
+          });
+        }
+      }, CRASH_WAL_DEBOUNCE_MS),
+    );
 
     if (current.saveState !== "external_conflict") {
-      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = window.setTimeout(() => {
-        const latest = tabsRef.current.find((t) => t.key === key);
-        if (latest && latest.isDirty && latest.saveState !== "external_conflict") {
-          void persistPathSession(latest);
-        }
-      }, AUTO_SAVE_DEBOUNCE_MS);
+      const pendingSave = saveTimersRef.current.get(key);
+      if (pendingSave !== undefined) window.clearTimeout(pendingSave);
+      saveTimersRef.current.set(
+        key,
+        window.setTimeout(() => {
+          saveTimersRef.current.delete(key);
+          const latest = tabsRef.current.find((t) => t.key === key);
+          if (latest && latest.isDirty && latest.saveState !== "external_conflict") {
+            void persistPathSession(latest);
+          }
+        }, AUTO_SAVE_DEBOUNCE_MS),
+      );
     }
   };
 
   const handleCloseTab = async (key: string) => {
     const closing = tabsRef.current.find((t) => t.key === key);
     if (!closing) return;
+    clearTabTimers(key);
     if (closing.isDirty) {
       if (closing.path && closing.saveState !== "external_conflict") {
         await persistPathSession(closing);
@@ -834,7 +923,17 @@ export function App() {
   const handleOutlineClick = (item: OutlineItem) => {
     if (!activeSession) return;
     if (activeSession.editorKind === "md" && !markdownSourceMode) {
-      setJumpToHeadingText({ text: item.label, seq: Date.now() });
+      // Duplicate labels ("## Notes") are common; the n-th outline item with a
+      // label must jump to the n-th heading with that label, not always the first.
+      const occurrence = outlineOccurrence(
+        outlineItems,
+        outlineItems.indexOf(item),
+      );
+      setJumpToHeadingText({
+        text: item.label,
+        occurrence,
+        seq: Date.now(),
+      });
     } else if (item.line) {
       setJumpToLine({ line: item.line, seq: Date.now() });
     }

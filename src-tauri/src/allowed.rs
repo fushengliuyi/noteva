@@ -65,6 +65,13 @@ impl AllowedPaths {
         Ok(canon)
     }
 
+    /// Drop grants at `path` and (when it is a folder) everything beneath it.
+    /// Used after a rename so the old location stops being trusted.
+    pub fn revoke(&mut self, path: &Path) {
+        self.folders.retain(|folder| !is_same_or_under(folder, path));
+        self.files.retain(|file| !is_same_or_under(file, path));
+    }
+
     fn file_allowed(&self, path: &Path) -> bool {
         let key = path_key(path);
         self.files.iter().any(|file| path_key(file) == key)

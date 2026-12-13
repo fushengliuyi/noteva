@@ -65,21 +65,37 @@ export function SearchModal({
   }, [query, mode]);
 
   useEffect(() => {
-    if (mode !== "content") return;
+    if (mode !== "content") {
+      setSearching(false);
+      return;
+    }
     const trimmed = query.trim();
     if (!trimmed || !folder) {
       setTextMatches([]);
+      setSearching(false);
       return;
     }
+    // A slower request for an older query must not overwrite results for the
+    // current one, and must not touch state after the modal closed.
+    let cancelled = false;
     const timer = window.setTimeout(() => {
       setSearching(true);
       void ipc
         .searchFolder(folder.path, trimmed)
-        .then((res) => setTextMatches(res))
-        .catch(() => setTextMatches([]))
-        .finally(() => setSearching(false));
+        .then((res) => {
+          if (!cancelled) setTextMatches(res);
+        })
+        .catch(() => {
+          if (!cancelled) setTextMatches([]);
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
     }, 180);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [mode, query, folder]);
 
   const itemCount =

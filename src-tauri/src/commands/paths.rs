@@ -215,24 +215,46 @@ pub fn rename_path(
     new_path: String,
     state: State<'_, AppState>,
 ) -> Result<String, AppError> {
-    let (src, dst) = {
+    let src = {
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        let src = allowed.ensure(Path::new(&old_path))?;
-        let dst = allowed.ensure(Path::new(&new_path))?;
-        (src, dst)
+        allowed.ensure(Path::new(&old_path))?
     };
+    // The destination does not exist yet and, for a file opened on its own, its
+    // parent folder was never granted (only the file itself was). Renames in the
+    // UI are always in-place, so require the source's own directory and grant
+    // the new path below once it exists. This also stops a rename from becoming
+    // a way to move a trusted file outside its directory.
+    let new = Path::new(&new_path);
+    let src_parent = src
+        .parent()
+        .ok_or_else(|| AppError::InvalidPath(old_path.clone()))?;
+    let new_parent = new
+        .parent()
+        .ok_or_else(|| AppError::InvalidPath(new_path.clone()))?;
+    let same_parent = match (
+        std::fs::canonicalize(src_parent),
+        std::fs::canonicalize(new_parent),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    };
+    if !same_parent {
+        return Err(AppError::PathOutsideWorkspace(new_path.clone()));
+    }
+    let file_name = new
+        .file_name()
+        .ok_or_else(|| AppError::InvalidPath(new_path.clone()))?;
+    let dst = src_parent.join(file_name);
     if dst.exists() {
         return Err(AppError::InvalidPath(format!(
             "Target already exists: {}",
             new_path
         )));
     }
-    let src_is_dir = src.is_dir();
     std::fs::rename(&src, &dst)?;
-    if src_is_dir {
-        if let Ok(mut allowed) = state.allowed.lock() {
-            let _ = allowed.grant(&dst);
-        }
+    if let Ok(mut allowed) = state.allowed.lock() {
+        allowed.revoke(&src);
+        let _ = allowed.grant(&dst);
     }
     let display = crate::security::display_root_path(&dst);
     if let Ok(db) = state.db.lock() {

@@ -10,6 +10,21 @@ export function extractOutline(content: string, fileType: string): OutlineItem[]
   return extractTextOutline(content);
 }
 
+/**
+ * How many earlier outline items share the label of item `index`. The WYSIWYG
+ * outline jump uses this to land on the n-th matching heading instead of always
+ * scrolling to the first one.
+ */
+export function outlineOccurrence(items: OutlineItem[], index: number): number {
+  if (index <= 0 || index >= items.length) return 0;
+  const label = items[index].label;
+  let count = 0;
+  for (let i = 0; i < index; i += 1) {
+    if (items[i].label === label) count += 1;
+  }
+  return count;
+}
+
 function extractMarkdownOutline(content: string): OutlineItem[] {
   const { frontmatter, body } = extractFrontmatter(content);
   const frontmatterLineOffset = frontmatter
