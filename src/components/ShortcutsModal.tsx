@@ -16,6 +16,7 @@ const SHORTCUTS = [
   { keys: "Ctrl / Cmd + Tab", desc: "切换到下一个标签页（加 Shift 切回上一个）" },
   { keys: "Ctrl / Cmd + Shift + T", desc: "重新打开刚刚关闭的标签页" },
   { keys: "Alt + 1 … 9", desc: "直接跳转到第 n 个标签页" },
+  { keys: "Ctrl / Cmd + Shift + V", desc: "以纯文本粘贴（不解析 Markdown）" },
   { keys: "Ctrl / Cmd + /", desc: "切换 Markdown 源码检查视图" },
   { keys: "Ctrl / Cmd + \\", desc: "切换专注模式（隐藏左右边栏）" },
   { keys: "Enter", desc: "新建段落；位于末尾的代码块或表格时会自动跳出" },

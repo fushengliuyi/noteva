@@ -55,6 +55,7 @@ import {
   markdownToHtml,
   tiptapJsonToMarkdown,
 } from "../core/markdownCodec";
+import { looksLikeMarkdown } from "../core/markdownPaste";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
 import { CalloutBlockquote } from "./extensions/Callout";
 import { CODE_LANGUAGES, mdLowlight } from "./extensions/lowlight";
@@ -326,6 +327,8 @@ export function MarkdownEditor({
   const frontmatterRef = useRef<string | null>(initialSplit.frontmatter);
   frontmatterRef.current = frontmatter;
   const isComposingRef = useRef(false);
+  // Set by Ctrl/Cmd+Shift+V so the next paste stays verbatim plain text.
+  const plainPasteRef = useRef(false);
   const loadedDocKeyRef = useRef<string>(docKey);
   const editorRef = useRef<ReturnType<typeof useEditor>>(null);
   const docPathRef = useRef<string | null>(docPath ?? null);
@@ -452,6 +455,20 @@ export function MarkdownEditor({
       handleKeyDown: (view, event) => {
         // Let the IME own Enter/arrow keys while composing; never intercept them.
         if (event.isComposing || event.keyCode === 229) return false;
+
+        // Ctrl/Cmd+Shift+V is the explicit plain-text paste escape hatch: flag
+        // it so the paste handler inserts the clipboard verbatim even when it
+        // looks like Markdown. Any other shortcut path clears the flag first.
+        if (event.ctrlKey || event.metaKey) {
+          if (event.shiftKey && event.key.toLowerCase() === "v") {
+            plainPasteRef.current = true;
+            // A paste event should follow immediately; don't let a cancelled
+            // paste poison the next ordinary Ctrl+V.
+            window.setTimeout(() => {
+              plainPasteRef.current = false;
+            }, 1000);
+          }
+        }
 
         const { state } = view;
         const { $from, empty } = state.selection;
@@ -581,11 +598,45 @@ export function MarkdownEditor({
 
         // 2. Smart URL paste: wrap selected text as hyperlink.
         const plain = event.clipboardData?.getData("text/plain")?.trim() ?? "";
-        const { from, to } = inst.state.selection;
-        if (from !== to && /^https?:\/\/\S+$/i.test(plain)) {
+        const plainPaste = plainPasteRef.current;
+        plainPasteRef.current = false;
+        const { from, to, $from } = inst.state.selection;
+        if (!plainPaste && from !== to && /^https?:\/\/\S+$/i.test(plain)) {
           event.preventDefault();
           inst.chain().focus().setLink({ href: plain }).run();
           return true;
+        }
+
+        // 3. Smart Markdown paste: plain-text Markdown from AI chats, READMEs
+        // or terminal notes renders as real blocks instead of raw `#` / `**`
+        // syntax. Skipped when the clipboard also carries rich HTML (web pages
+        // paste natively), when the caret sits inside a code block (edit raw
+        // text there), and when the user asked for plain text (Ctrl+Shift+V).
+        const clipboardTypes = Array.from(event.clipboardData?.types ?? []);
+        if (
+          !plainPaste &&
+          !clipboardTypes.includes("text/html") &&
+          plain.length > 0 &&
+          looksLikeMarkdown(plain)
+        ) {
+          let inCodeBlock = false;
+          for (let depth = $from.depth; depth >= 0; depth--) {
+            if ($from.node(depth).type.name === "codeBlock") {
+              inCodeBlock = true;
+              break;
+            }
+          }
+          if (!inCodeBlock) {
+            event.preventDefault();
+            inst
+              .chain()
+              .focus()
+              .insertContent(
+                markdownToHtml(plain, imageOptionsForPath(docPathRef.current)),
+              )
+              .run();
+            return true;
+          }
         }
 
         return false;
