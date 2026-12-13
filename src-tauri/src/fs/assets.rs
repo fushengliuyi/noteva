@@ -21,9 +21,9 @@ pub struct SavedImageAsset {
     pub absolute_path: String,
 }
 
-pub fn save_image_asset_to_workspace(
-    workspace_root: &Path,
-    doc_rel_path: &str,
+/// Write a pasted image into `<document folder>/assets/` atomically.
+pub fn save_image_asset_to_folder(
+    folder: &Path,
     original_name: &str,
     base64_data: &str,
 ) -> Result<SavedImageAsset, AppError> {
@@ -52,18 +52,8 @@ pub fn save_image_asset_to_workspace(
     let short_id = &uuid::Uuid::new_v4().to_string()[..6];
     let generated_name = format!("img-{ts}-{short_id}.{ext}");
 
-    let doc_parent = Path::new(doc_rel_path)
-        .parent()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default();
-
-    let rel_path = if doc_parent.is_empty() || doc_parent == "." {
-        format!("assets/{generated_name}")
-    } else {
-        format!("{doc_parent}/assets/{generated_name}")
-    };
-
-    let target = resolve_new_within(workspace_root, &rel_path)?;
+    let rel_path = format!("assets/{generated_name}");
+    let target = resolve_new_within(folder, &rel_path)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }

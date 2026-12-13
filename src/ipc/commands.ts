@@ -13,13 +13,6 @@ import type {
   RecentFile,
 } from "../types/workspace";
 
-export interface FsChangedPayload {
-  workspaceId: string;
-  rootPath: string;
-  relPaths: string[];
-  kind: string;
-}
-
 export interface NotevaIpcClient {
   readonly isDesktopRuntime: boolean;
 
@@ -60,9 +53,5 @@ export interface NotevaIpcClient {
   listCrashDrafts(): Promise<CrashDraftRecord[]>;
   clearCrashDraft(path: string): Promise<void>;
 
-  // Folder watching (only when a folder is open)
-  subscribeFsChanged(
-    handler: (event: FsChangedPayload) => void,
-  ): Promise<() => void>;
   openNewWindow(): Promise<void>;
 }

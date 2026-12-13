@@ -47,25 +47,6 @@ pub fn search_workspace(root: &Path, query: &str) -> Result<Vec<SearchMatch>, Ap
     Ok(results)
 }
 
-pub fn search_roots(roots: &[PathBuf], query: &str) -> Result<Vec<SearchMatch>, AppError> {
-    let mut all = Vec::new();
-    for root in roots {
-        let Ok(mut matches) = search_workspace(root, query) else {
-            continue;
-        };
-        let root_path = root.to_string_lossy().into_owned();
-        for m in matches.iter_mut() {
-            m.root_path = root_path.clone();
-        }
-        all.append(&mut matches);
-        if all.len() >= MAX_MATCHES {
-            all.truncate(MAX_MATCHES);
-            break;
-        }
-    }
-    Ok(all)
-}
-
 fn walk_and_search(
     root: &Path,
     dir: &Path,

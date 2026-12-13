@@ -8,18 +8,13 @@ mod storage;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use tauri::Manager;
+use tauri::{Manager, WindowEvent};
 
 use crate::allowed::AllowedPaths;
-use crate::fs::atomic::ExpectedWrites;
-use crate::fs::watcher::WorkspaceWatcher;
 use crate::storage::db::AppDb;
 
 pub struct AppState {
     pub db: Mutex<AppDb>,
-    pub app_data_dir: PathBuf,
-    pub expected_writes: ExpectedWrites,
-    pub watcher: Mutex<Option<WorkspaceWatcher>>,
     /// Paths the user explicitly opened in this session (editor-first trust model).
     pub allowed: Mutex<AllowedPaths>,
     /// Files/folders passed on the command line ("Open with Noteva", Explorer double-click).
@@ -56,32 +51,31 @@ pub fn run() {
 
             app.manage(AppState {
                 db: Mutex::new(db),
-                app_data_dir,
-                expected_writes: ExpectedWrites::default(),
-                watcher: Mutex::new(None),
                 allowed: Mutex::new(allowed),
                 pending_open_paths: Mutex::new(pending),
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            // Dropping files/folders onto the window is an explicit user action:
+            // grant those exact paths here, in Rust, before the webview's JS drop
+            // handler runs and asks to open them.
+            if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                let state = window.state::<AppState>();
+                let granted = state.allowed.lock();
+                if let Ok(mut allowed) = granted {
+                    for path in paths {
+                        let _ = allowed.grant(path);
+                    }
+                };
+            }
+        })
         .invoke_handler(tauri::generate_handler![
-            commands::workspace::open_workspace,
-            commands::workspace::add_workspace_root,
-            commands::workspace::remove_workspace_root,
-            commands::workspace::list_recent_workspaces,
-            commands::workspace::set_workspace_pinned,
-            commands::workspace::save_workspace_ui_state,
-            commands::workspace::remove_recent_workspace,
-            commands::workspace::read_workspace_tree,
-            commands::workspace::search_workspace_text,
-            commands::workspace::open_new_window,
-            commands::document::read_document,
-            commands::document::save_document_atomic,
-            commands::document::create_entry,
-            commands::document::rename_entry,
-            commands::document::trash_entry,
-            commands::document::save_image_asset,
-            commands::paths::authorize_path,
+            commands::picker::pick_open_file,
+            commands::picker::pick_open_folder,
+            commands::picker::pick_save_location,
+            commands::picker::authorize_path,
+            commands::window::open_new_window,
             commands::paths::take_pending_open_paths,
             commands::paths::read_path_document,
             commands::paths::write_path_document,
@@ -95,14 +89,6 @@ pub fn run() {
             commands::paths::save_image_asset_for_path,
             commands::paths::rename_path,
             commands::paths::trash_path,
-            commands::document::write_crash_draft,
-            commands::document::list_crash_drafts,
-            commands::document::clear_crash_draft,
-            commands::snapshot::create_snapshot,
-            commands::snapshot::list_snapshots,
-            commands::snapshot::read_snapshot_content,
-            commands::snapshot::set_snapshot_pinned,
-            commands::snapshot::restore_snapshot,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Noteva desktop application");

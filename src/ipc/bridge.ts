@@ -1,6 +1,4 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { extensionOf } from "../core/fileKind";
 import type {
@@ -15,7 +13,7 @@ import type {
   FileNode,
   RecentFile,
 } from "../types/workspace";
-import type { FsChangedPayload, NotevaIpcClient } from "./commands";
+import type { NotevaIpcClient } from "./commands";
 
 declare global {
   interface Window {
@@ -37,33 +35,18 @@ export function resolveLocalImageUrl(absolutePath: string): string {
 const tauriClient: NotevaIpcClient = {
   isDesktopRuntime: true,
 
-  async pickOpenFile() {
-    const selected = await openDialog({
-      multiple: false,
-      directory: false,
-      title: "打开文件",
-    });
-    if (typeof selected !== "string") return null;
-    return invoke<AuthorizedPath>("authorize_path", { path: selected });
+  // OS dialogs run in Rust so the chosen path is authorized server-side and
+  // the frontend never handles a path that is not already trusted.
+  pickOpenFile() {
+    return invoke<AuthorizedPath | null>("pick_open_file");
   },
 
-  async pickOpenFolder() {
-    const selected = await openDialog({
-      directory: true,
-      multiple: false,
-      title: "打开文件夹",
-    });
-    if (typeof selected !== "string") return null;
-    return invoke<AuthorizedPath>("authorize_path", { path: selected });
+  pickOpenFolder() {
+    return invoke<AuthorizedPath | null>("pick_open_folder");
   },
 
-  async pickSaveLocation(defaultName) {
-    const selected = await saveDialog({
-      title: "保存文件",
-      defaultPath: defaultName,
-    });
-    if (typeof selected !== "string") return null;
-    return invoke<AuthorizedPath>("authorize_path", { path: selected });
+  pickSaveLocation(defaultName) {
+    return invoke<AuthorizedPath | null>("pick_save_location", { defaultName });
   },
 
   authorizePath(path) {
@@ -130,12 +113,6 @@ const tauriClient: NotevaIpcClient = {
 
   clearCrashDraft(path) {
     return invoke<void>("clear_path_crash_draft", { path });
-  },
-
-  async subscribeFsChanged(handler) {
-    return listen<FsChangedPayload>("workspace:fs-changed", (ev) =>
-      handler(ev.payload),
-    );
   },
 
   openNewWindow() {
@@ -403,10 +380,6 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async clearCrashDraft(path) {
       drafts.delete(path);
-    },
-
-    async subscribeFsChanged() {
-      return () => {};
     },
 
     async openNewWindow() {

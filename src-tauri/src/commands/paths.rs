@@ -1,7 +1,6 @@
 use std::path::Path;
 
-use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::error::AppError;
 use crate::fs::atomic::{
@@ -25,42 +24,13 @@ where
         .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))?
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthorizedPath {
-    pub path: String,
-    pub is_dir: bool,
-    pub name: String,
-}
-
-/// Grant the user's explicit choice (OS dialog / recent entry) to this session.
-#[tauri::command]
-pub fn authorize_path(path: String, state: State<'_, AppState>) -> Result<AuthorizedPath, AppError> {
-    let canon = {
-        let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.grant(Path::new(&path))?
-    };
-    let is_dir = canon.is_dir();
-    let name = canon
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    let display = display_root_path(&canon);
-
-    // Only remember files that actually exist. A save-dialog target that has not been
-    // written yet is authorized again by the writer, whose command records the real file.
-    if !is_dir && canon.exists() {
-        if let Ok(db) = state.db.lock() {
-            let _ = db.record_recent_file(&display, &name);
-        }
+/// Let the asset protocol serve images from the document's own folder.
+/// `tauri.conf.json` ships an empty asset scope; every folder becomes loadable
+/// only here, as a result of the user having opened a document inside it.
+fn allow_asset_dir(app: &AppHandle, file: &Path) {
+    if let Some(parent) = file.parent() {
+        let _ = app.asset_protocol_scope().allow_directory(parent, true);
     }
-
-    Ok(AuthorizedPath {
-        path: display,
-        is_dir,
-        name,
-    })
 }
 
 /// Files/folders passed on the command line at launch ("Open with Noteva").
@@ -78,6 +48,7 @@ pub fn take_pending_open_paths(
 
 #[tauri::command]
 pub async fn read_path_document(
+    app: AppHandle,
     path: String,
     state: State<'_, AppState>,
 ) -> Result<ReadDocumentPayload, AppError> {
@@ -85,11 +56,13 @@ pub async fn read_path_document(
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
         allowed.ensure(Path::new(&path))?
     };
+    allow_asset_dir(&app, &target);
     run_blocking(move || read_text_document(&target)).await
 }
 
 #[tauri::command]
 pub async fn write_path_document(
+    app: AppHandle,
     path: String,
     content: String,
     eol: String,
@@ -102,8 +75,8 @@ pub async fn write_path_document(
         allowed.ensure(Path::new(&path))?
     };
 
-    // Saving into a folder the user opened is fine; brand-new files get their parent
-    // authorized by the save dialog flow before this call.
+    // Saving into a folder the user opened is fine; brand-new files get their
+    // exact target authorized by the save dialog before this call.
     if let Some(parent) = target.parent() {
         if !parent.exists() {
             return Err(AppError::InvalidPath(format!(
@@ -119,19 +92,19 @@ pub async fn write_path_document(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    let expected_writes = state.expected_writes.clone();
+    let target_for_write = target.clone();
     let result = run_blocking(move || {
         write_file_atomic(
-            &target,
+            &target_for_write,
             &content,
             &eol,
             &encoding,
             expected_disk_sha256.as_deref(),
-            Some(&expected_writes),
         )
     })
     .await?;
 
+    allow_asset_dir(&app, &target);
     if let Ok(db) = state.db.lock() {
         let _ = db.clear_path_crash_draft(&display);
         let _ = db.record_recent_file(&display, &name);
@@ -211,6 +184,7 @@ pub fn clear_path_crash_draft(
 
 #[tauri::command]
 pub fn save_image_asset_for_path(
+    app: AppHandle,
     doc_path: String,
     original_name: String,
     base64_data: String,
@@ -220,10 +194,12 @@ pub fn save_image_asset_for_path(
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
         allowed.ensure(Path::new(&doc_path))?
     };
-    let root = target
+    let folder = target
         .parent()
         .ok_or_else(|| AppError::InvalidPath(doc_path.clone()))?;
-    crate::fs::assets::save_image_asset_to_workspace(root, "", &original_name, &base64_data)
+    let saved = crate::fs::assets::save_image_asset_to_folder(folder, &original_name, &base64_data)?;
+    allow_asset_dir(&app, &target);
+    Ok(saved)
 }
 
 #[tauri::command]

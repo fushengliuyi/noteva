@@ -84,11 +84,6 @@ function replacePathPrefix(target: string, oldBase: string, newBase: string): st
   return `${newBase}${target.replace(/\\/g, "/").slice(oldBase.replace(/\\/g, "/").length)}`;
 }
 
-function hasFileExtension(path: string): boolean {
-  const base = baseNameOf(path);
-  return base.lastIndexOf(".") > 0;
-}
-
 function createUntitledSession(seq: number): DocumentSession {
   return {
     key: `untitled:${seq}`,
@@ -185,8 +180,7 @@ export function App() {
   // could silently drop that tab's save/WAL.
   const walTimersRef = useRef<Map<string, number>>(new Map());
   const saveTimersRef = useRef<Map<string, number>>(new Map());
-  const folderRefreshTimerRef = useRef<number | null>(null);
-  
+
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => {
@@ -433,18 +427,9 @@ export function App() {
       }
       if (!picked) return null;
 
-      let finalPath = picked.path;
-      let authorized = picked;
-      if (!hasFileExtension(finalPath)) {
-        finalPath = `${finalPath}.md`;
-        try {
-          authorized = await ipc.authorizePath(finalPath);
-        } catch (err) {
-          showToast(`保存失败：${(err as Error)?.message ?? err}`);
-          return null;
-        }
-      }
-
+      // The Rust save dialog already appended `.md` when the name had no
+      // extension and granted exactly the chosen target.
+      const authorized = picked;
       try {
         const saved = await ipc.saveDocument({
           path: authorized.path,
@@ -653,61 +638,6 @@ export function App() {
       unlisten?.();
     };
   }, []);
-
-  // OS filesystem watcher: refresh the open folder and reload clean buffers.
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void ipc
-      .subscribeFsChanged((event) => {
-        const currentFolder = folderRef.current;
-        if (!currentFolder) return;
-        if (!pathIsUnder(event.rootPath, currentFolder.path)) return;
-        if (folderRefreshTimerRef.current !== null) {
-          window.clearTimeout(folderRefreshTimerRef.current);
-        }
-        folderRefreshTimerRef.current = window.setTimeout(() => {
-          void ipc.scanFolder(currentFolder.path).then(setTree).catch(() => {});
-        }, 250);
-
-        for (const relPath of event.relPaths) {
-          const abs = joinFolderPath(currentFolder.path, relPath);
-          const openTab = tabsRef.current.find(
-            (t) => t.path !== null && normalizePath(t.path) === normalizePath(abs),
-          );
-          if (!openTab || !openTab.path) continue;
-          if (openTab.isDirty) {
-            updateTab(openTab.key, (t) => ({
-              ...t,
-              saveState: "external_conflict",
-            }));
-          } else {
-            void ipc
-              .readDocument(openTab.path)
-              .then((fresh) => {
-                if (fresh.sha256 === openTab.diskSha256) return;
-                updateTab(openTab.key, (t) => ({
-                  ...t,
-                  content: fresh.content,
-                  diskSha256: fresh.sha256,
-                  encoding: fresh.encoding,
-                  eol: fresh.eol,
-                  sizeBytes: fresh.sizeBytes,
-                  reloadVersion: t.reloadVersion + 1,
-                  saveState: "clean",
-                }));
-                showToast(`已从磁盘重载外部更新：${openTab.fileName}`);
-              })
-              .catch(() => {});
-          }
-        }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      });
-    return () => {
-      unlisten?.();
-    };
-  }, [showToast, updateTab]);
 
   // Flush dirty buffer on window blur.
   useEffect(() => {

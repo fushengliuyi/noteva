@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::error::AppError;
 
 /// Session-scoped allow-list of paths the user has explicitly opened
-/// (via the OS dialog, a recent entry, or a folder tree).
+/// (via the OS dialog, a recent entry, a drop, or a folder tree).
 ///
 /// Noteva no longer requires a "workspace": the trust boundary is whatever the
 /// user actually picked, exactly like an editor such as Sublime Text.
@@ -28,6 +28,11 @@ fn path_key(path: &Path) -> String {
     trimmed.to_lowercase()
 }
 
+/// Compare two paths the same way grants do (case/separator insensitive).
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+    path_key(left) == path_key(right)
+}
+
 fn is_same_or_under(path: &Path, base: &Path) -> bool {
     let key = path_key(path);
     let base_key = path_key(base);
@@ -37,8 +42,9 @@ fn is_same_or_under(path: &Path, base: &Path) -> bool {
 impl AllowedPaths {
     pub fn grant(&mut self, path: &Path) -> Result<PathBuf, AppError> {
         if !path.exists() {
-            // Save-as target that does not exist yet: trust the folder the user picked in
-            // the OS save dialog, and allow exactly this new file inside it.
+            // Save-as target that does not exist yet: trust exactly this new
+            // file. The parent folder is deliberately NOT granted — the user
+            // may have picked the Desktop or the drive root in the save dialog.
             let parent = path
                 .parent()
                 .ok_or_else(|| AppError::InvalidPath(path.display().to_string()))?;
@@ -46,7 +52,6 @@ impl AllowedPaths {
             let file_name = path
                 .file_name()
                 .ok_or_else(|| AppError::InvalidPath(path.display().to_string()))?;
-            self.folders.insert(canon_parent.clone());
             let new_file = canon_parent.join(file_name);
             self.files.insert(new_file.clone());
             return Ok(new_file);
@@ -108,9 +113,100 @@ impl AllowedPaths {
         }
         Ok(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
     }
+}
 
-    pub fn has_folder(&self, path: &Path) -> bool {
-        let key = path_key(path);
-        self.folders.iter().any(|folder| path_key(folder) == key)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("noteva-allowed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_file(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, "test").unwrap();
+    }
+
+    #[test]
+    fn folder_grant_covers_nested_and_new_files() {
+        let dir = temp_dir();
+        let nested = dir.join("sub").join("file.md");
+        write_file(&nested);
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&dir).unwrap();
+
+        assert!(allowed.is_allowed(&nested));
+        // A not-yet-created file inside the granted folder is writable.
+        assert!(allowed.is_allowed(&dir.join("new.md")));
+        // Outside the folder stays denied.
+        let outside = dir.with_extension("outside");
+        assert!(!allowed.is_allowed(&outside));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn file_grant_is_exact() {
+        let dir = temp_dir();
+        let first = dir.join("a.md");
+        let second = dir.join("b.md");
+        write_file(&first);
+        write_file(&second);
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&first).unwrap();
+
+        assert!(allowed.is_allowed(&first));
+        assert!(!allowed.is_allowed(&second));
+        assert!(!allowed.is_allowed(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_target_grants_only_the_new_file() {
+        let dir = temp_dir();
+        let target = dir.join("brand-new.md");
+        let mut allowed = AllowedPaths::default();
+        let granted = allowed.grant(&target).unwrap();
+        assert!(same_path(&granted, &target));
+
+        assert!(allowed.is_allowed(&target));
+        // The sibling and the parent folder must NOT become trusted.
+        assert!(!allowed.is_allowed(&dir.join("sibling.txt")));
+        assert!(!allowed.is_allowed(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn revoke_drops_grants_at_and_below_the_path() {
+        let dir = temp_dir();
+        let doc = dir.join("doc.md");
+        write_file(&doc);
+        let sub = dir.join("sub");
+        let inner = sub.join("inner.md");
+        write_file(&inner);
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&doc).unwrap();
+        allowed.grant(&sub).unwrap();
+        assert!(allowed.is_allowed(&inner));
+
+        allowed.revoke(&sub);
+        // The sub-folder grant (and everything it covered) is gone...
+        assert!(!allowed.is_allowed(&inner));
+        // ...but grants elsewhere are untouched.
+        assert!(allowed.is_allowed(&doc));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_keys_ignore_case_separators_and_verbatim_prefix() {
+        assert_eq!(
+            path_key(Path::new(r"\\?\C:\Notes\Sub\A.md")),
+            path_key(Path::new("c:/notes/sub/a.md"))
+        );
+        assert_eq!(path_key(Path::new(r"F:\Notes")), path_key(Path::new("f:/notes/")));
     }
 }

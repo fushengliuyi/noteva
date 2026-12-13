@@ -1,10 +1,8 @@
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use encoding_rs::GB18030;
 use serde::Serialize;
@@ -15,43 +13,6 @@ use crate::error::AppError;
 
 const MAX_RICH_EDIT_BYTES: u64 = 5 * 1024 * 1024;
 const BINARY_PROBE_LEN: usize = 8192;
-const ECHO_SUPPRESSION_WINDOW: Duration = Duration::from_secs(3);
-
-/// Tracks Noteva's own recent writes so the OS filesystem watcher suppresses self-write echoes.
-#[derive(Clone, Default)]
-pub struct ExpectedWrites {
-    inner: Arc<Mutex<HashMap<PathBuf, (String, Instant)>>>,
-}
-
-impl ExpectedWrites {
-    pub fn register(&self, path: &Path, sha256: &str) {
-        if let Ok(mut map) = self.inner.lock() {
-            let now = Instant::now();
-            map.retain(|_, (_, ts)| now.duration_since(*ts) < ECHO_SUPPRESSION_WINDOW);
-            let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            map.insert(key, (sha256.to_string(), now));
-        }
-    }
-
-    pub fn is_self_write(&self, path: &Path) -> bool {
-        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let expected = {
-            let Ok(mut map) = self.inner.lock() else {
-                return false;
-            };
-            let now = Instant::now();
-            map.retain(|_, (_, ts)| now.duration_since(*ts) < ECHO_SUPPRESSION_WINDOW);
-            map.get(&key).map(|(hash, _)| hash.clone())
-        };
-        let Some(expected_hash) = expected else {
-            return false;
-        };
-        match fs::read(path) {
-            Ok(bytes) => sha256_hex(&bytes) == expected_hash,
-            Err(_) => false,
-        }
-    }
-}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -175,7 +136,6 @@ pub fn write_file_atomic(
     eol: &str,
     encoding: &str,
     expected_disk_sha256: Option<&str>,
-    expected_writes: Option<&ExpectedWrites>,
 ) -> Result<WriteDocumentPayload, AppError> {
     if let Some(expected) = expected_disk_sha256 {
         if target.exists() {
@@ -225,15 +185,7 @@ pub fn write_file_atomic(
     };
 
     let new_sha = sha256_hex(&out_bytes);
-    if let Some(registry) = expected_writes {
-        registry.register(target, &new_sha);
-    }
-
     write_bytes_atomic(target, &out_bytes)?;
-
-    if let Some(registry) = expected_writes {
-        registry.register(target, &new_sha);
-    }
 
     Ok(WriteDocumentPayload {
         sha256: new_sha,
@@ -289,6 +241,7 @@ pub fn write_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("noteva-test-{}", Uuid::new_v4()));
@@ -364,7 +317,7 @@ mod tests {
     #[test]
     fn writes_utf16le_round_trip() {
         let path = temp_file("out16.txt", b"");
-        write_file_atomic(&path, "第一行\n第二行", "lf", "utf-16le", None, None).unwrap();
+        write_file_atomic(&path, "第一行\n第二行", "lf", "utf-16le", None).unwrap();
         let raw = fs::read(&path).unwrap();
         assert_eq!(&raw[..2], &[0xFF, 0xFE]);
         let doc = read_text_document(&path).unwrap();

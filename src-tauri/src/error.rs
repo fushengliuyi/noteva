@@ -2,8 +2,6 @@ use serde::Serialize;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    #[error("Workspace not found: {0}")]
-    WorkspaceNotFound(String),
     #[error("Path access denied outside authorized workspace: {0}")]
     PathOutsideWorkspace(String),
     #[error("Invalid path: {0}")]
@@ -14,8 +12,6 @@ pub enum AppError {
     BinaryFile(String),
     #[error("External file conflict: disk hash changed since load")]
     ExternalConflict { disk_sha256: String },
-    #[error("Snapshot not found: {0}")]
-    SnapshotNotFound(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Database error: {0}")]
@@ -40,7 +36,6 @@ impl Serialize for AppError {
         S: serde::Serializer,
     {
         let (code, disk_sha256) = match self {
-            AppError::WorkspaceNotFound(_) => ("WORKSPACE_NOT_FOUND", None),
             AppError::PathOutsideWorkspace(_) => ("PATH_OUTSIDE_WORKSPACE", None),
             AppError::InvalidPath(_) => ("INVALID_PATH", None),
             AppError::AssetTooLarge(_) => ("ASSET_TOO_LARGE", None),
@@ -48,7 +43,6 @@ impl Serialize for AppError {
             AppError::ExternalConflict { disk_sha256 } => {
                 ("EXTERNAL_CONFLICT", Some(disk_sha256.clone()))
             }
-            AppError::SnapshotNotFound(_) => ("SNAPSHOT_NOT_FOUND", None),
             AppError::Io(_) => ("IO_ERROR", None),
             AppError::Db(_) => ("DB_ERROR", None),
             AppError::Trash(_) => ("TRASH_ERROR", None),

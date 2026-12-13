@@ -4,10 +4,15 @@
 //
 // Usage: node scripts/desktop-e2e.mjs [devtoolsPort]
 
+import os from "node:os";
 import path from "node:path";
 
 const port = Number(process.argv[2] ?? 9333);
 const docsRootLiteral = JSON.stringify(path.resolve(process.cwd(), "docs"));
+// Outside every session grant and outside the recent list: must be refused.
+const outsideLiteral = JSON.stringify(
+  path.join(os.tmpdir(), `noteva-e2e-outside-${Date.now()}.md`),
+);
 
 async function getPageTarget() {
   const res = await fetch(`http://127.0.0.1:${port}/json`);
@@ -84,9 +89,20 @@ const EXPRESSION = `
     if (out.hasTauriInvoke) {
       out.initialRecent = (await invoke('list_recent_files')).length;
 
+      // The app must be launched with the docs folder as an argument
+      // (noteva.exe <docs>), which grants it before the UI mounts.
       const docsRoot = ${docsRootLiteral};
       const folder = await invoke('authorize_path', { path: docsRoot });
       out.folder = { isDir: folder.isDir, name: folder.name };
+
+      // The tightened trust model: a path that is neither granted this session
+      // nor a recent entry must be refused, no matter what the frontend asks.
+      try {
+        await invoke('authorize_path', { path: ${outsideLiteral} });
+        out.outsideRefused = false;
+      } catch {
+        out.outsideRefused = true;
+      }
 
       const tree = await invoke('scan_folder_tree', { rootPath: docsRoot });
       out.treeFiles = tree.length;
@@ -113,9 +129,10 @@ const EXPRESSION = `
       out.crashDrafts = (await invoke('list_path_crash_drafts')).length;
       await invoke('clear_path_crash_draft', { path: docsRoot + '/architecture.md' });
 
-      // Save-as target: authorize a nonexistent file, write atomically, read it back.
+      // Save-as target: a new file inside the granted folder is writable
+      // without a separate grant; new folders can only be trusted via the
+      // save dialog. Write atomically, then read it back.
       const tmpPath = docsRoot + '/.noteva-e2e-tmp.md';
-      await invoke('authorize_path', { path: tmpPath });
       const written = await invoke('write_path_document', {
         path: tmpPath,
         content: '# e2e\\n\\nroundtrip',
@@ -151,6 +168,7 @@ const failed =
   result.doc.sizeBytes <= 0 ||
   result.historyPanelRemoved !== true ||
   !result.folder?.isDir ||
+  result.outsideRefused !== true ||
   !(result.treeFiles > 0) ||
   !(result.crashDrafts > 0) ||
   !result.writeRoundTrip?.ok;

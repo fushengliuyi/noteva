@@ -2,7 +2,7 @@
 
 本文档从第一性原理出发，定义本地优先桌面文档编辑器 Noteva 的产品定位、交互流程、系统架构、数据模型、自动保存与历史版本机制、异常安全策略及分阶段实施路线图。
 
-> **实现现状（2026-12-10 更新）**：产品已从“工作空间优先”调整为“编辑器优先”（参考 Sublime Text）。启动即得到未命名 Markdown 缓冲区，不需要先选择目录；`Ctrl+O` 可打开任意文本文件，`Ctrl+Shift+O` 才把文件夹作为文件树挂到侧边栏；首次 `Ctrl+S` 时才弹出保存位置。`.md` 进入所见即所得，其余文本格式进入 CodeMirror 源码编辑。安全性由会话级路径白名单（`allowed::AllowedPaths`）保证：只有用户通过系统对话框、最近文件或已打开文件树显式选择过的路径才允许读写。版本快照/本地历史时间轴与 GitHub 同步均已按“极致轻量”要求移除，保存只做原子落盘与崩溃草稿；下文关于“工作空间”“历史快照”和“同步”的描述保留为早期设计基线，当前实现以本节与 `CLAUDE.md` 为准。
+> **实现现状（2026-12-13 更新）**：产品已从“工作空间优先”调整为“编辑器优先”（参考 Sublime Text）。启动即得到未命名 Markdown 缓冲区，不需要先选择目录；`Ctrl+O` 可打开任意文本文件，`Ctrl+Shift+O` 才把文件夹作为文件树挂到侧边栏；首次 `Ctrl+S` 时才弹出保存位置。`.md` 进入所见即所得，其余文本格式进入 CodeMirror 源码编辑。安全性由会话级路径白名单（`allowed::AllowedPaths`）保证：只有用户通过系统对话框、拖放、命令行参数、最近文件或已打开文件树显式选择过的路径才允许读写；打开/保存对话框由 Rust 命令执行并在后端授予路径，前端无法凭空授权任意路径。版本快照/历史时间轴、文件系统监听（watcher）与 GitHub 同步均已按“极致轻量”要求移除；AppData 只保留 `state.db`（最近文件）与 `crash-recovery/` 草稿。下文关于“工作空间”“历史快照”和“同步”的描述保留为早期设计基线，当前实现以本节与 `CLAUDE.md` 为准。
 
 ## 1. 第一性原理与底层架构公理
 
@@ -91,9 +91,8 @@ Noteva 定位为面向技术从业者、数据分析师与高频知识工作者�
                               Tauri IPC 强类型命令边界
 +-------------------------------------v---------------------------------------+
 |                       本地核心服务层 (Tauri Rust Core)                        |
-|  [工作区授权守卫]  [原子文件I/O与编码识别]  [FS Watcher与回声抑制]              |
-|  [崩溃恢复WAL]    [内容寻址历史快照引擎]   [轻量多线程全文搜索]                 |
-|  [AppData SQLite 元数据存储]                                              |
+|  [会话级路径白名单]  [Rust 系统对话框与授权]  [原子文件I/O与编码识别]           |
+|  [崩溃恢复WAL]       [轻量多线程全文搜索]     [AppData SQLite 最近文件]        |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -104,41 +103,19 @@ Noteva 定位为面向技术从业者、数据分析师与高频知识工作者�
 ```text
 %APPDATA%/Noteva/  (macOS: ~/Library/Application Support/Noteva/)
 ├── config.json                  # 全局外观、字体、快捷键、保存间隔偏好
-├── state.db                     # SQLite 主库（WAL 模式）
-├── blobs/                       # 内容寻址快照体（SHA-256 分桶 + zstd 压缩）
+├── state.db                     # SQLite 主库（WAL 模式，仅最近文件）
 └── crash-recovery/              # 崩溃保护临时草稿（落盘后自动清理）
 ```
 
 ### SQLite 核心数据表
 
 ```sql
-CREATE TABLE workspaces (
-    id                TEXT PRIMARY KEY,
-    root_path         TEXT UNIQUE NOT NULL,
-    display_name      TEXT NOT NULL,
-    pinned            INTEGER DEFAULT 0,
-    last_opened_at    INTEGER NOT NULL,
-    ui_state_json     TEXT NOT NULL
-);
-
-CREATE TABLE content_blobs (
-    sha256            TEXT PRIMARY KEY,
-    raw_size          INTEGER NOT NULL,
-    compressed_size   INTEGER NOT NULL,
-    encoding          TEXT NOT NULL,
-    created_at        INTEGER NOT NULL,
-    ref_count         INTEGER NOT NULL DEFAULT 1
-);
-
-CREATE TABLE file_snapshots (
-    id                TEXT PRIMARY KEY,
-    workspace_id      TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    rel_path          TEXT NOT NULL,
-    blob_sha256       TEXT NOT NULL REFERENCES content_blobs(sha256),
-    trigger_reason    TEXT NOT NULL,
-    label             TEXT,
-    pinned            INTEGER DEFAULT 0,
-    created_at        INTEGER NOT NULL
+-- 编辑器优先模型下唯一持久化的表。旧版本数据库中的
+-- workspaces / content_blobs / file_snapshots 表不再读写，也不做破坏性删除。
+CREATE TABLE recent_files (
+    path              TEXT PRIMARY KEY,
+    file_name         TEXT NOT NULL,
+    last_opened_at    INTEGER NOT NULL
 );
 ```
 
@@ -152,13 +129,13 @@ CREATE TABLE file_snapshots (
 
 第一层为崩溃恢复草稿（WAL）：缓冲区变脏后停顿 400ms 写入 AppData 草稿区，独立于磁盘原文件，进程异常崩溃后重启可一键恢复。
 
-第二层为防抖原子落盘：停顿 1.5s、切换标签、失焦或退出时触发。写入严格执行同目录临时文件写入、`fsync` 刷盘、原子重命名覆盖（Windows 句柄短暂锁定时指数退避重试），并结合内存 `ExpectedWrites` 哈希表抑制自身文件监听回声。若外部程序修改了文件：当前无本地脏改时静默热重载；当前有未保存脏改时暂停落盘并展示非阻塞对比操作栏。仅查看未编辑的 `.md` 文档严禁触发序列化回写。
+第二层为防抖原子落盘：停顿 1.5s、切换标签、失焦或退出时触发。写入严格执行同目录临时文件写入、`fsync` 刷盘、原子重命名覆盖（Windows 句柄短暂锁定时指数退避重试），并在写入前校验磁盘 SHA-256，若外部程序已修改文件则拒绝覆盖并提示冲突。仅查看未编辑的 `.md` 文档严禁触发序列化回写。
 
-第三层为内容寻址本地快照：在会话首次修改前、持续编辑每隔 5 分钟、主动保存打标、恢复前与删除前自动生成快照。基于 SHA-256 去重与 zstd 压缩存储，执行 24h 全量、7d 按小时、30d 按天及工作区容量上限的分层淘汰策略（置顶快照豁免）。恢复任意历史版本前先保存 `pre_restore` 快照，保证恢复动作本身可逆。
+第三层为内容寻址本地快照（早期设计基线，现已按“极致轻量”要求移除）：在会话首次修改前、持续编辑每隔 5 分钟、主动保存打标、恢复前与删除前自动生成快照。基于 SHA-256 去重压缩存储，执行 24h 全量、7d 按小时、30d 按天及容量上限的分层淘汰策略（置顶快照豁免）。
 
 ## 7. 异常与安全考虑
 
-文件系统侧重点防范 Windows 文件锁重试、长路径 `\\?\` 支持、符号链接死循环、误识别二进制文件（扫描前 8KB 空字节）以及超大文件（>5MB 降级只读纯文本防卡死）。编辑器侧重点防范中文 IME Composition 组合态误触发输入规则，并对 Markdown 渲染 HTML/SVG 执行严格白名单净化与 WebView CSP 隔离。安全边界上，Rust 后端对所有文件 IPC 命令实施严格的路径规范化与已授权工作区根目录前缀校验，彻底阻断路径穿越越权访问。
+文件系统侧重点防范 Windows 文件锁重试、长路径 `\\?\` 支持、符号链接死循环、误识别二进制文件（扫描前 8KB 空字节）以及超大文件（>5MB 降级只读纯文本防卡死）。编辑器侧重点防范中文 IME Composition 组合态误触发输入规则，并对 Markdown 渲染 HTML/SVG 执行严格白名单净化与 WebView CSP 隔离。安全边界上，Rust 后端对所有文件 IPC 命令实施严格的路径规范化与会话白名单校验（`allowed::AllowedPaths::ensure`），路径只由系统对话框、拖放、命令行参数、最近文件或已打开文件树显式授予，彻底阻断路径穿越与前端任意授权。
 
 ## 8. 必要但不过度复杂的功能建议
 

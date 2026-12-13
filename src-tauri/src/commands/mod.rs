@@ -1,4 +1,3 @@
-pub mod document;
 pub mod paths;
-pub mod snapshot;
-pub mod workspace;
+pub mod picker;
+pub mod window;
