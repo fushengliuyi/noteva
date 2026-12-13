@@ -130,17 +130,13 @@ impl AllowedPaths {
             }
         }
         // The request may arrive in 8.3 short form while grants store the
-        // canonical long form; compare expanded paths before giving up.
+        // canonical long form (and a folder-scoped request names the folder
+        // itself, not one of its children). Expand the path and compare it —
+        // and its parent — against the grants. A missing path resolves
+        // against its nearest existing ancestor, so deleted files inside a
+        // granted folder still pass.
         let canon = canonicalize_lenient(path);
-        if canon != path {
-            if self.file_allowed(&canon) {
-                return true;
-            }
-            if let Some(parent) = canon.parent() {
-                return self.folder_allows(parent);
-            }
-        }
-        false
+        self.file_allowed(&canon) || self.folder_allows(&canon)
     }
 
     /// Ensure `path` may be read/written, returning its canonical path.
@@ -183,6 +179,24 @@ mod tests {
         // Outside the folder stays denied.
         let outside = dir.with_extension("outside");
         assert!(!allowed.is_allowed(&outside));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folder_grant_covers_the_folder_itself() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut allowed = AllowedPaths::default();
+        let canon = allowed.grant(&dir).unwrap();
+
+        // Folder-tree scans and re-authorization name the folder itself.
+        assert!(allowed.is_allowed(&dir));
+        assert!(allowed.is_allowed(&canon));
+        assert!(allowed.is_allowed(&dir.join("sub")));
+        // ...but the grant does not leak to the parent.
+        if let Some(parent) = dir.parent() {
+            assert!(!allowed.is_allowed(parent));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
