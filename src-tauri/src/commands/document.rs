@@ -25,6 +25,7 @@ pub fn read_document(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn save_document_atomic(
     workspace_id: String,
     root_path: String,

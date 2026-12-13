@@ -182,11 +182,27 @@ impl AppDb {
                  WHERE root_path = '';",
             )?;
         }
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_snapshots_file;
-             CREATE INDEX IF NOT EXISTS idx_snapshots_file
-                 ON file_snapshots(workspace_id, root_path, rel_path, created_at DESC);",
-        )?;
+        // Migrate the snapshot index only if it predates the multi-root schema.
+        // A bare DROP+CREATE here rebuilt it on every launch; CREATE IF NOT
+        // EXISTS alone would instead keep an old index missing root_path.
+        let index_is_stale = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_snapshots_file'",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .map(|sql| !sql.contains("root_path"))
+            .unwrap_or(true);
+        if index_is_stale {
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_snapshots_file;
+                 CREATE INDEX IF NOT EXISTS idx_snapshots_file
+                     ON file_snapshots(workspace_id, root_path, rel_path, created_at DESC);",
+            )?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -447,6 +463,7 @@ impl AppDb {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_snapshot_conn(
         &self,
         conn: &Connection,
@@ -517,6 +534,7 @@ impl AppDb {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_snapshot(
         &self,
         workspace_id: &str,

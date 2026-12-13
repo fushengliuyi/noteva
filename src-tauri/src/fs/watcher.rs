@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
@@ -7,6 +9,10 @@ use tauri::{AppHandle, Emitter};
 
 use crate::error::AppError;
 use crate::fs::atomic::ExpectedWrites;
+
+/// Windows reports several events (create/modify/access) for one save; coalesce
+/// repeats of the same path within this window before doing any disk work.
+const EVENT_DEDUPE_WINDOW: Duration = Duration::from_millis(150);
 
 const IGNORED_SEGMENTS: &[&str] = &[
     ".git",
@@ -52,6 +58,9 @@ impl WorkspaceWatcher {
         }
 
         let emit_roots = canon_roots.clone();
+        let recent_events: Arc<Mutex<HashMap<PathBuf, Instant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let dedupe = recent_events.clone();
         let mut watcher = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
                 let Ok(event) = res else {
@@ -61,6 +70,18 @@ impl WorkspaceWatcher {
                 for path in &event.paths {
                     if should_ignore_path(path) {
                         continue;
+                    }
+                    // Dedupe before the self-write probe, which reads and hashes
+                    // the file — the costliest part of handling a save burst.
+                    if let Ok(mut recent) = dedupe.lock() {
+                        let now = Instant::now();
+                        recent.retain(|_, seen| {
+                            now.duration_since(*seen) < EVENT_DEDUPE_WINDOW
+                        });
+                        if recent.contains_key(path) {
+                            continue;
+                        }
+                        recent.insert(path.clone(), now);
                     }
                     if expected_writes.is_self_write(path) {
                         continue;

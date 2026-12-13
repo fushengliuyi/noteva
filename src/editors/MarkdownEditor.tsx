@@ -333,6 +333,7 @@ export function MarkdownEditor({
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const slashQueryRef = useRef("");
   const [slashState, setSlashState] = useState<{
     open: boolean;
     query: string;
@@ -355,6 +356,9 @@ export function MarkdownEditor({
     selectedIndex: 0,
     navigated: false,
   });
+  // Read the live query from a ref so the command list can stay memoized on
+  // [editor] instead of rebuilding 15 closures on every typed character.
+  slashQueryRef.current = slashState.query;
 
   const emitMarkdown = (instance: NonNullable<ReturnType<typeof useEditor>>) => {
     const bodyMd = tiptapJsonToMarkdown(instance.getJSON());
@@ -827,14 +831,11 @@ export function MarkdownEditor({
       {
         id: "table",
         label: "可视化表格",
-        hint: (() => {
-          const size = parseTableSize(slashState.query);
-          return `${size.rows}×${size.cols}`;
-        })(),
+        hint: "Table",
         keywords: "table grid sheet 表格 行列",
         icon: TableIcon,
         run: wrap(() => {
-          const size = parseTableSize(slashState.query);
+          const size = parseTableSize(slashQueryRef.current);
           editor
             .chain()
             .focus()
@@ -935,7 +936,7 @@ export function MarkdownEditor({
         run: wrap(() => editor.chain().focus().setHorizontalRule().run()),
       },
     ];
-  }, [editor, slashState.query]);
+  }, [editor]);
 
   const filteredCommands = useMemo(() => {
     const query = slashState.query.trim().toLowerCase();
@@ -973,6 +974,12 @@ export function MarkdownEditor({
       return ra - rb;
     });
   }, [slashCommands, slashState.query, recentSlash]);
+
+  // The table command's hint reflects the `/table 4x5` size typed in the query.
+  const tableSizeHint = useMemo(() => {
+    const size = parseTableSize(slashState.query);
+    return `${size.rows}×${size.cols}`;
+  }, [slashState.query]);
 
   useEffect(() => {
     if (!slashState.open) return;
@@ -1356,7 +1363,9 @@ export function MarkdownEditor({
                 >
                   <Icon size={15} />
                   <span className="slash-menu-label">{cmd.label}</span>
-                  <span className="slash-menu-hint">{cmd.hint}</span>
+                  <span className="slash-menu-hint">
+                    {cmd.id === "table" ? tableSizeHint : cmd.hint}
+                  </span>
                 </button>
               );
             })}

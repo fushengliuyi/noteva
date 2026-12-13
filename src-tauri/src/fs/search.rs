@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::AppError;
-use crate::fs::atomic::read_text_document;
+use crate::fs::atomic::read_text_for_search;
 use crate::fs::tree::file_kind;
 
 const IGNORED_DIRS: &[&str] = &[
@@ -103,14 +103,15 @@ fn walk_and_search(
                 continue;
             };
             // Editor-first mode: search any text file; binaries are skipped by the reader.
-            let Ok(doc) = read_text_document(&path) else {
+            // This path skips SHA-256/EOL work — search only needs the decoded text.
+            let Ok(content) = read_text_for_search(&path) else {
                 continue;
             };
             let rel_path = path
                 .strip_prefix(root)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| file_name.clone());
-            for (idx, line) in doc.content.lines().enumerate() {
+            for (idx, line) in content.lines().enumerate() {
                 let lower = line.to_lowercase();
                 if let Some(byte_col) = lower.find(needle) {
                     let preview: String = line.trim().chars().take(160).collect();

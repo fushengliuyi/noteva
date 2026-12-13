@@ -8,6 +8,7 @@ use crate::storage::db::SnapshotRecord;
 use crate::AppState;
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn create_snapshot(
     workspace_id: String,
     root_path: String,

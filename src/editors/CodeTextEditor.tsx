@@ -23,11 +23,6 @@ import {
   syntaxHighlighting,
 } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
-import { python } from "@codemirror/lang-python";
-import { sql } from "@codemirror/lang-sql";
-import { javascript } from "@codemirror/lang-javascript";
-import { html } from "@codemirror/lang-html";
-import { css } from "@codemirror/lang-css";
 import type { EditorKind } from "../types/document";
 
 export interface CodeTextEditorProps {
@@ -110,13 +105,47 @@ const proseTextTheme = EditorView.theme({
   "&.cm-focused": { outline: "none" },
 });
 
-function languageExtension(language: string): Extension | null {
-  if (language === "sql") return sql();
-  if (language === "python") return python();
-  if (language === "javascript") return javascript({ jsx: true, typescript: true });
-  if (language === "html") return html();
-  if (language === "css") return css();
-  return null;
+/**
+ * Language packs are code-split and imported on demand: opening a text file
+ * must not pull every SQL/Python/JS parser into memory, and each grammar only
+ * loads for the extension that needs it.
+ */
+const languageLoaders: Record<string, () => Promise<Extension>> = {
+  sql: async () => (await import("@codemirror/lang-sql")).sql(),
+  python: async () => (await import("@codemirror/lang-python")).python(),
+  javascript: async () =>
+    (await import("@codemirror/lang-javascript")).javascript({
+      jsx: true,
+      typescript: true,
+    }),
+  html: async () => (await import("@codemirror/lang-html")).html(),
+  css: async () => (await import("@codemirror/lang-css")).css(),
+};
+
+async function loadLanguageExtension(
+  language: string,
+): Promise<Extension | null> {
+  const loader = languageLoaders[language];
+  if (!loader) return null;
+  try {
+    return await loader();
+  } catch {
+    // Highlighting is an enhancement; keep the editor usable without it.
+    return null;
+  }
+}
+
+function applyJumpToLine(
+  view: EditorView,
+  jump: { line: number; seq: number },
+) {
+  const clampedLine = Math.min(Math.max(jump.line, 1), view.state.doc.lines);
+  const lineInfo = view.state.doc.line(clampedLine);
+  view.dispatch({
+    selection: { anchor: lineInfo.from },
+    effects: EditorView.scrollIntoView(lineInfo.from, { y: "center" }),
+  });
+  view.focus();
 }
 
 export function CodeTextEditor({
@@ -131,70 +160,85 @@ export function CodeTextEditor({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const prevDocKeyRef = useRef<string>("");
+  const pendingJumpRef = useRef<{ line: number; seq: number } | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
   useEffect(() => {
     const parent = containerRef.current;
     if (!parent) return;
+    let disposed = false;
+    let view: EditorView | null = null;
 
-    const extensions: Extension[] = [
-      history(),
-      drawSelection(),
-      EditorView.lineWrapping,
-      keymap.of([...defaultKeymap, ...historyKeymap, ...foldKeymap, indentWithTab]),
-      EditorState.readOnly.of(readOnly),
-      EditorView.updateListener.of((update) => {
-        if (update.docChanged) onChangeRef.current(update.state.doc.toString());
-      }),
-    ];
+    const build = async () => {
+      const lang =
+        editorKind === "text" ? null : await loadLanguageExtension(language);
+      if (disposed) return;
 
-    if (editorKind === "text") {
-      extensions.push(proseTextTheme);
-    } else {
-      extensions.push(
-        lineNumbers(),
-        highlightActiveLine(),
-        highlightActiveLineGutter(),
-        foldGutter(),
-        bracketMatching(),
-        indentOnInput(),
-        syntaxHighlighting(notevaHighlightStyle, { fallback: true }),
-        codeTheme,
-      );
-      const lang = languageExtension(language);
-      if (lang) extensions.push(lang);
-    }
+      const extensions: Extension[] = [
+        history(),
+        drawSelection(),
+        EditorView.lineWrapping,
+        keymap.of([...defaultKeymap, ...historyKeymap, ...foldKeymap, indentWithTab]),
+        EditorState.readOnly.of(readOnly),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) onChangeRef.current(update.state.doc.toString());
+        }),
+      ];
 
-    const currentDoc = viewRef.current?.state.doc.toString();
-    const state = EditorState.create({
-      doc:
-        currentDoc !== undefined && docKey === prevDocKeyRef.current
-          ? currentDoc
-          : initialContent,
-      extensions,
-    });
-    prevDocKeyRef.current = docKey;
+      if (editorKind === "text") {
+        extensions.push(proseTextTheme);
+      } else {
+        extensions.push(
+          lineNumbers(),
+          highlightActiveLine(),
+          highlightActiveLineGutter(),
+          foldGutter(),
+          bracketMatching(),
+          indentOnInput(),
+          syntaxHighlighting(notevaHighlightStyle, { fallback: true }),
+          codeTheme,
+        );
+        if (lang) extensions.push(lang);
+      }
 
-    const view = new EditorView({ state, parent });
-    viewRef.current = view;
+      const currentDoc = viewRef.current?.state.doc.toString();
+      const state = EditorState.create({
+        doc:
+          currentDoc !== undefined && docKey === prevDocKeyRef.current
+            ? currentDoc
+            : initialContent,
+        extensions,
+      });
+      prevDocKeyRef.current = docKey;
+
+      view = new EditorView({ state, parent });
+      viewRef.current = view;
+      const pending = pendingJumpRef.current;
+      if (pending) {
+        pendingJumpRef.current = null;
+        applyJumpToLine(view, pending);
+      }
+    };
+    void build();
+
     return () => {
-      view.destroy();
-      viewRef.current = null;
+      disposed = true;
+      view?.destroy();
+      if (viewRef.current === view) viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [docKey, editorKind, language, readOnly]);
 
   useEffect(() => {
-    if (!jumpToLine || !viewRef.current) return;
+    if (!jumpToLine) return;
     const view = viewRef.current;
-    const clampedLine = Math.min(Math.max(jumpToLine.line, 1), view.state.doc.lines);
-    const lineInfo = view.state.doc.line(clampedLine);
-    view.dispatch({
-      selection: { anchor: lineInfo.from },
-      effects: EditorView.scrollIntoView(lineInfo.from, { y: "center" }),
-    });
-    view.focus();
+    if (!view) {
+      // The language chunk is still loading; jump once the editor exists.
+      pendingJumpRef.current = jumpToLine;
+      return;
+    }
+    applyJumpToLine(view, jumpToLine);
   }, [jumpToLine]);
 
   return <div ref={containerRef} className="cm-host" />;

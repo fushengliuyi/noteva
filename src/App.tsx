@@ -283,10 +283,14 @@ export function App() {
       : "Noteva";
   }, [activeSession?.fileName, activeSession?.isDirty]);
 
+  // Depend on the document text, not the whole session: auto-save updates
+  // saveState/lastSavedAt constantly and must not rebuild the outline.
+  const outlineContent = activeSession?.content;
+  const outlineExtension = activeSession?.extension;
   const outlineItems = useMemo(() => {
-    if (!activeSession) return [];
-    return extractOutline(activeSession.content, activeSession.extension || "txt");
-  }, [activeSession]);
+    if (outlineContent === undefined) return [];
+    return extractOutline(outlineContent, outlineExtension || "txt");
+  }, [outlineContent, outlineExtension]);
 
   const updateTab = useCallback(
     (key: string, updater: (t: DocumentSession) => DocumentSession) => {

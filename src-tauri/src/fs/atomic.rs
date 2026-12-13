@@ -78,6 +78,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Decode raw UTF-16 code units (BOM already stripped) into a String.
+// `chunks_exact(2)` keeps this compatible with older toolchains than
+// `slice::as_chunks` allows; the pair-wise loop is the clearest form here.
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     let units: Vec<u16> = bytes
         .chunks_exact(2)
@@ -92,13 +95,10 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-pub fn read_text_document(path: &Path) -> Result<ReadDocumentPayload, AppError> {
-    let metadata = fs::metadata(path)?;
-    let size_bytes = metadata.len();
-    let is_large_file = size_bytes > MAX_RICH_EDIT_BYTES;
-
-    let raw = fs::read(path)?;
-
+/// Decode text from raw bytes and report the detected encoding. Shared by the
+/// editor reader (which also hashes and normalizes) and the lighter search
+/// reader used by the folder walker.
+fn decode_text(raw: &[u8], path: &Path) -> Result<(String, &'static str), AppError> {
     // UTF-16 text is full of zero bytes, so the BOM must be recognised before
     // the binary probe. UTF-32 (FF FE 00 00) is not supported and still falls
     // through to the probe, which rejects it as binary.
@@ -111,28 +111,38 @@ pub fn read_text_document(path: &Path) -> Result<ReadDocumentPayload, AppError> 
         }
     }
 
-    let sha256 = sha256_hex(&raw);
-    let (decoded, encoding) = if raw.starts_with(&[0xFF, 0xFE]) {
-        (decode_utf16(&raw[2..], true), "utf-16le".to_string())
+    let decoded = if raw.starts_with(&[0xFF, 0xFE]) {
+        (decode_utf16(&raw[2..], true), "utf-16le")
     } else if raw.starts_with(&[0xFE, 0xFF]) {
-        (decode_utf16(&raw[2..], false), "utf-16be".to_string())
+        (decode_utf16(&raw[2..], false), "utf-16be")
     } else if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
         match std::str::from_utf8(&raw[3..]) {
-            Ok(s) => (s.to_string(), "utf-8-bom".to_string()),
+            Ok(s) => (s.to_string(), "utf-8-bom"),
             Err(_) => {
-                let (cow, _, _) = GB18030.decode(&raw);
-                (cow.into_owned(), "gb18030".to_string())
+                let (cow, _, _) = GB18030.decode(raw);
+                (cow.into_owned(), "gb18030")
             }
         }
     } else {
-        match std::str::from_utf8(&raw) {
-            Ok(s) => (s.to_string(), "utf-8".to_string()),
+        match std::str::from_utf8(raw) {
+            Ok(s) => (s.to_string(), "utf-8"),
             Err(_) => {
-                let (cow, _, _) = GB18030.decode(&raw);
-                (cow.into_owned(), "gb18030".to_string())
+                let (cow, _, _) = GB18030.decode(raw);
+                (cow.into_owned(), "gb18030")
             }
         }
     };
+    Ok(decoded)
+}
+
+pub fn read_text_document(path: &Path) -> Result<ReadDocumentPayload, AppError> {
+    let metadata = fs::metadata(path)?;
+    let size_bytes = metadata.len();
+    let is_large_file = size_bytes > MAX_RICH_EDIT_BYTES;
+
+    let raw = fs::read(path)?;
+    let (decoded, encoding) = decode_text(&raw, path)?;
+    let sha256 = sha256_hex(&raw);
 
     let eol = if decoded.contains("\r\n") {
         "crlf".to_string()
@@ -144,11 +154,19 @@ pub fn read_text_document(path: &Path) -> Result<ReadDocumentPayload, AppError> 
     Ok(ReadDocumentPayload {
         content: normalized,
         sha256,
-        encoding,
+        encoding: encoding.to_string(),
         eol,
         size_bytes,
         is_large_file,
     })
+}
+
+/// Lightweight text read for folder-wide search: decodes and rejects binaries,
+/// but skips the SHA-256 digest and CRLF normalization the editor payload needs.
+pub fn read_text_for_search(path: &Path) -> Result<String, AppError> {
+    let raw = fs::read(path)?;
+    let (decoded, _) = decode_text(&raw, path)?;
+    Ok(decoded)
 }
 
 pub fn write_file_atomic(
@@ -271,7 +289,6 @@ pub fn write_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("noteva-test-{}", Uuid::new_v4()));

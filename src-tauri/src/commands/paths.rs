@@ -13,6 +13,18 @@ use crate::security::display_root_path;
 use crate::storage::db::RecentFileRecord;
 use crate::AppState;
 
+/// Run blocking filesystem work off Tauri's async runtime threads so a large
+/// folder scan, full-text search, or write-retry sleep cannot stall the UI.
+async fn run_blocking<T, F>(work: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))?
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorizedPath {
@@ -65,18 +77,19 @@ pub fn take_pending_open_paths(
 }
 
 #[tauri::command]
-pub fn read_path_document(
+pub async fn read_path_document(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<ReadDocumentPayload, AppError> {
-    let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-    let target = allowed.ensure(Path::new(&path))?;
-    drop(allowed);
-    read_text_document(&target)
+    let target = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&path))?
+    };
+    run_blocking(move || read_text_document(&target)).await
 }
 
 #[tauri::command]
-pub fn write_path_document(
+pub async fn write_path_document(
     path: String,
     content: String,
     eol: String,
@@ -100,30 +113,34 @@ pub fn write_path_document(
         }
     }
 
-    let result = write_file_atomic(
-        &target,
-        &content,
-        &eol,
-        &encoding,
-        expected_disk_sha256.as_deref(),
-        Some(&state.expected_writes),
-    )?;
+    let display = display_root_path(&target);
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let expected_writes = state.expected_writes.clone();
+    let result = run_blocking(move || {
+        write_file_atomic(
+            &target,
+            &content,
+            &eol,
+            &encoding,
+            expected_disk_sha256.as_deref(),
+            Some(&expected_writes),
+        )
+    })
+    .await?;
 
     if let Ok(db) = state.db.lock() {
-        let display = display_root_path(&target);
         let _ = db.clear_path_crash_draft(&display);
-        let name = target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
         let _ = db.record_recent_file(&display, &name);
     }
     Ok(result)
 }
 
 #[tauri::command]
-pub fn scan_folder_tree(
+pub async fn scan_folder_tree(
     root_path: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<FileNode>, AppError> {
@@ -131,11 +148,11 @@ pub fn scan_folder_tree(
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
         allowed.ensure(Path::new(&root_path))?
     };
-    scan_any_tree(&root)
+    run_blocking(move || scan_any_tree(&root)).await
 }
 
 #[tauri::command]
-pub fn search_folder_text(
+pub async fn search_folder_text(
     root_path: String,
     query: String,
     state: State<'_, AppState>,
@@ -144,8 +161,8 @@ pub fn search_folder_text(
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
         allowed.ensure(Path::new(&root_path))?
     };
-    let mut matches = search_workspace(&root, &query)?;
     let root_display = display_root_path(&root);
+    let mut matches = run_blocking(move || search_workspace(&root, &query)).await?;
     for m in matches.iter_mut() {
         m.root_path = root_display.clone();
     }

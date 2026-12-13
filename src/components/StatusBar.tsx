@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlignCenter,
   ArrowUpCircle,
@@ -115,7 +115,12 @@ export function StatusBar({
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
-  const charCount = session ? session.content.replace(/\s+/g, "").length : 0;
+  // Recompute only when the text changes, not on every save-state update.
+  const sessionContent = session?.content;
+  const charCount = useMemo(
+    () => (sessionContent ? sessionContent.replace(/\s+/g, "").length : 0),
+    [sessionContent],
+  );
   const readMins = Math.max(1, Math.ceil(charCount / 400));
 
   useEffect(() => {

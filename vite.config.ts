@@ -22,14 +22,23 @@ export default defineConfig({
             return "vendor-tiptap";
           }
           if (id.includes("@codemirror") || id.includes("@lezer")) {
+            // Language grammars are imported on demand by CodeTextEditor, so
+            // each parser becomes its own chunk that downloads only when a
+            // file needs it. The modules reachable from those chunks follow
+            // them instead of landing in the eagerly loaded vendor chunk.
+            const langMatch = id.match(/@codemirror[\\/]lang-([a-z]+)/);
+            if (langMatch) return `lang-${langMatch[1]}`;
+            if (
+              id.includes("@lezer/css") ||
+              id.includes("@lezer/html") ||
+              id.includes("@lezer/javascript") ||
+              id.includes("@lezer/python")
+            ) {
+              return undefined;
+            }
             return "vendor-codemirror";
           }
-          if (
-            id.includes("sql-formatter") ||
-            id.includes("marked") ||
-            id.includes("dompurify") ||
-            id.includes("/diff/")
-          ) {
+          if (id.includes("marked") || id.includes("dompurify")) {
             return "vendor-tools";
           }
           if (id.includes("react") || id.includes("lucide-react")) {
