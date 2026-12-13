@@ -28,14 +28,17 @@ fn authorized_from(canon: &Path) -> AuthorizedPath {
     }
 }
 
-fn pick(app: &AppHandle, title: &str, folder: bool) -> Option<PathBuf> {
-    let dialog = app.dialog().file().set_title(title);
-    let picked = if folder {
-        dialog.blocking_pick_folder()
-    } else {
-        dialog.blocking_pick_file()
-    }?;
-    picked.into_path().ok()
+/// Run a blocking native dialog on a blocking-pool thread. Called directly
+/// inside an async command, the dialog would park one of Tauri's Tokio worker
+/// threads for as long as the user keeps the window open.
+async fn run_dialog<T, F>(work: F) -> Result<Option<T>, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Option<T> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))
 }
 
 /// Grant the dialog's OS-verified choice and record it as recently opened.
@@ -64,7 +67,18 @@ pub async fn pick_open_file(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<AuthorizedPath>, AppError> {
-    let chosen = pick(&app, "打开文件", false);
+    let dialog_app = app.clone();
+    let chosen = run_dialog(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .set_title("打开文件")
+            .add_filter("Markdown", &["md", "markdown"])
+            .add_filter("所有文件", &["*"])
+            .blocking_pick_file()
+            .and_then(|picked| picked.into_path().ok())
+    })
+    .await?;
     grant_chosen(&state, chosen)
 }
 
@@ -73,7 +87,16 @@ pub async fn pick_open_folder(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<AuthorizedPath>, AppError> {
-    let chosen = pick(&app, "打开文件夹", true);
+    let dialog_app = app.clone();
+    let chosen = run_dialog(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .set_title("打开文件夹")
+            .blocking_pick_folder()
+            .and_then(|picked| picked.into_path().ok())
+    })
+    .await?;
     grant_chosen(&state, chosen)
 }
 
@@ -98,14 +121,40 @@ pub async fn pick_save_location(
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| suggested.clone());
-    let mut dialog = app.dialog().file().set_title("保存文件").set_file_name(file_name);
-    if let Some(parent) = suggested_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            dialog = dialog.set_directory(parent);
+    let directory = suggested_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_path_buf());
+
+    let dialog_app = app.clone();
+    let chosen = run_dialog(move || {
+        let mut dialog = dialog_app
+            .dialog()
+            .file()
+            .set_title("保存文件")
+            .add_filter("Markdown", &["md", "markdown"])
+            .add_filter("所有文件", &["*"])
+            .set_file_name(file_name);
+        if let Some(directory) = directory {
+            dialog = dialog.set_directory(directory);
         }
-    }
-    let chosen = dialog.blocking_save_file();
-    let chosen = chosen.and_then(|picked| picked.into_path().ok());
+        dialog
+            .blocking_save_file()
+            .and_then(|picked| picked.into_path().ok())
+    })
+    .await?;
+
+    // The dialog only pre-fills the *suggested* name. When the user types a
+    // fresh name without a suffix (e.g. 「周报」), Windows keeps it extensionless,
+    // so the saved document would lose its Markdown identity. Append `.md` to
+    // exactly that name; explicit extensions the user typed (notes.txt,
+    // query.sql) are left untouched.
+    let chosen = chosen.map(|mut path| {
+        if path.extension().is_none() {
+            path.set_extension("md");
+        }
+        path
+    });
     grant_chosen(&state, chosen)
 }
 
