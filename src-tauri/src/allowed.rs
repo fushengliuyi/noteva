@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::error::AppError;
@@ -28,9 +29,39 @@ fn path_key(path: &Path) -> String {
     trimmed.to_lowercase()
 }
 
-/// Compare two paths the same way grants do (case/separator insensitive).
+/// Canonicalize a path even when it does not exist yet: resolve 8.3 short
+/// names (e.g. `RUNNER~1`) and symlinks by canonicalizing the nearest
+/// existing ancestor and re-appending the remaining components.
+fn canonicalize_lenient(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut parts: Vec<OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    while let Some(name) = current.file_name().map(|n| n.to_os_string()) {
+        parts.push(name);
+        match current.parent().map(|p| p.to_path_buf()) {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if let Ok(canon_parent) = std::fs::canonicalize(&parent) {
+                    let mut out = canon_parent;
+                    for part in parts.iter().rev() {
+                        out.push(part);
+                    }
+                    return out;
+                }
+                current = parent;
+            }
+            _ => break,
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Compare two paths the same way grants do (case/separator insensitive),
+/// expanding 8.3 short names when the plain keys differ.
 pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     path_key(left) == path_key(right)
+        || path_key(&canonicalize_lenient(left)) == path_key(&canonicalize_lenient(right))
 }
 
 fn is_same_or_under(path: &Path, base: &Path) -> bool {
@@ -73,8 +104,9 @@ impl AllowedPaths {
     /// Drop grants at `path` and (when it is a folder) everything beneath it.
     /// Used after a rename so the old location stops being trusted.
     pub fn revoke(&mut self, path: &Path) {
-        self.folders.retain(|folder| !is_same_or_under(folder, path));
-        self.files.retain(|file| !is_same_or_under(file, path));
+        let canon = canonicalize_lenient(path);
+        self.folders.retain(|folder| !is_same_or_under(folder, &canon));
+        self.files.retain(|file| !is_same_or_under(file, &canon));
     }
 
     fn file_allowed(&self, path: &Path) -> bool {
@@ -97,11 +129,16 @@ impl AllowedPaths {
                 return true;
             }
         }
-        if let Ok(canon) = std::fs::canonicalize(path) {
+        // The request may arrive in 8.3 short form while grants store the
+        // canonical long form; compare expanded paths before giving up.
+        let canon = canonicalize_lenient(path);
+        if canon != path {
             if self.file_allowed(&canon) {
                 return true;
             }
-            return self.folder_allows(&canon);
+            if let Some(parent) = canon.parent() {
+                return self.folder_allows(parent);
+            }
         }
         false
     }
@@ -198,6 +235,22 @@ mod tests {
         assert!(!allowed.is_allowed(&inner));
         // ...but grants elsewhere are untouched.
         assert!(allowed.is_allowed(&doc));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn comparisons_expand_noncanonical_parent_segments() {
+        let dir = temp_dir();
+        let file = dir.join("a.md");
+        write_file(&file);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&dir).unwrap();
+
+        // A detour through a sibling folder still lands inside the grant.
+        let detour = dir.join("sub").join("..").join("new.md");
+        assert!(allowed.is_allowed(&detour));
+        assert!(same_path(&dir.join("sub").join("..").join("a.md"), &file));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
