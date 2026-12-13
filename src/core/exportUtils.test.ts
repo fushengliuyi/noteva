@@ -43,40 +43,46 @@ describe("buildStandaloneHtml", () => {
     expect(html).toContain('ul[data-type="taskList"]');
     expect(html).toContain('th[data-align="center"]');
     expect(html).toContain('td[data-align="right"]');
+    // Callouts carry a Chinese type title above their content.
+    expect(html).toContain('blockquote[data-callout="info"]::before');
+    expect(html).toContain('content: "提示"');
+    expect(html).toContain('content: "危险"');
   });
 });
 
 describe("inlineLocalImages", () => {
   it("inlines relative images and leaves remote ones alone", async () => {
-    const seen: string[] = [];
+    const seen: [string, string][] = [];
     const body =
       '<p><img src="assets/pic.png" alt="p"></p>' +
       '<p><img src="https://example.com/x.png"></p>';
     const out = await inlineLocalImages(
       body,
       "C:/docs/note.md",
-      async (path) => {
-        seen.push(path);
+      async (docPath, relPath) => {
+        seen.push([docPath, relPath]);
         return "data:image/png;base64,AAAA";
       },
     );
-    expect(seen).toEqual(["C:/docs/assets/pic.png"]);
+    expect(seen).toEqual([["C:/docs/note.md", "assets/pic.png"]]);
     expect(out).toContain('src="data:image/png;base64,AAAA"');
     expect(out).toContain('src="https://example.com/x.png"');
   });
 
-  it("decodes percent escapes and keeps the original src on failure", async () => {
-    const seen: string[] = [];
+  it("passes the raw src and keeps the original on failure", async () => {
+    const seen: [string, string][] = [];
     const body = '<img src="./assets/%E5%9B%BE%20%E7%89%87.png">';
     const out = await inlineLocalImages(
       body,
       "C:/docs/note.md",
-      async (path) => {
-        seen.push(path);
+      async (docPath, relPath) => {
+        seen.push([docPath, relPath]);
         throw new Error("denied");
       },
     );
-    expect(seen).toEqual(["C:/docs/assets/图 片.png"]);
+    expect(seen).toEqual([
+      ["C:/docs/note.md", "./assets/%E5%9B%BE%20%E7%89%87.png"],
+    ]);
     expect(out).toContain("./assets/%E5%9B%BE%20%E7%89%87.png");
   });
 });

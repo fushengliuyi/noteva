@@ -1878,8 +1878,8 @@ export function App() {
             if (!current) return;
             void import("./core/exportUtils")
               .then(async ({ exportStandaloneHtml }) => {
-                await exportStandaloneHtml(current, (path) =>
-                  ipc.readImageDataUrl(path),
+                await exportStandaloneHtml(current, (docPath, relPath) =>
+                  ipc.readImageDataUrl(docPath, relPath),
                 );
                 showToast("已导出 HTML");
               })

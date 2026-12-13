@@ -388,17 +388,25 @@ pub fn reveal_in_file_manager(
         .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))
 }
 
-/// Read an authorized local image as a `data:` URI for the standalone HTML
-/// export so exported documents keep their pictures when opened elsewhere.
+/// Read a local image referenced by an open document as a `data:` URI for the
+/// standalone HTML export. The document itself is authorized by the session
+/// allow-list; the image is then resolved relative to the document's folder
+/// and must stay inside it, so single-file opens work without granting the
+/// whole directory to the export feature.
 #[tauri::command]
 pub async fn read_image_data_url(
-    path: String,
+    doc_path: String,
+    rel_path: String,
     state: State<'_, AppState>,
 ) -> Result<String, AppError> {
-    let target = {
+    let folder = {
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.ensure(Path::new(&path))?
+        let doc = allowed.ensure(Path::new(&doc_path))?;
+        doc.parent()
+            .map(|parent| parent.to_path_buf())
+            .ok_or_else(|| AppError::InvalidPath(doc_path.clone()))?
     };
+    let target = crate::allowed::resolve_existing_within(&folder, &rel_path)?;
     run_blocking(move || crate::fs::assets::image_data_url_from_path(&target)).await
 }
 

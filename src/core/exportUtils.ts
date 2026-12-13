@@ -21,13 +21,15 @@ function buildRenderedBodyHtml(session: DocumentSession): string {
 /**
  * Swap every relative image in the rendered body for a `data:` URI read from
  * disk, so a single exported .html file keeps its pictures anywhere.
- * `readImageData` is the desktop IPC; in the browser preview it rejects and
- * the relative path is kept as a graceful fallback.
+ * `readImageData` is the desktop IPC; it receives the document path and the
+ * raw Markdown src, and the backend resolves the src against the document's
+ * folder. In the browser preview it rejects and the relative path is kept as
+ * a graceful fallback.
  */
 export async function inlineLocalImages(
   bodyHtml: string,
   docPath: string,
-  readImageData: (absolutePath: string) => Promise<string>,
+  readImageData: (docPath: string, relPath: string) => Promise<string>,
 ): Promise<string> {
   const doc = new DOMParser().parseFromString(
     `<body>${bodyHtml}</body>`,
@@ -37,10 +39,9 @@ export async function inlineLocalImages(
   await Promise.all(
     images.map(async (img) => {
       const src = img.getAttribute("src") ?? "";
-      const resolved = resolveDocumentLink(docPath, src);
-      if (!resolved) return;
+      if (!resolveDocumentLink(docPath, src)) return; // remote/absolute src
       try {
-        const dataUrl = await readImageData(resolved);
+        const dataUrl = await readImageData(docPath, src);
         if (dataUrl.startsWith("data:")) img.setAttribute("src", dataUrl);
       } catch {
         // Unauthorized or unreadable image: keep the relative path so the
@@ -85,31 +86,44 @@ function composeStandaloneHtml(title: string, bodyHtml: string): string {
     }
     blockquote[data-callout] > :first-child { margin-top: 0; }
     blockquote[data-callout] > :last-child { margin-bottom: 0; }
+    /* Type titles above the content, matching the editor's labels. */
+    blockquote[data-callout]::before {
+      display: block;
+      margin-bottom: 4px;
+      font-size: 0.88em;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
     blockquote[data-callout="info"] {
       background: rgba(47, 111, 208, 0.07);
       border-color: rgba(47, 111, 208, 0.24);
       border-left-color: #2f6fd0;
     }
+    blockquote[data-callout="info"]::before { content: "提示"; color: #2f6fd0; }
     blockquote[data-callout="tip"] {
       background: rgba(15, 118, 110, 0.07);
       border-color: rgba(15, 118, 110, 0.24);
       border-left-color: #0f766e;
     }
+    blockquote[data-callout="tip"]::before { content: "想法"; color: #0f766e; }
     blockquote[data-callout="success"] {
       background: rgba(47, 125, 79, 0.08);
       border-color: rgba(47, 125, 79, 0.26);
       border-left-color: #2f7d4f;
     }
+    blockquote[data-callout="success"]::before { content: "成功"; color: #2f7d4f; }
     blockquote[data-callout="warning"] {
       background: rgba(180, 83, 9, 0.08);
       border-color: rgba(180, 83, 9, 0.26);
       border-left-color: #b45309;
     }
+    blockquote[data-callout="warning"]::before { content: "注意"; color: #b45309; }
     blockquote[data-callout="danger"] {
       background: rgba(185, 28, 28, 0.07);
       border-color: rgba(185, 28, 28, 0.24);
       border-left-color: #b91c1c;
     }
+    blockquote[data-callout="danger"]::before { content: "危险"; color: #b91c1c; }
     pre {
       background: #f5f4f0;
       padding: 14px 16px;
@@ -205,7 +219,7 @@ function downloadHtml(fileName: string, html: string): void {
  */
 export async function exportStandaloneHtml(
   session: DocumentSession,
-  readImageData?: (absolutePath: string) => Promise<string>,
+  readImageData?: (docPath: string, relPath: string) => Promise<string>,
 ): Promise<void> {
   let bodyHtml = buildRenderedBodyHtml(session);
   if (session.path && session.editorKind === "md" && readImageData) {

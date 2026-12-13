@@ -121,8 +121,8 @@ const tauriClient: NotevaIpcClient = {
     return invoke<void>("reveal_in_file_manager", { path });
   },
 
-  readImageDataUrl(path) {
-    return invoke<string>("read_image_data_url", { path });
+  readImageDataUrl(docPath, relPath) {
+    return invoke<string>("read_image_data_url", { docPath, relPath });
   },
 
   renamePath(oldPath, newPath) {

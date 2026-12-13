@@ -63,8 +63,12 @@ export interface NotevaIpcClient {
   }): Promise<string>;
   /** Reveal an authorized file or folder in the OS file manager. */
   revealInFileManager(path: string): Promise<void>;
-  /** Read an authorized local image as a data URI (standalone HTML export). */
-  readImageDataUrl(path: string): Promise<string>;
+  /**
+   * Read an image referenced by an open document as a data URI (standalone
+   * HTML export). `relPath` is the raw Markdown src; the backend resolves it
+   * against the document's folder and refuses anything outside it.
+   */
+  readImageDataUrl(docPath: string, relPath: string): Promise<string>;
 
   // Crash drafts (keyed by absolute path)
   writeCrashDraft(params: {

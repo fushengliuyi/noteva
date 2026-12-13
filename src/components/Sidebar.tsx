@@ -199,6 +199,8 @@ export function Sidebar({
         }
         onBlur={cancelCreate}
         onKeyDown={(e) => {
+          // Enter that confirms an IME candidate must not submit the name.
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === "Enter") commitCreate();
           if (e.key === "Escape") cancelCreate();
         }}
@@ -236,6 +238,8 @@ export function Sidebar({
                   onChange={(e) => setRenameValue(e.target.value)}
                   onBlur={() => commitRename(node.relPath)}
                   onKeyDown={(e) => {
+                    // Enter that confirms an IME candidate must not commit.
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === "Enter") commitRename(node.relPath);
                     if (e.key === "Escape") setRenamingPath(null);
                   }}
@@ -328,6 +332,8 @@ export function Sidebar({
               onChange={(e) => setRenameValue(e.target.value)}
               onBlur={() => commitRename(node.relPath)}
               onKeyDown={(e) => {
+                // Enter that confirms an IME candidate must not commit.
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter") commitRename(node.relPath);
                 if (e.key === "Escape") setRenamingPath(null);
               }}

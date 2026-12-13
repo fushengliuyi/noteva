@@ -70,6 +70,88 @@ fn is_same_or_under(path: &Path, base: &Path) -> bool {
     key == base_key || key.starts_with(&format!("{base_key}/"))
 }
 
+/// Percent-decode an href the way browsers treat paths (`%20` -> space).
+/// Malformed escapes stay literal; invalid UTF-8 becomes U+FFFD, and the
+/// lookup then simply fails instead of naming some other file.
+fn percent_decode(input: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Resolve a Markdown image reference against the folder that contains the
+/// document. The reference is percent-decoded, any `?query`/`#fragment` is
+/// dropped, and absolute paths, drive letters, UNC roots and control
+/// characters are refused. `.`/`..` are normalized without ever climbing above
+/// the folder, and the canonical result must still sit inside it — so a
+/// symlink that points elsewhere is rejected too.
+pub(crate) fn resolve_existing_within(root: &Path, rel_path: &str) -> Result<PathBuf, AppError> {
+    let deny = || AppError::PathOutsideWorkspace(rel_path.to_string());
+    let raw = rel_path.trim();
+    let raw = raw.split(['#', '?']).next().unwrap_or("");
+    if raw.is_empty() {
+        return Err(AppError::InvalidPath("Empty relative path".into()));
+    }
+    let decoded = percent_decode(raw);
+    if decoded.chars().any(char::is_control) {
+        return Err(AppError::InvalidPath(format!(
+            "Unsupported control characters in path: {rel_path}"
+        )));
+    }
+    let normalized = decoded.replace('\\', "/");
+    // Absolute (`/x`), drive-letter (`C:x`, `C:/x`) and UNC (`//server`) roots.
+    if normalized.starts_with('/') || matches!(normalized.as_bytes().get(1), Some(b':')) {
+        return Err(deny());
+    }
+
+    let mut parts: Vec<&str> = Vec::new();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(deny());
+                }
+            }
+            name => parts.push(name),
+        }
+    }
+    if parts.is_empty() {
+        return Err(deny());
+    }
+
+    let canon_root = canonicalize_lenient(root);
+    let mut target = canon_root.clone();
+    for part in &parts {
+        target.push(part);
+    }
+    let target = canonicalize_lenient(&target);
+    if !target.starts_with(&canon_root) {
+        return Err(deny());
+    }
+    Ok(target)
+}
+
 impl AllowedPaths {
     pub fn grant(&mut self, path: &Path) -> Result<PathBuf, AppError> {
         if !path.exists() {
@@ -275,5 +357,53 @@ mod tests {
             path_key(Path::new("c:/notes/sub/a.md"))
         );
         assert_eq!(path_key(Path::new(r"F:\Notes")), path_key(Path::new("f:/notes/")));
+    }
+
+    #[test]
+    fn resolve_existing_within_accepts_relative_images() {
+        let dir = temp_dir();
+        write_file(&dir.join("assets").join("a.png"));
+        let resolved = resolve_existing_within(&dir, "./assets/a.png").unwrap();
+        assert!(resolved.ends_with(Path::new("assets").join("a.png")));
+        assert!(resolved.starts_with(std::fs::canonicalize(&dir).unwrap()));
+        // A detour through a sibling that stays inside the folder is fine.
+        assert!(resolve_existing_within(&dir, "assets/../assets/a.png").is_ok());
+        // Query strings and fragments are not part of the file name.
+        assert!(resolve_existing_within(&dir, "assets/a.png?raw=1#top").is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_existing_within_rejects_escapes() {
+        let dir = temp_dir();
+        write_file(&dir.join("assets").join("a.png"));
+        let absolute = dir.join("assets").join("a.png").to_string_lossy().into_owned();
+        let outside = dir
+            .parent()
+            .unwrap()
+            .join("noteva-escape-secret.png")
+            .to_string_lossy()
+            .into_owned();
+        for rel in [
+            "../secret.png",
+            "..\\secret.png",
+            "%2e%2e%2fsecret.png",
+            "%2E%2E%5Csecret.png",
+            "a/../../secret.png",
+            "/etc/passwd",
+            "C:\\Windows\\win.ini",
+            "//server/share/x.png",
+            "assets/a%00.png",
+            "",
+        ] {
+            assert!(
+                resolve_existing_within(&dir, rel).is_err(),
+                "should reject {rel}"
+            );
+        }
+        // Absolute forms of paths that really exist are refused as well.
+        assert!(resolve_existing_within(&dir, &absolute).is_err());
+        assert!(resolve_existing_within(&dir, &outside).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
