@@ -975,6 +975,36 @@ export function App() {
     };
   }, []);
 
+  // Single instance: when the user double-clicks another `.md` (or runs
+  // `noteva.exe <path>`) while Noteva is already open, the second process
+  // forwards its paths here — already granted in Rust — instead of spawning a
+  // duplicate window. Files open as new tabs (or activate an existing tab);
+  // folders switch the sidebar.
+  useEffect(() => {
+    if (!ipc.isDesktopRuntime) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<string[]>("app:open-paths", (event) => {
+          void (async () => {
+            for (const path of event.payload) {
+              await openPathRef.current(path);
+            }
+          })();
+        }),
+      )
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   // Flush dirty buffer on window blur.
   useEffect(() => {
     const onBlur = () => {

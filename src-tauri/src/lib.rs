@@ -8,7 +8,7 @@ mod storage;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 use crate::allowed::AllowedPaths;
 use crate::storage::db::AppDb;
@@ -22,9 +22,58 @@ pub struct AppState {
     pub pending_open_paths: Mutex<Vec<String>>,
 }
 
+/// Runs in the running instance when another Noteva process starts
+/// (Explorer double-click on `.md`, `noteva.exe <path>`, "Open with Noteva"):
+/// grant exactly the forwarded paths, raise the existing window, and hand the
+/// paths to the frontend as `app:open-paths` so they open as tabs. Never
+/// infers broader filesystem access than the second launch asked for.
+#[cfg(desktop)]
+fn handle_second_instance(app: &tauri::AppHandle, argv: Vec<String>, cwd: String) {
+    let mut opened = Vec::new();
+    let state = app.state::<AppState>();
+    if let Ok(mut allowed) = state.allowed.lock() {
+        for raw in argv.into_iter().skip(1) {
+            // Command-line flags are not files and are ignored.
+            if raw.starts_with('-') {
+                continue;
+            }
+            let candidate = PathBuf::from(&raw);
+            let resolved = if candidate.is_absolute() {
+                candidate
+            } else {
+                PathBuf::from(&cwd).join(candidate)
+            };
+            if !resolved.exists() {
+                continue;
+            }
+            if let Ok(canon) = allowed.grant(&resolved) {
+                opened.push(crate::security::display_root_path(&canon));
+            }
+        }
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    if !opened.is_empty() {
+        let _ = app.emit("app:open-paths", opened);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // Single instance must be registered before every other plugin: a second
+    // process forwards its argv to this one and exits instead of stacking up
+    // windows and racing on state.db / crash-recovery.
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(
+            handle_second_instance,
+        ));
+    }
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
