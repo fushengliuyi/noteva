@@ -29,6 +29,25 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      # Release notes are mandatory: a version without an itemized
+      # CHANGELOG.md section must never reach a published release. The same
+      # body becomes the updater manifest's `notes` field.
+      - name: Verify release notes
+        id: notes
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "Tag $GITHUB_REF_NAME 与 package.json 版本 $version 不一致" >&2
+            exit 1
+          fi
+          node scripts/release-notes.mjs check "$version"
+          {
+            echo "body<<NOTEVA_RELEASE_NOTES_EOF"
+            node scripts/release-notes.mjs extract "$version"
+            echo "NOTEVA_RELEASE_NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
@@ -49,10 +68,8 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "Noteva v__VERSION__"
-          releaseBody: |
-            安装包与自动更新清单由 GitHub Actions 构建并签名。
-            已安装 Noteva 的用户会在下次启动时自动收到这次更新。
-          generateReleaseNotes: true
+          releaseBody: ${{ steps.notes.outputs.body }}
+          generateReleaseNotes: false
           releaseDraft: false
           prerelease: false
           updaterJsonPreferNsis: true

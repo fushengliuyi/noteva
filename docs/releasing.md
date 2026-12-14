@@ -27,20 +27,41 @@ Get-Content "$env:USERPROFILE\.tauri\noteva.key" -Raw | gh secret set TAURI_SIGN
 
 ## 发布新版本
 
-1. 同步三处版本号：
+每个版本都必须带有逐条更新说明，唯一来源是仓库根目录的 [CHANGELOG.md](../CHANGELOG.md)。发布工作流在构建前校验，缺失时直接失败，不会产出安装包。
+
+1. 同步四处版本号：
    - `package.json` 的 `version`
    - `src-tauri/tauri.conf.json` 的 `version`
    - `src-tauri/Cargo.toml` 的 `version`
-2. 提交并推送 `main`。
-3. 打 tag 并推送（tag 必须与版本号一致）：
+   - `src-tauri/Cargo.lock` 中 `name = "noteva"` 条目的 `version`
+2. 更新 `CHANGELOG.md`：把 `## [Unreleased]` 下累积的条目移到新的 `## [x.y.z] - YYYY-MM-DD` 小节，并在顶部留下一个空的 Unreleased。条目按「新增 / 改进 / 修复 / 移除」分类，逐条写清用户能感知的变化（新增了什么、哪里变了、修好了什么问题），不要写版本号或笼统描述。
+3. 本地校验：
 
    ```powershell
-   git tag v0.2.0
-   git push origin v0.2.0
+   pnpm release:notes check
    ```
 
-4. `.github/workflows/release.yml` 会在 Windows runner 上构建 NSIS 安装包、签名并创建 Release，自动上传安装包、`.sig` 与 `latest.json`。工作流最后会把清单里的 GitHub API 资源链接改写为直链（`releases/download/...`），否则未登录的客户端下载会因 API 限流报 403。
-5. 旧版本用户下次启动时就会收到更新提示。
+   脚本默认读取 `package.json` 的版本号，确认 `CHANGELOG.md` 中存在对应小节且至少有一条条目。
+4. 提交并推送 `main`。
+5. 打 tag 并推送（tag 必须与版本号一致）：
+
+   ```powershell
+   git tag v0.2.10
+   git push origin v0.2.10
+   ```
+
+6. `.github/workflows/release.yml` 会在构建前再次执行校验，并把当前版本小节原样作为 GitHub Release 正文；同一正文会写入 `latest.json` 的 `notes`，应用内更新提示也会显示。随后工作流在 Windows runner 上构建 NSIS 安装包、签名并创建 Release，自动上传安装包、`.sig` 与 `latest.json`。工作流最后会把清单里的 GitHub API 资源链接改写为直链（`releases/download/...`），否则未登录的客户端下载会因 API 限流报 403。
+7. 旧版本用户下次启动时就会收到更新提示。
+
+需要记录的信息（缺一不可）：
+
+- 版本号与日期：与 `package.json` 一致，格式 `## [x.y.z] - YYYY-MM-DD`。
+- 用户可见的新增功能：入口在哪、能做什么。
+- 行为或界面变化：旧行为如何改变。
+- 修复：修好了什么、之前的表现。
+- 移除或破坏性变更：删掉了什么、升级需要注意什么。
+
+记录位置只有 `CHANGELOG.md`；GitHub Release 正文与应用内更新说明都由它自动生成，不要另建一份发布说明。
 
 v0.1.0 及更早的安装包不含 updater，无法自动升级；这些用户需要手动安装一次带有 updater 的版本，此后即可自动更新。
 
