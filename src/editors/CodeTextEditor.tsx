@@ -53,7 +53,7 @@ const codeTheme = EditorView.theme({
   "&": {
     height: "100%",
     backgroundColor: "transparent",
-    fontSize: "13.5px",
+    fontSize: "calc(13.5px * var(--editor-font-scale, 1))",
     color: "var(--text-primary)",
   },
   ".cm-scroller": {
@@ -88,7 +88,7 @@ const proseTextTheme = EditorView.theme({
   "&": {
     height: "100%",
     backgroundColor: "transparent",
-    fontSize: "15.5px",
+    fontSize: "calc(15.5px * var(--editor-font-scale, 1))",
     color: "var(--text-primary)",
   },
   ".cm-scroller": {
@@ -97,7 +97,7 @@ const proseTextTheme = EditorView.theme({
     padding: "36px 40px 100px",
   },
   ".cm-content": {
-    maxWidth: "780px",
+    maxWidth: "var(--editor-max-width, 780px)",
     margin: "0 auto",
     color: "var(--text-primary)",
   },

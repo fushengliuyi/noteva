@@ -30,6 +30,8 @@ const SHORTCUTS = [
   { keys: "Ctrl / Cmd + Shift + V", desc: "以纯文本粘贴（不解析 Markdown）" },
   { keys: "Ctrl / Cmd + /", desc: "切换 Markdown 源码检查视图" },
   { keys: "Ctrl / Cmd + \\", desc: "切换专注模式（隐藏左右边栏）" },
+  { keys: "Ctrl / Cmd + = / -", desc: "放大 / 缩小正文（仅正文排版，界面不变）" },
+  { keys: "Ctrl / Cmd + Alt + 0", desc: "重置正文字号为 100%" },
   { keys: "Enter", desc: "新建段落；位于末尾的代码块或表格时会自动跳出" },
   { keys: "Shift + Enter", desc: "段落内软换行（不拆分段落）" },
   { keys: "Ctrl / Cmd + Enter", desc: "从代码块或表格中跳出，在其下方新建段落" },

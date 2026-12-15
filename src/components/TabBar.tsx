@@ -45,6 +45,22 @@ export function TabBar({
 
   if (tabs.length === 0) return <div className="tab-bar-placeholder" />;
 
+  // Quiet top bar: a single open buffer needs no tab strip. Show just the
+  // document title and dirty dot; the full list returns with the second tab.
+  if (tabs.length === 1) {
+    const only = tabs[0];
+    return (
+      <div
+        className="tab-bar-single"
+        title={only.path ?? `${only.fileName}（未保存）`}
+      >
+        <TabIcon session={only} />
+        <span className="tab-title">{only.fileName}</span>
+        {only.isDirty && <span className="dirty-dot" title="未保存更改" />}
+      </div>
+    );
+  }
+
   return (
     <div className="tab-bar" role="tablist">
       {tabs.map((tab) => {

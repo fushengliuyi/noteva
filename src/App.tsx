@@ -35,6 +35,7 @@ import type {
   FileEncoding,
   FileEol,
   OutlineItem,
+  PageWidthMode,
   SessionSnapshot,
   ThemeMode,
 } from "./types/document";
@@ -48,10 +49,48 @@ const THEME_CYCLE: ThemeMode[] = ["paper", "mist", "night"];
 
 const PANEL_WIDTH_KEY = "noteva-panel-widths";
 const AUTO_CHECK_UPDATES_KEY = "noteva-auto-check-updates";
+const PAGE_WIDTH_KEY = "noteva-page-width";
+const EDITOR_ZOOM_KEY = "noteva-editor-zoom";
 const UPDATE_CHECK_DELAY_MS = 4000;
 const PANEL_DEFAULTS = { sidebar: 258, right: 276 };
 const PANEL_MIN = { sidebar: 200, right: 220 };
 const PANEL_MAX = { sidebar: 460, right: 520 };
+const PAGE_WIDTH_ORDER: PageWidthMode[] = ["standard", "wide", "full"];
+const PAGE_WIDTH_LABELS: Record<PageWidthMode, string> = {
+  standard: "标准",
+  wide: "宽幅",
+  full: "全宽",
+};
+const PAGE_WIDTH_CSS: Record<PageWidthMode, string> = {
+  standard: "780px",
+  wide: "980px",
+  full: "100%",
+};
+const EDITOR_ZOOM_MIN = 0.8;
+const EDITOR_ZOOM_MAX = 1.6;
+const EDITOR_ZOOM_STEP = 0.05;
+
+function loadPageWidth(): PageWidthMode {
+  try {
+    const raw = localStorage.getItem(PAGE_WIDTH_KEY);
+    return raw === "wide" || raw === "full" ? raw : "standard";
+  } catch {
+    return "standard";
+  }
+}
+
+function loadEditorZoom(): number {
+  try {
+    const stored = localStorage.getItem(EDITOR_ZOOM_KEY);
+    // Number(null) is 0, so guard the missing key before clamping.
+    if (stored === null) return 1;
+    const raw = Number(stored);
+    if (!Number.isFinite(raw)) return 1;
+    return clampWidth(raw, EDITOR_ZOOM_MIN, EDITOR_ZOOM_MAX);
+  } catch {
+    return 1;
+  }
+}
 
 function clampWidth(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
@@ -129,6 +168,8 @@ export function App() {
   const [rightPanel, setRightPanel] = useState<RightPanelTab>("none");
   const [focusMode, setFocusMode] = useState(false);
   const [typewriterMode, setTypewriterMode] = useState(false);
+  const [pageWidth, setPageWidth] = useState<PageWidthMode>(loadPageWidth);
+  const [editorZoom, setEditorZoom] = useState<number>(loadEditorZoom);
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("noteva-theme") as ThemeMode | null;
     return saved && THEME_CYCLE.includes(saved) ? saved : "paper";
@@ -351,6 +392,50 @@ export function App() {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("noteva-theme", theme);
   }, [theme]);
+
+  // Reading width and text zoom are CSS variables, so changing them re-flows
+  // the current editor without remounting TipTap/CodeMirror or losing the caret.
+  useEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty("--editor-max-width", PAGE_WIDTH_CSS[pageWidth]);
+    root.style.setProperty("--editor-font-scale", String(editorZoom));
+    try {
+      localStorage.setItem(PAGE_WIDTH_KEY, pageWidth);
+      localStorage.setItem(EDITOR_ZOOM_KEY, String(editorZoom));
+    } catch {
+      // Persistence is a convenience; ignore storage failures.
+    }
+  }, [pageWidth, editorZoom]);
+
+  const adjustEditorZoom = useCallback(
+    (delta: number) => {
+      const next =
+        Math.round(
+          Math.min(
+            EDITOR_ZOOM_MAX,
+            Math.max(EDITOR_ZOOM_MIN, editorZoom + delta),
+          ) * 100,
+        ) / 100;
+      if (next === editorZoom) return;
+      setEditorZoom(next);
+      showToast(`正文字号 ${Math.round(next * 100)}%`);
+    },
+    [editorZoom, showToast],
+  );
+
+  const resetEditorZoom = useCallback(() => {
+    setEditorZoom(1);
+    showToast("正文字号已重置为 100%");
+  }, [showToast]);
+
+  const cyclePageWidth = useCallback(() => {
+    const next =
+      PAGE_WIDTH_ORDER[
+        (PAGE_WIDTH_ORDER.indexOf(pageWidth) + 1) % PAGE_WIDTH_ORDER.length
+      ];
+    setPageWidth(next);
+    showToast(`页宽：${PAGE_WIDTH_LABELS[next]}`);
+  }, [pageWidth, showToast]);
 
   useEffect(() => {
     const name = activeSession?.fileName;
@@ -1207,6 +1292,23 @@ export function App() {
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const key = e.key.toLowerCase();
+      // Ctrl+=/- scale the reading text only; Ctrl+0 stays "plain paragraph",
+      // so the zoom reset lives on Ctrl+Alt+0 (also in the status menu).
+      if (key === "=" || key === "+") {
+        e.preventDefault();
+        adjustEditorZoom(EDITOR_ZOOM_STEP);
+        return;
+      }
+      if (key === "-" || key === "_") {
+        e.preventDefault();
+        adjustEditorZoom(-EDITOR_ZOOM_STEP);
+        return;
+      }
+      if (e.altKey && key === "0") {
+        e.preventDefault();
+        resetEditorZoom();
+        return;
+      }
       if (key === "s" && e.shiftKey) {
         e.preventDefault();
         const current = activeSessionRef.current;
@@ -1257,12 +1359,14 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    adjustEditorZoom,
     cycleTab,
     flushActiveSave,
     handleNewUntitled,
     handleOpenFileDialog,
     handleOpenFolderDialog,
     reopenClosedTab,
+    resetEditorZoom,
     saveAsSession,
     showToast,
   ]);
@@ -1844,6 +1948,8 @@ export function App() {
           theme={theme}
           focusMode={focusMode}
           typewriterMode={typewriterMode}
+          pageWidth={pageWidth}
+          editorZoom={editorZoom}
           toast={toast}
           rootLabel={activeLocationLabel}
           checkingUpdates={checkingUpdates}
@@ -1864,6 +1970,8 @@ export function App() {
           }
           onToggleFocusMode={() => setFocusMode((v) => !v)}
           onToggleTypewriterMode={() => setTypewriterMode((v) => !v)}
+          onCyclePageWidth={cyclePageWidth}
+          onResetEditorZoom={resetEditorZoom}
           onOpenShortcuts={() => setShortcutsOpen(true)}
           onCopyRichText={() => {
             const current = activeSession;

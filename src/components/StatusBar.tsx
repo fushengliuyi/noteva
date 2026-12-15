@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlignCenter,
+  ArrowLeftRight,
   ArrowUpCircle,
   Code2,
   Copy,
@@ -13,11 +14,13 @@ import {
   Printer,
   RefreshCw,
   Save,
+  Type,
 } from "lucide-react";
 import type {
   DocumentSession,
   FileEncoding,
   FileEol,
+  PageWidthMode,
   ThemeMode,
 } from "../types/document";
 
@@ -27,6 +30,8 @@ interface StatusBarProps {
   theme: ThemeMode;
   focusMode: boolean;
   typewriterMode: boolean;
+  pageWidth: PageWidthMode;
+  editorZoom: number;
   toast: string | null;
   rootLabel: string;
   checkingUpdates: boolean;
@@ -39,6 +44,8 @@ interface StatusBarProps {
   onCycleTheme: () => void;
   onToggleFocusMode: () => void;
   onToggleTypewriterMode: () => void;
+  onCyclePageWidth: () => void;
+  onResetEditorZoom: () => void;
   onOpenShortcuts: () => void;
   onCopyRichText: () => void;
   onExportHtml: () => void;
@@ -54,6 +61,12 @@ const THEME_LABELS: Record<ThemeMode, string> = {
   paper: "宣纸白",
   mist: "雾灰青",
   night: "深夜暗",
+};
+
+const PAGE_WIDTH_LABELS: Record<PageWidthMode, string> = {
+  standard: "标准",
+  wide: "宽幅",
+  full: "全宽",
 };
 
 const ENCODING_LABELS: Record<FileEncoding, string> = {
@@ -95,6 +108,8 @@ export function StatusBar({
   theme,
   focusMode,
   typewriterMode,
+  pageWidth,
+  editorZoom,
   toast,
   rootLabel,
   checkingUpdates,
@@ -107,6 +122,8 @@ export function StatusBar({
   onCycleTheme,
   onToggleFocusMode,
   onToggleTypewriterMode,
+  onCyclePageWidth,
+  onResetEditorZoom,
   onOpenShortcuts,
   onCopyRichText,
   onExportHtml,
@@ -288,6 +305,22 @@ export function StatusBar({
                   <div className="status-menu-divider" />
                 </>
               )}
+              <div className="status-menu-section">显示</div>
+              <button type="button" onClick={runAndClose(onCyclePageWidth)}>
+                <ArrowLeftRight size={13} />
+                <span>页宽</span>
+                <span className="status-menu-value">
+                  {PAGE_WIDTH_LABELS[pageWidth]}
+                </span>
+              </button>
+              <button type="button" onClick={runAndClose(onResetEditorZoom)}>
+                <Type size={13} />
+                <span>正文字号（点击重置）</span>
+                <span className="status-menu-value">
+                  {Math.round(editorZoom * 100)}%
+                </span>
+              </button>
+              <div className="status-menu-divider" />
               <div className="status-menu-section">界面</div>
               <button
                 type="button"
