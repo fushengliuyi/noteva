@@ -50,6 +50,7 @@ import {
   Link2,
   List,
   ListOrdered,
+  ListTree,
   Minus,
   OctagonAlert,
   Plus,
@@ -57,9 +58,11 @@ import {
   RemoveFormatting,
   Rows,
   Search,
+  Sigma,
   Strikethrough,
   Table as TableIcon,
   Trash2,
+  Workflow,
   X,
 } from "lucide-react";
 import {
@@ -91,6 +94,8 @@ import { alignTableColumnTransaction } from "./tableAlign";
 import { NotevaListItem } from "./extensions/NotevaListItem";
 import { ParagraphFocus } from "./extensions/ParagraphFocus";
 import { EmptyLineHint } from "./extensions/EmptyLineHint";
+import { MathBlock, MathInline } from "./extensions/MathNode";
+import { TocBlock } from "./extensions/TocBlock";
 
 interface MarkdownEditorProps {
   /** Absolute path of the document, used to place pasted images beside it. */
@@ -177,7 +182,7 @@ const ALIGN_VALUES = new Set(["left", "center", "right"]);
  * Parses `data-align` (set by markdownCodec from `<th align="...">`) and renders
  * the alignment back as an inline style so the toolbar and serializer agree.
  */
-const NotevaTableCell = TableCell.extend({
+export const NotevaTableCell = TableCell.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
@@ -203,7 +208,7 @@ const NotevaTableCell = TableCell.extend({
   },
 });
 
-const NotevaTableHeader = TableHeader.extend({
+export const NotevaTableHeader = TableHeader.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
@@ -233,7 +238,7 @@ const NotevaTableHeader = TableHeader.extend({
  * Image node that remembers the original relative Markdown path. The DOM `src`
  * may be an asset:// display URL, while `mdSrc` is what gets written back.
  */
-const MarkdownImage = Image.extend({
+export const MarkdownImage = Image.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
@@ -1145,6 +1150,9 @@ export function MarkdownEditor({
       FindHighlightExtension,
       ParagraphFocus,
       EmptyLineHint,
+      MathInline,
+      MathBlock,
+      TocBlock,
       Placeholder.configure({
         placeholder:
           "开始输入，或按 Ctrl+O / 拖入 .md 文件打开预览；键入 / 插入标题、表格、代码块...",
@@ -2136,6 +2144,57 @@ export function MarkdownEditor({
         keywords: "hr divider line 分割线",
         icon: Minus,
         run: wrap(() => editor.chain().focus().setHorizontalRule().run()),
+      },
+      {
+        id: "math",
+        label: "数学公式",
+        hint: "LaTeX",
+        keywords: "math latex formula equation 公式 数学 方程",
+        icon: Sigma,
+        run: wrap(() =>
+          editor
+            .chain()
+            .focus()
+            .insertContent({ type: "mathBlock", attrs: { latex: "" } })
+            .run(),
+        ),
+      },
+      {
+        id: "mermaid",
+        label: "Mermaid 图表",
+        hint: "Diagram",
+        keywords: "mermaid diagram flowchart chart 图表 流程图 时序图 甘特图",
+        icon: Workflow,
+        run: wrap(() =>
+          editor
+            .chain()
+            .focus()
+            .insertContent({
+              type: "codeBlock",
+              attrs: { language: "mermaid" },
+              content: [
+                {
+                  type: "text",
+                  text: "graph TD\n  A[开始] --> B[结束]",
+                },
+              ],
+            })
+            .run(),
+        ),
+      },
+      {
+        id: "toc",
+        label: "目录 [TOC]",
+        hint: "TOC",
+        keywords: "toc outline catalog contents 目录 大纲",
+        icon: ListTree,
+        run: wrap(() =>
+          editor
+            .chain()
+            .focus()
+            .insertContent({ type: "toc" })
+            .run(),
+        ),
       },
     ];
   }, [editor]);

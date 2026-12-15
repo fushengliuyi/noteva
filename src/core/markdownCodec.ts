@@ -32,6 +32,114 @@ const highlightExtension: TokenizerAndRendererExtension = {
 
 marked.use({ extensions: [highlightExtension] });
 
+function escapeAttribute(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function escapeHtmlText(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/** Index of the next `$` that is not escaped by an odd run of backslashes. */
+function findInlineMathStart(src: string): number | undefined {
+  for (let i = 0; i < src.length; i += 1) {
+    if (src[i] !== "$") continue;
+    let backslashes = 0;
+    for (let j = i - 1; j >= 0 && src[j] === "\\"; j -= 1) backslashes += 1;
+    if (backslashes % 2 === 0) return i;
+  }
+  return undefined;
+}
+
+// Inline LaTeX math `$...$`. Runs as a marked inline token so code spans and
+// escaped `\$` never turn into formulas, and rejects currency like `$100 和 $200`
+// (padding spaces, digit after the closing dollar, or an escaped inner `$`).
+const mathInlineExtension: TokenizerAndRendererExtension = {
+  name: "mathInline",
+  level: "inline",
+  start(src) {
+    return findInlineMathStart(src);
+  },
+  tokenizer(src) {
+    // `$$` is block-math syntax; never let its second `$` start inline math.
+    if (src.startsWith("$$")) return undefined;
+    const match = /^\$((?:\\.|[^$\\\n])+?)\$(?![\d$])/.exec(src);
+    if (!match) return undefined;
+    const latex = match[1];
+    if (/^\s|\s$/.test(latex)) return undefined;
+    return {
+      type: "mathInline",
+      raw: match[0],
+      text: latex,
+    };
+  },
+  renderer(token) {
+    const latex = token.text ?? "";
+    return `<span data-type="inline-math" data-latex="${escapeAttribute(latex)}">${escapeHtmlText(latex)}</span>`;
+  },
+};
+
+// Block LaTeX math `$$ … $$` occupying its own line(s). `start` only reacts to
+// a `$$` at the beginning of a line, so `text $$x$$ text` stays literal.
+const mathBlockExtension: TokenizerAndRendererExtension = {
+  name: "mathBlock",
+  level: "block",
+  start(src) {
+    const match = /\n[ \t]*\$\$/.exec(src);
+    return match ? match.index + 1 : undefined;
+  },
+  tokenizer(src) {
+    const match = /^[ \t]*\$\$([\s\S]*?)\$\$[ \t]*(?:\n+|$)/.exec(src);
+    if (!match) return undefined;
+    const latex = match[1]
+      .replace(/^[ \t]*\r?\n/, "")
+      .replace(/\r?\n[ \t]*$/, "");
+    return {
+      type: "mathBlock",
+      raw: match[0],
+      text: latex,
+    };
+  },
+  renderer(token) {
+    const latex = token.text ?? "";
+    return `<div data-type="block-math" data-latex="${escapeAttribute(latex)}">${escapeHtmlText(latex)}</div>\n`;
+  },
+};
+
+// A standalone `[TOC]` line becomes the read-only table-of-contents block.
+const tocExtension: TokenizerAndRendererExtension = {
+  name: "toc",
+  level: "block",
+  start(src) {
+    const match = /\n[ \t]*\[TOC\][ \t]*(?=\n|$)/i.exec(src);
+    return match ? match.index + 1 : undefined;
+  },
+  tokenizer(src) {
+    const match = /^[ \t]*\[TOC\][ \t]*(?:\n+|$)/i.exec(src);
+    if (!match) return undefined;
+    return { type: "toc", raw: match[0] };
+  },
+  renderer() {
+    return '<div data-type="toc"></div>\n';
+  },
+};
+
+marked.use({
+  extensions: [
+    highlightExtension,
+    mathInlineExtension,
+    mathBlockExtension,
+    tocExtension,
+  ],
+});
+
 const CALLOUT_MARKER_RE = /^\s*\[!([A-Za-z]+)\]([+-])?/;
 const CALLOUT_MARKER_TYPES = new Set([
   "info",
@@ -284,6 +392,9 @@ function serializeInline(nodes?: JSONContent[]): string {
       if (child.type === "image") {
         return serializeImage(String(child.attrs?.alt ?? ""), child.attrs);
       }
+      if (child.type === "mathInline") {
+        return `$${String(child.attrs?.latex ?? "")}$`;
+      }
       return serializeInline(child.content);
     })
     .join("");
@@ -366,9 +477,21 @@ function serializeBlock(node: JSONContent, listDepth = 0): string {
     case "horizontalRule": {
       return "---";
     }
+    case "mathBlock": {
+      const latex = String(node.attrs?.latex ?? "");
+      return `$$\n${latex}\n$$`;
+    }
+    case "toc": {
+      return "[TOC]";
+    }
     case "codeBlock": {
       const lang = String(node.attrs?.language ?? "").trim();
-      const code = (node.content ?? []).map((n) => n.text ?? "").join("");
+      const raw = (node.content ?? []).map((n) => n.text ?? "").join("");
+      // marked wraps fenced code as `<pre><code>…\n</code></pre>`, and TipTap
+      // keeps that trailing newline in the node. Drop exactly one so a saved
+      // file doesn't gain a blank line on every round trip, while intentional
+      // trailing blank lines still survive.
+      const code = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
       const fence = code.includes("```") ? "````" : "```";
       return `${fence}${lang}\n${code}\n${fence}`;
     }

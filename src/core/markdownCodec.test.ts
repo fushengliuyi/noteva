@@ -558,4 +558,126 @@ describe("markdownCodec images", () => {
 
     expect(md).toBe("![示意图](assets/img-1.png)\n");
   });
+
+  it("parses inline math and keeps currency text literal", () => {
+    const html = markdownToHtml("质能方程 $E = mc^2$ 与 $a^2 + b^2 = c^2$。");
+    expect(html).toContain('data-type="inline-math"');
+    expect(html).toContain('data-latex="E = mc^2"');
+    expect(html).toContain('data-latex="a^2 + b^2 = c^2"');
+  });
+
+  it("parses single-line and multi-line block math", () => {
+    const single = markdownToHtml("$$x^2 + y^2$$\n");
+    expect(single).toContain('data-type="block-math"');
+    expect(single).toContain('data-latex="x^2 + y^2"');
+    expect(single).not.toContain("inline-math");
+
+    const multi = markdownToHtml(
+      "$$\n\\sum_{i=1}^{n} x_i = \\frac{n(n+1)}{2}\n$$\n",
+    );
+    expect(multi).toContain('data-type="block-math"');
+    expect(multi).toContain(
+      'data-latex="\\sum_{i=1}^{n} x_i = \\frac{n(n+1)}{2}"',
+    );
+  });
+
+  it("does not treat currency, escaped dollars, or mid-line $$ as math", () => {
+    const cases = [
+      "价格 $100 和 $200 保持原样。",
+      "$5 and $10",
+      "$5,$10",
+      "\\$100 和 \\$200",
+      "text $$x$$ mid",
+    ];
+    for (const md of cases) {
+      const html = markdownToHtml(md);
+      expect(html, md).not.toContain("inline-math");
+      expect(html, md).not.toContain("block-math");
+    }
+    expect(markdownToHtml("价格 $100 和 $200 保持原样。")).toContain(
+      "$100 和 $200",
+    );
+    expect(markdownToHtml("text $$x$$ mid")).toContain("$$x$$");
+    expect(markdownToHtml("\\$100 和 \\$200")).toContain("$100 和 $200");
+  });
+
+  it("leaves dollars inside code spans and code fences untouched", () => {
+    const inline = markdownToHtml("用 `$x$` 表示变量");
+    expect(inline).not.toContain("inline-math");
+    expect(inline).toContain("<code>$x$</code>");
+
+    const fenced = markdownToHtml(
+      ["```bash", 'echo "$HOME" $$x$$ "[TOC]"', "```", ""].join("\n"),
+    );
+    expect(fenced).not.toContain("inline-math");
+    expect(fenced).not.toContain("block-math");
+    expect(fenced).not.toContain('data-type="toc"');
+    expect(fenced).toContain("$HOME");
+    expect(fenced).toContain("$$x$$");
+    expect(fenced).toContain("[TOC]");
+  });
+
+  it("parses a standalone [TOC] line as a TOC block only", () => {
+    expect(markdownToHtml("# 标题\n\n[TOC]\n\n正文")).toContain(
+      '<div data-type="toc">',
+    );
+    expect(markdownToHtml("[toc]\n")).toContain('data-type="toc"');
+    // Inline mentions and non-standalone lines stay ordinary text.
+    const inline = markdownToHtml("请看 [TOC] 说明");
+    expect(inline).not.toContain('data-type="toc"');
+    const trailing = markdownToHtml("[TOC] 后面还有文字");
+    expect(trailing).not.toContain('data-type="toc"');
+  });
+
+  it("serializes inline math, block math, and TOC deterministically", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "质能 " },
+            { type: "mathInline", attrs: { latex: "E = mc^2" } },
+            { type: "text", text: " 完成" },
+          ],
+        },
+        { type: "mathBlock", attrs: { latex: "\\sum_{i=1}^{n} x_i" } },
+        { type: "toc" },
+      ],
+    });
+    expect(md).toBe(
+      "质能 $E = mc^2$ 完成\n\n$$\n\\sum_{i=1}^{n} x_i\n$$\n\n[TOC]\n",
+    );
+  });
+
+  it("round-trips mermaid fences and strips one parser-added trailing newline", () => {
+    const mermaidMd = "```mermaid\ngraph TD\n  A --> B\n```\n";
+    expect(markdownToHtml(mermaidMd)).toContain('class="language-mermaid"');
+    expect(
+      tiptapJsonToMarkdown({
+        type: "doc",
+        content: [
+          {
+            type: "codeBlock",
+            attrs: { language: "mermaid" },
+            content: [{ type: "text", text: "graph TD\n  A --> B\n" }],
+          },
+        ],
+      }),
+    ).toBe(mermaidMd);
+
+    // An intentional trailing blank line survives.
+    expect(
+      tiptapJsonToMarkdown({
+        type: "doc",
+        content: [
+          {
+            type: "codeBlock",
+            attrs: { language: "sql" },
+            content: [{ type: "text", text: "SELECT 1;\n\n" }],
+          },
+        ],
+      }),
+    ).toBe("```sql\nSELECT 1;\n\n```\n");
+  });
 });

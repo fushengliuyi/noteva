@@ -38,4 +38,5 @@ export const CODE_LANGUAGES: Array<{ value: string; label: string }> = [
   { value: "xml", label: "HTML/XML" },
   { value: "css", label: "CSS" },
   { value: "markdown", label: "Markdown" },
+  { value: "mermaid", label: "Mermaid" },
 ];

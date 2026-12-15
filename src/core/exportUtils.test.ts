@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { DocumentSession } from "../types/document";
-import { buildStandaloneHtml, inlineLocalImages } from "./exportUtils";
+import {
+  buildStandaloneHtml,
+  expandTocHtml,
+  inlineLocalImages,
+  renderMathInHtml,
+} from "./exportUtils";
+import { markdownToHtml } from "./markdownCodec";
 
 function session(content: string, path: string | null = null): DocumentSession {
   return {
@@ -84,5 +90,56 @@ describe("inlineLocalImages", () => {
       ["C:/docs/note.md", "./assets/%E5%9B%BE%20%E7%89%87.png"],
     ]);
     expect(out).toContain("./assets/%E5%9B%BE%20%E7%89%87.png");
+  });
+});
+
+describe("expandTocHtml", () => {
+  it("replaces [TOC] with an anchor list pointing at heading ids", () => {
+    const html = expandTocHtml(
+      markdownToHtml("# 指南\n\n## 安装\n\n[TOC]\n\n正文"),
+    );
+    expect(html).toContain('<nav class="toc">');
+    expect(html).toContain('href="#noteva-sec-1"');
+    expect(html).toContain('href="#noteva-sec-2"');
+    expect(html).toContain(">指南</a>");
+    expect(html).toContain(">安装</a>");
+    expect(html).not.toContain('data-type="toc"');
+  });
+
+  it("shows an empty hint when the document has no headings", () => {
+    const html = expandTocHtml(markdownToHtml("[TOC]\n\n正文"));
+    expect(html).toContain("暂无标题");
+    expect(html).not.toContain('data-type="toc"');
+  });
+
+  it("is applied by buildStandaloneHtml and styled in the export", () => {
+    const out = buildStandaloneHtml(session("# 标题\n\n[TOC]\n"));
+    expect(out).toContain('<nav class="toc">');
+    expect(out).toContain('href="#noteva-sec-1"');
+    expect(out).toContain("nav.toc");
+  });
+});
+
+describe("renderMathInHtml", () => {
+  it("renders inline and block math as self-contained MathML", async () => {
+    const out = await renderMathInHtml(
+      markdownToHtml("质能 $E = mc^2$。\n\n$$\n\\frac{1}{2}\n$$"),
+    );
+    expect(out).toContain('class="math-inline"');
+    expect(out).toContain('class="math-block"');
+    expect(out).toContain("<math");
+    expect(out).not.toContain('data-type="inline-math"');
+    expect(out).not.toContain('data-type="block-math"');
+  });
+
+  it("leaves documents without math untouched", async () => {
+    const html = markdownToHtml("普通文本 $100");
+    await expect(renderMathInHtml(html)).resolves.toBe(html);
+  });
+
+  it("degrades invalid LaTeX without throwing", async () => {
+    const out = await renderMathInHtml(markdownToHtml("$\\frac{1}{$"));
+    expect(out).toContain("math-inline");
+    expect(out).toContain("katex");
   });
 });

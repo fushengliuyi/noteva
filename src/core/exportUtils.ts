@@ -10,10 +10,111 @@ function escapeHtml(text: string): string {
     .replace(/>/g, "&gt;");
 }
 
+/**
+ * Expand every `[TOC]` placeholder into an anchor list of the document's
+ * headings. Headings receive stable `noteva-sec-N` ids so the links work in a
+ * standalone file.
+ */
+export function expandTocHtml(html: string): string {
+  if (!html.includes('data-type="toc"')) return html;
+  const doc = new DOMParser().parseFromString(
+    `<body>${html}</body>`,
+    "text/html",
+  );
+  const tocNodes = Array.from(doc.querySelectorAll('[data-type="toc"]'));
+  if (tocNodes.length === 0) return html;
+
+  const headings = Array.from(doc.querySelectorAll("h1, h2, h3, h4, h5, h6"));
+  const entries = headings
+    .map((heading, index) => {
+      const id = heading.id || `noteva-sec-${index + 1}`;
+      heading.id = id;
+      return {
+        id,
+        level: Number(heading.tagName.slice(1)),
+        text: (heading.textContent ?? "").trim(),
+      };
+    })
+    .filter((entry) => entry.text.length > 0);
+  const minLevel = entries.reduce(
+    (min, entry) => Math.min(min, entry.level),
+    6,
+  );
+
+  const nav = doc.createElement("nav");
+  nav.className = "toc";
+  if (entries.length === 0) {
+    const empty = doc.createElement("p");
+    empty.className = "toc-empty";
+    empty.textContent = "暂无标题";
+    nav.appendChild(empty);
+  } else {
+    const list = doc.createElement("ul");
+    list.className = "toc-list";
+    entries.forEach((entry) => {
+      const item = doc.createElement("li");
+      item.className = `toc-item toc-level-${entry.level}`;
+      item.style.marginLeft = `${Math.max(0, entry.level - minLevel) * 1.2}em`;
+      const link = doc.createElement("a");
+      link.setAttribute("href", `#${entry.id}`);
+      link.textContent = entry.text;
+      item.appendChild(link);
+      list.appendChild(item);
+    });
+    nav.appendChild(list);
+  }
+  tocNodes.forEach((node) => node.replaceWith(nav.cloneNode(true)));
+  return doc.body.innerHTML;
+}
+
+/**
+ * Render math placeholders to self-contained MathML via a lazily imported
+ * KaTeX. Documents without math never load the KaTeX chunk.
+ */
+export async function renderMathInHtml(html: string): Promise<string> {
+  if (
+    !html.includes('data-type="inline-math"') &&
+    !html.includes('data-type="block-math"')
+  ) {
+    return html;
+  }
+  const doc = new DOMParser().parseFromString(
+    `<body>${html}</body>`,
+    "text/html",
+  );
+  const mathNodes = Array.from(
+    doc.querySelectorAll('[data-type="inline-math"], [data-type="block-math"]'),
+  );
+  if (mathNodes.length === 0) return html;
+  const mod = await import("katex");
+  const katex = (mod.default ?? mod) as typeof import("katex");
+  mathNodes.forEach((el) => {
+    const displayMode = el.getAttribute("data-type") === "block-math";
+    const latex = el.getAttribute("data-latex") ?? el.textContent ?? "";
+    let rendered: string;
+    try {
+      rendered = katex.renderToString(latex, {
+        displayMode,
+        output: "mathml",
+        throwOnError: false,
+        strict: "ignore",
+        trust: false,
+      });
+    } catch {
+      rendered = escapeHtml(latex);
+    }
+    const wrapper = doc.createElement(displayMode ? "div" : "span");
+    wrapper.className = displayMode ? "math-block" : "math-inline";
+    wrapper.innerHTML = rendered;
+    el.replaceWith(wrapper);
+  });
+  return doc.body.innerHTML;
+}
+
 function buildRenderedBodyHtml(session: DocumentSession): string {
   if (session.editorKind === "md") {
     const { body } = extractFrontmatter(session.content);
-    return markdownToHtml(body);
+    return expandTocHtml(markdownToHtml(body));
   }
   return `<pre><code>${escapeHtml(session.content)}</code></pre>`;
 }
@@ -186,6 +287,23 @@ function composeStandaloneHtml(title: string, bodyHtml: string): string {
     }
     img { max-width: 100%; border-radius: 6px; }
     mark { background: #fef08a; padding: 0 3px; border-radius: 3px; }
+    /* Table of contents expanded from [TOC]. */
+    nav.toc {
+      margin: 16px 0;
+      padding: 12px 16px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      background: #f8fafc;
+    }
+    nav.toc .toc-list { list-style: none; margin: 0; padding: 0; }
+    nav.toc .toc-item { margin: 4px 0; }
+    nav.toc a { color: #1f1e1b; text-decoration: none; }
+    nav.toc a:hover { text-decoration: underline; }
+    nav.toc .toc-empty { margin: 0; color: #64748b; }
+    /* Math is exported as native MathML, so no web fonts are required. */
+    .math-block { margin: 14px 0; text-align: center; overflow-x: auto; }
+    .math-inline { display: inline-block; vertical-align: middle; }
+    .katex-error { color: #b91c1c; }
   </style>
 </head>
 <body>
@@ -221,7 +339,7 @@ export async function exportStandaloneHtml(
   session: DocumentSession,
   readImageData?: (docPath: string, relPath: string) => Promise<string>,
 ): Promise<void> {
-  let bodyHtml = buildRenderedBodyHtml(session);
+  let bodyHtml = await renderMathInHtml(buildRenderedBodyHtml(session));
   if (session.path && session.editorKind === "md" && readImageData) {
     bodyHtml = await inlineLocalImages(bodyHtml, session.path, readImageData);
   }
@@ -232,7 +350,7 @@ export async function exportStandaloneHtml(
  * Copy Markdown/document as styled rich text (HTML + plain text) for seamless pasting into Feishu, WeChat, or Email.
  */
 export async function copyAsRichText(session: DocumentSession): Promise<void> {
-  const html = buildRenderedBodyHtml(session);
+  const html = await renderMathInHtml(buildRenderedBodyHtml(session));
   const plain = session.content;
   if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
     const item = new ClipboardItem({
