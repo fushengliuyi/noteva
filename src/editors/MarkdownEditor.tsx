@@ -67,7 +67,12 @@ import {
   tiptapJsonToMarkdown,
 } from "../core/markdownCodec";
 import { looksLikeMarkdown } from "../core/markdownPaste";
-import { findRangesInSpans } from "../core/find";
+import {
+  compileFindRegex,
+  expandRegexReplacement,
+  findRegexRangesInSpans,
+  findRangesInSpans,
+} from "../core/find";
 import type { FindSpan } from "../core/find";
 import { outdentWidth } from "../core/codeIndent";
 import { planSiblingMove } from "../core/blockMove";
@@ -233,6 +238,29 @@ const MarkdownImage = Image.extend({
           return value ? { "data-md-src": value } : {};
         },
       },
+      width: {
+        default: null,
+        // Custom widths come from `<img width="50%">` written by the serializer.
+        parseHTML: (element: HTMLElement) => {
+          const raw = (
+            element.getAttribute("data-width") ??
+            element.getAttribute("width") ??
+            ""
+          ).trim();
+          const match = raw.match(/^(\d{1,3})%$/);
+          if (!match) return null;
+          const value = Number(match[1]);
+          if (value <= 0 || value > 100) return null;
+          // 100% is the default: treat it as "no custom width" so saving keeps
+          // the compact `![alt](src)` form.
+          return value === 100 ? null : `${value}%`;
+        },
+        renderHTML: (attributes: Record<string, unknown>) => {
+          const value = String(attributes.width ?? "").trim();
+          if (!/^(\d{1,3})%$/.test(value)) return {};
+          return { "data-width": value, style: `width: ${value};` };
+        },
+      },
     };
   },
 });
@@ -240,6 +268,8 @@ const MarkdownImage = Image.extend({
 interface FindRange {
   from: number;
   to: number;
+  /** Regex captures (index 0 is the whole match) for `$n` replacements. */
+  groups?: string[];
 }
 
 interface FindDecorationMeta {
@@ -556,11 +586,28 @@ export function MarkdownEditor({
   } | null>(null);
   /** Range of the block being dragged by its handle (before-coordinates). */
   const blockDragRef = useRef<{ from: number; to: number } | null>(null);
+  /** Selected image: width bar anchored below it, and the full-screen viewer. */
+  const [imageBar, setImageBar] = useState<{
+    pos: number;
+    top: number;
+    left: number;
+    width: string | null;
+    src: string;
+    alt: string;
+  } | null>(null);
+  const [imageViewer, setImageViewer] = useState<{
+    src: string;
+    alt: string;
+    zoom: number;
+  } | null>(null);
+  const lightboxRef = useRef<HTMLDivElement | null>(null);
   const [recentSlash, setRecentSlash] = useState<string[]>(loadRecentSlash);
   const [findOpen, setFindOpen] = useState(false);
   const [findReplaceOpen, setFindReplaceOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findRegex, setFindRegex] = useState(false);
+  const [findRegexError, setFindRegexError] = useState(false);
   const [replaceText, setReplaceText] = useState("");
   const [findIndex, setFindIndex] = useState(0);
   const [findTotal, setFindTotal] = useState(0);
@@ -573,12 +620,14 @@ export function MarkdownEditor({
     open: false,
     query: "",
     caseSensitive: false,
+    regex: false,
     index: 0,
   });
   findUiRef.current = {
     open: findOpen,
     query: findQuery,
     caseSensitive: findCaseSensitive,
+    regex: findRegex,
     index: findIndex,
   };
 
@@ -654,14 +703,60 @@ export function MarkdownEditor({
     setInTable(instance.isActive("table"));
   };
 
+  /** Show the image width bar whenever a whole image node is selected. */
+  const syncImageBar = (instance: NonNullable<ReturnType<typeof useEditor>>) => {
+    const { selection } = instance.state;
+    if (
+      !instance.isEditable ||
+      !(selection instanceof NodeSelection) ||
+      selection.node.type.name !== "image"
+    ) {
+      setImageBar((prev) => (prev ? null : prev));
+      return;
+    }
+    const node = selection.node;
+    try {
+      const dom = instance.view.nodeDOM(selection.from);
+      const rect = dom instanceof HTMLElement ? dom.getBoundingClientRect() : null;
+      const coords = instance.view.coordsAtPos(selection.from);
+      const top = Math.min(
+        (rect?.bottom ?? coords.bottom) + 8,
+        window.innerHeight - 54,
+      );
+      const left = Math.max(
+        12,
+        Math.min(rect?.left ?? coords.left, window.innerWidth - 320),
+      );
+      setImageBar({
+        pos: selection.from,
+        top,
+        left,
+        width: (node.attrs.width as string | null) ?? null,
+        src: String(node.attrs.src ?? ""),
+        alt: String(node.attrs.alt ?? ""),
+      });
+    } catch {
+      setImageBar(null);
+    }
+  };
+
   /** All non-overlapping matches of `query` inside the current document. */
   const collectFindMatches = (
     instance: EditorInstance,
     query: string,
     caseSensitive: boolean,
+    regex = false,
   ): FindRange[] => {
     const matches: FindRange[] = [];
-    if (!query) return matches;
+    if (!query) {
+      setFindRegexError(false);
+      return matches;
+    }
+    if (regex && !compileFindRegex(query, caseSensitive)) {
+      setFindRegexError(true);
+      return matches;
+    }
+    setFindRegexError(false);
     instance.state.doc.descendants((node, pos) => {
       if (!node.isTextblock) return true;
       // Gather the block's inline text nodes in order: marks (bold, italic,
@@ -673,7 +768,11 @@ export function MarkdownEditor({
           spans.push({ text: child.text, docFrom: pos + 1 + offset });
         }
       });
-      matches.push(...findRangesInSpans(spans, query, caseSensitive));
+      matches.push(
+        ...(regex
+          ? findRegexRangesInSpans(spans, query, caseSensitive)
+          : findRangesInSpans(spans, query, caseSensitive)),
+      );
       return false; // the whole textblock is covered; skip its inline children
     });
     return matches;
@@ -706,8 +805,8 @@ export function MarkdownEditor({
 
   /** Recompute highlights for the current query, clamping the active index. */
   const refreshFind = (instance: EditorInstance, scrollActive: boolean) => {
-    const { query, caseSensitive, index } = findUiRef.current;
-    const matches = collectFindMatches(instance, query, caseSensitive);
+    const { query, caseSensitive, regex, index } = findUiRef.current;
+    const matches = collectFindMatches(instance, query, caseSensitive, regex);
     const total = matches.length;
     const active = total === 0 ? 0 : Math.min(index, total - 1);
     applyFindDecorations(instance, matches, active, scrollActive);
@@ -715,10 +814,15 @@ export function MarkdownEditor({
     setFindIndex(active);
   };
 
-  const runFind = (query: string, caseSensitive: boolean, target = 0) => {
+  const runFind = (
+    query: string,
+    caseSensitive: boolean,
+    regex: boolean,
+    target = 0,
+  ) => {
     const instance = editorRef.current;
     if (!instance) return;
-    const matches = collectFindMatches(instance, query, caseSensitive);
+    const matches = collectFindMatches(instance, query, caseSensitive, regex);
     const total = matches.length;
     if (total === 0) {
       applyFindDecorations(instance, [], 0, false);
@@ -736,8 +840,8 @@ export function MarkdownEditor({
   const stepFind = (delta: number) => {
     const instance = editorRef.current;
     if (!instance) return;
-    const { query, caseSensitive, index } = findUiRef.current;
-    const matches = collectFindMatches(instance, query, caseSensitive);
+    const { query, caseSensitive, regex, index } = findUiRef.current;
+    const matches = collectFindMatches(instance, query, caseSensitive, regex);
     const total = matches.length;
     if (total === 0) {
       applyFindDecorations(instance, [], 0, false);
@@ -758,14 +862,17 @@ export function MarkdownEditor({
   const replaceCurrentMatch = () => {
     const instance = editorRef.current;
     if (!instance || readOnly) return;
-    const { query, caseSensitive, index } = findUiRef.current;
-    const matches = collectFindMatches(instance, query, caseSensitive);
+    const { query, caseSensitive, regex, index } = findUiRef.current;
+    const matches = collectFindMatches(instance, query, caseSensitive, regex);
     if (matches.length === 0) return;
     const active = Math.min(index, matches.length - 1);
+    const replacement = regex
+      ? expandRegexReplacement(matches[active].groups ?? [], replaceText)
+      : replaceText;
     const { tr } = instance.state;
-    tr.insertText(replaceText, matches[active].from, matches[active].to);
+    tr.insertText(replacement, matches[active].from, matches[active].to);
     instance.view.dispatch(tr);
-    const remaining = collectFindMatches(instance, query, caseSensitive);
+    const remaining = collectFindMatches(instance, query, caseSensitive, regex);
     const next =
       remaining.length === 0 ? 0 : Math.min(active, remaining.length - 1);
     applyFindDecorations(instance, remaining, next, remaining.length > 0);
@@ -777,16 +884,19 @@ export function MarkdownEditor({
   const replaceAllMatches = () => {
     const instance = editorRef.current;
     if (!instance || readOnly) return;
-    const { query, caseSensitive } = findUiRef.current;
-    const matches = collectFindMatches(instance, query, caseSensitive);
+    const { query, caseSensitive, regex } = findUiRef.current;
+    const matches = collectFindMatches(instance, query, caseSensitive, regex);
     if (matches.length === 0) return;
     const { tr } = instance.state;
     // Walk backwards so earlier ranges stay valid as later text changes.
     for (let i = matches.length - 1; i >= 0; i--) {
-      tr.insertText(replaceText, matches[i].from, matches[i].to);
+      const replacement = regex
+        ? expandRegexReplacement(matches[i].groups ?? [], replaceText)
+        : replaceText;
+      tr.insertText(replacement, matches[i].from, matches[i].to);
     }
     instance.view.dispatch(tr);
-    const remaining = collectFindMatches(instance, query, caseSensitive);
+    const remaining = collectFindMatches(instance, query, caseSensitive, regex);
     applyFindDecorations(instance, remaining, 0, remaining.length > 0);
     setFindTotal(remaining.length);
     setFindIndex(0);
@@ -809,7 +919,7 @@ export function MarkdownEditor({
     if (withReplace) setFindReplaceOpen(true);
     if (prefill !== null) {
       setFindQuery(prefill);
-      runFind(prefill, findUiRef.current.caseSensitive, 0);
+      runFind(prefill, findUiRef.current.caseSensitive, findUiRef.current.regex, 0);
     }
     // Ctrl+H with a query goes straight to the replace field; with an empty
     // query (or plain Ctrl+F) focus stays in the query field.
@@ -967,6 +1077,22 @@ export function MarkdownEditor({
         spellcheck: "false",
       },
       handleDOMEvents: {
+        // Double-clicking an image opens the lightbox.
+        dblclick: (view, event) => {
+          const target =
+            event.target instanceof HTMLElement ? event.target : null;
+          const img = target?.closest("img");
+          if (!img || !view.dom.contains(img)) return false;
+          const src = img.getAttribute("src") ?? "";
+          if (!src) return false;
+          event.preventDefault();
+          setImageViewer({
+            src,
+            alt: img.getAttribute("alt") ?? "",
+            zoom: 1,
+          });
+          return true;
+        },
         compositionstart: () => {
           isComposingRef.current = true;
           return false;
@@ -1283,10 +1409,21 @@ export function MarkdownEditor({
     },
     onSelectionUpdate: ({ editor: instance }) => {
       syncBlockContext(instance);
+      syncImageBar(instance);
       setLinkInputOpen(false);
 
       const { selection } = instance.state;
       if (selection.empty || !instance.isEditable) {
+        setBubbleState((prev) =>
+          prev.visible ? { ...prev, visible: false } : prev,
+        );
+        return;
+      }
+      // A selected image gets its own width bar instead of the text toolbar.
+      if (
+        selection instanceof NodeSelection &&
+        selection.node.type.name === "image"
+      ) {
         setBubbleState((prev) =>
           prev.visible ? { ...prev, visible: false } : prev,
         );
@@ -1323,6 +1460,7 @@ export function MarkdownEditor({
     },
     onUpdate: ({ editor: instance }) => {
       syncBlockContext(instance);
+      syncImageBar(instance);
       if (isComposingRef.current) return;
       // Keep find highlights aligned with edits while the find bar is open.
       if (findUiRef.current.open) {
@@ -1440,6 +1578,51 @@ export function MarkdownEditor({
     wrap.addEventListener("scroll", hide, { passive: true });
     return () => wrap.removeEventListener("scroll", hide);
   }, []);
+
+  // Lightbox: wheel zooms without scrolling the page, Esc closes, +/- zoom.
+  useEffect(() => {
+    if (!imageViewer) return;
+    const el = lightboxRef.current;
+    const bump = (delta: number) => {
+      setImageViewer((prev) =>
+        prev
+          ? {
+              ...prev,
+              zoom: Math.min(
+                4,
+                Math.max(0.4, Math.round((prev.zoom + delta) * 100) / 100),
+              ),
+            }
+          : prev,
+      );
+    };
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      bump(e.deltaY < 0 ? 0.1 : -0.1);
+    };
+    el?.addEventListener("wheel", onWheel, { passive: false });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setImageViewer(null);
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        bump(0.2);
+      } else if (e.key === "-") {
+        e.preventDefault();
+        bump(-0.2);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      el?.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keydown", onKey, true);
+    };
+    // Re-attach only when the viewer opens/closes or the image changes; the
+    // zoom button handlers already use functional updates.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imageViewer?.src]);
 
   // A block handle belongs to text that was just edited; drop it on any update.
   useEffect(() => {
@@ -2164,6 +2347,33 @@ export function MarkdownEditor({
     setBlockDropLine(null);
   };
 
+  /** Width 100% clears the attribute, so default images stay plain Markdown. */
+  const setImageWidth = (width: string | null) => {
+    const instance = editorRef.current;
+    if (!instance || !imageBar) return;
+    const node = instance.state.doc.nodeAt(imageBar.pos);
+    if (!node || node.type.name !== "image") return;
+    const { tr } = instance.state;
+    tr.setNodeMarkup(imageBar.pos, undefined, { ...node.attrs, width });
+    instance.view.dispatch(tr);
+    setImageBar((prev) => (prev ? { ...prev, width } : prev));
+  };
+
+  const copyViewerImage = async () => {
+    if (!imageViewer) return;
+    try {
+      const response = await fetch(imageViewer.src);
+      const blob = await response.blob();
+      const type = blob.type || "image/png";
+      if (typeof ClipboardItem === "undefined") return;
+      await navigator.clipboard.write([new ClipboardItem({ [type]: blob })]);
+    } catch {
+      // Clipboard image writes need a secure context and permission; ignore.
+    } finally {
+      setImageViewer(null);
+    }
+  };
+
   if (!editor) return null;
 
   return (
@@ -2198,7 +2408,7 @@ export function MarkdownEditor({
               spellCheck={false}
               onChange={(e) => {
                 setFindQuery(e.target.value);
-                runFind(e.target.value, findCaseSensitive, 0);
+                runFind(e.target.value, findCaseSensitive, findRegex, 0);
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -2223,9 +2433,11 @@ export function MarkdownEditor({
             />
             <span className="editor-find-count">
               {findQuery
-                ? findTotal > 0
-                  ? `${findIndex + 1}/${findTotal}`
-                  : "无结果"
+                ? findRegexError
+                  ? "正则无效"
+                  : findTotal > 0
+                    ? `${findIndex + 1}/${findTotal}`
+                    : "无结果"
                 : ""}
             </span>
             <button
@@ -2234,11 +2446,23 @@ export function MarkdownEditor({
               onClick={() => {
                 const next = !findCaseSensitive;
                 setFindCaseSensitive(next);
-                runFind(findQuery, next, findIndex);
+                runFind(findQuery, next, findRegex, findIndex);
               }}
               title="区分大小写"
             >
               Aa
+            </button>
+            <button
+              type="button"
+              className={`editor-find-case ${findRegex ? "active" : ""}`}
+              onClick={() => {
+                const next = !findRegex;
+                setFindRegex(next);
+                runFind(findQuery, findCaseSensitive, next, findIndex);
+              }}
+              title="使用正则表达式（替换支持 $1、$&）"
+            >
+              .*
             </button>
             <button
               type="button"
@@ -2267,6 +2491,11 @@ export function MarkdownEditor({
               <X size={14} />
             </button>
           </div>
+          {findRegexError && (
+            <div className="editor-find-hint">
+              正则表达式无效：检查括号是否成对、特殊字符是否转义。
+            </div>
+          )}
           {findReplaceOpen && (
             <div className="editor-find-row replace">
               <input
@@ -2274,7 +2503,9 @@ export function MarkdownEditor({
                 className="editor-find-input"
                 type="text"
                 value={replaceText}
-                placeholder="替换为…"
+                placeholder={
+                  findRegex ? "替换为…（支持 $1、$&）" : "替换为…"
+                }
                 spellCheck={false}
                 onChange={(e) => setReplaceText(e.target.value)}
                 onKeyDown={(e) => {
@@ -2660,6 +2891,132 @@ export function MarkdownEditor({
               width: blockDropLine.width,
             }}
           />
+        ) : null,
+        document.body,
+      )}
+
+      {createPortal(
+        imageBar && !readOnly ? (
+          <div
+            className="image-width-bar"
+            style={{ top: imageBar.top, left: imageBar.left }}
+          >
+            <span className="image-width-label">宽度</span>
+            {(
+              [
+                ["25%", "25%"],
+                ["50%", "50%"],
+                ["75%", "75%"],
+                ["100%", null],
+              ] as Array<[string, string | null]>
+            ).map(([label, value]) => (
+              <button
+                key={label}
+                type="button"
+                className={
+                  imageBar.width === value ||
+                  (value === null && imageBar.width === null)
+                    ? "active"
+                    : ""
+                }
+                onClick={() => setImageWidth(value)}
+              >
+                {label}
+              </button>
+            ))}
+            <span className="image-width-divider" />
+            <button
+              type="button"
+              onClick={() =>
+                setImageViewer({
+                  src: imageBar.src,
+                  alt: imageBar.alt,
+                  zoom: 1,
+                })
+              }
+            >
+              查看大图
+            </button>
+          </div>
+        ) : null,
+        document.body,
+      )}
+
+      {createPortal(
+        imageViewer ? (
+          <div
+            className="image-lightbox"
+            ref={lightboxRef}
+            onClick={() => setImageViewer(null)}
+          >
+            <div
+              className="image-lightbox-stage"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <img
+                src={imageViewer.src}
+                alt={imageViewer.alt}
+                draggable={false}
+                style={{ transform: `scale(${imageViewer.zoom})` }}
+              />
+            </div>
+            <div
+              className="image-lightbox-toolbar"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                title="缩小（-）"
+                onClick={() =>
+                  setImageViewer((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          zoom: Math.max(
+                            0.4,
+                            Math.round((prev.zoom - 0.2) * 100) / 100,
+                          ),
+                        }
+                      : prev,
+                  )
+                }
+              >
+                −
+              </button>
+              <span className="image-lightbox-zoom">
+                {Math.round(imageViewer.zoom * 100)}%
+              </span>
+              <button
+                type="button"
+                title="放大（+）"
+                onClick={() =>
+                  setImageViewer((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          zoom: Math.min(
+                            4,
+                            Math.round((prev.zoom + 0.2) * 100) / 100,
+                          ),
+                        }
+                      : prev,
+                  )
+                }
+              >
+                +
+              </button>
+              <span className="image-lightbox-divider" />
+              <button type="button" onClick={() => void copyViewerImage()}>
+                复制图片
+              </button>
+              <button
+                type="button"
+                onClick={() => setImageViewer(null)}
+              >
+                <X size={13} /> 关闭
+              </button>
+            </div>
+          </div>
         ) : null,
         document.body,
       )}

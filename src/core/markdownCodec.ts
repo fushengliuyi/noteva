@@ -96,6 +96,7 @@ export function markdownToHtml(
       "data-checked",
       "data-align",
       "align",
+      "width",
     ],
     FORBID_TAGS: ["script", "iframe", "object", "embed", "style"],
     FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
@@ -199,6 +200,37 @@ function imageMarkdownSrc(attrs: JSONContent["attrs"]): string {
   return String(attrs?.src ?? "");
 }
 
+/** A width only counts when it is a sane percentage (25% / 50% / 75% / 100%). */
+export function imageWidthAttr(attrs: JSONContent["attrs"]): string | null {
+  const raw = String(attrs?.width ?? "").trim();
+  const match = raw.match(/^(\d{1,3})%$/);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return value > 0 && value < 100 ? `${value}%` : null;
+}
+
+/**
+ * Default width (100%) keeps the compact `![alt](src)` form. A custom width
+ * becomes a small HTML image tag so the percentage survives Markdown round
+ * trips without inventing syntax.
+ */
+function serializeImage(alt: string, attrs: JSONContent["attrs"]): string {
+  const width = imageWidthAttr(attrs);
+  if (!width) {
+    return `![${alt}](${imageMarkdownSrc(attrs)})`;
+  }
+  const src = imageMarkdownSrc(attrs)
+    .replace(/"/g, "%22")
+    .replace(/</g, "%3C")
+    .replace(/>/g, "%3E");
+  const safeAlt = alt
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+  return `<img src="${src}" alt="${safeAlt}" width="${width}" />`;
+}
+
 /** Wrap text in a CommonMark code span; the fence must be longer than any backtick run inside. */
 function serializeCodeSpan(text: string): string {
   const runs = text.match(/`+/g);
@@ -250,8 +282,7 @@ function serializeInline(nodes?: JSONContent[]): string {
       if (child.type === "text") return serializeMarks(child);
       if (child.type === "hardBreak") return "  \n";
       if (child.type === "image") {
-        const alt = String(child.attrs?.alt ?? "");
-        return `![${alt}](${imageMarkdownSrc(child.attrs)})`;
+        return serializeImage(String(child.attrs?.alt ?? ""), child.attrs);
       }
       return serializeInline(child.content);
     })
@@ -330,8 +361,7 @@ function serializeBlock(node: JSONContent, listDepth = 0): string {
       return serializeInline(node.content);
     }
     case "image": {
-      const alt = String(node.attrs?.alt ?? "");
-      return `![${alt}](${imageMarkdownSrc(node.attrs)})`;
+      return serializeImage(String(node.attrs?.alt ?? ""), node.attrs);
     }
     case "horizontalRule": {
       return "---";

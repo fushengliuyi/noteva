@@ -472,4 +472,90 @@ describe("markdownCodec images", () => {
     expect(md).toBe("![示意图](assets/img-1.png)\n");
     expect(markdownToHtml(md)).toContain('data-md-src="assets/img-1.png"');
   });
+
+  it("serializes a custom width as an HTML img tag and round-trips it", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "image",
+              attrs: { src: "assets/img-1.png", alt: "示意图", width: "50%" },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toBe('<img src="assets/img-1.png" alt="示意图" width="50%" />\n');
+
+    const html = markdownToHtml(md);
+    expect(html).toContain('width="50%"');
+    expect(html).toContain('data-md-src="assets/img-1.png"');
+  });
+
+  it("keeps compact Markdown syntax at the default width", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "image",
+              attrs: { src: "assets/img-1.png", alt: "示意图", width: "100%" },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toBe("![示意图](assets/img-1.png)\n");
+  });
+
+  it("escapes characters that would break the HTML image tag", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "image",
+              attrs: {
+                src: 'a"b<c>.png',
+                alt: 'q "x" <y> & z',
+                width: "50%",
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toBe(
+      '<img src="a%22b%3Cc%3E.png" alt="q &quot;x&quot; &lt;y&gt; &amp; z" width="50%" />\n',
+    );
+  });
+
+  it("ignores invalid widths when serializing", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "image",
+              attrs: { src: "assets/img-1.png", alt: "示意图", width: "150%" },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(md).toBe("![示意图](assets/img-1.png)\n");
+  });
 });

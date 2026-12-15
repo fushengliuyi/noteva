@@ -18,6 +18,16 @@ interface FlatFileItem {
   name: string;
 }
 
+type PinyinModule = typeof import("../core/pinyin");
+
+// The pinyin table is ~43 KB; load it as a separate chunk the first time quick
+// open is used, and share the promise across modal opens.
+let pinyinModulePromise: Promise<PinyinModule> | null = null;
+function loadPinyin(): Promise<PinyinModule> {
+  pinyinModulePromise ??= import("../core/pinyin");
+  return pinyinModulePromise;
+}
+
 function flattenTree(nodes: FileNode[]): FlatFileItem[] {
   const out: FlatFileItem[] = [];
   const walk = (list: FileNode[]) => {
@@ -45,20 +55,48 @@ export function SearchModal({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [textMatches, setTextMatches] = useState<SearchMatch[]>([]);
   const [searching, setSearching] = useState(false);
+  const [pinyin, setPinyin] = useState<PinyinModule | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadPinyin()
+      .then((mod) => {
+        if (!cancelled) setPinyin(mod);
+      })
+      .catch(() => {
+        // Without the table, quick open falls back to literal matching.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const allFiles = useMemo(() => flattenTree(tree), [tree]);
 
   const matchedFiles = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     if (!q) return allFiles.slice(0, 40);
-    return allFiles
-      .filter(
-        (item) =>
-          item.name.toLowerCase().includes(q) ||
-          item.relPath.toLowerCase().includes(q),
-      )
-      .slice(0, 40);
-  }, [allFiles, query]);
+    if (!pinyin) {
+      const lower = q.toLowerCase();
+      return allFiles
+        .filter(
+          (item) =>
+            item.name.toLowerCase().includes(lower) ||
+            item.relPath.toLowerCase().includes(lower),
+        )
+        .slice(0, 40);
+    }
+    const scored: Array<{ item: FlatFileItem; score: number }> = [];
+    for (const item of allFiles) {
+      const nameScore = pinyin.pinyinMatchScore(q, item.name);
+      // Matches on the path (folders included) rank slightly below name hits.
+      const pathScore = pinyin.pinyinMatchScore(q, item.relPath) * 0.8;
+      const score = Math.max(nameScore, pathScore);
+      if (score > 0) scored.push({ item, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 40).map((entry) => entry.item);
+  }, [allFiles, query, pinyin]);
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -176,7 +214,7 @@ export function SearchModal({
             onChange={(e) => setQuery(e.target.value)}
             placeholder={
               mode === "files"
-                ? "输入文件名或路径模糊跳转..."
+                ? "输入文件名、路径或拼音（hyjy / huiyijiyao）跳转..."
                 : "在已打开的文件夹内搜索文件内容..."
             }
           />

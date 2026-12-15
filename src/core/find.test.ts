@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { findOccurrences, findRangesInSpans, type FindSpan } from "./find";
+import {
+  compileFindRegex,
+  expandRegexReplacement,
+  findOccurrences,
+  findRegexOccurrences,
+  findRegexRangesInSpans,
+  findRangesInSpans,
+  type FindSpan,
+} from "./find";
 
 describe("findOccurrences", () => {
   it("finds all non-overlapping occurrences", () => {
@@ -88,5 +96,55 @@ describe("findRangesInSpans", () => {
     expect(findRangesInSpans(boldSpans, "noteva", true)).toEqual([]);
     expect(findRangesInSpans(boldSpans, "")).toEqual([]);
     expect(findRangesInSpans([], "anything")).toEqual([]);
+  });
+});
+
+describe("regex find", () => {
+  it("reports invalid patterns as null instead of throwing", () => {
+    expect(compileFindRegex("(", false)).toBeNull();
+    expect(compileFindRegex("[a-", false)).toBeNull();
+    expect(compileFindRegex("a+", false)).not.toBeNull();
+    expect(compileFindRegex("", false)).toBeNull();
+  });
+
+  it("finds matches with case sensitivity", () => {
+    expect(
+      findRegexOccurrences("Noteva noteva", "notev.").map((m) => m.start),
+    ).toEqual([0, 7]);
+    expect(
+      findRegexOccurrences("Noteva noteva", "notev.", true).map(
+        (m) => m.start,
+      ),
+    ).toEqual([7]);
+  });
+
+  it("skips zero-width matches and always terminates", () => {
+    // `.*` matches the line plus an empty string at the end of it.
+    expect(findRegexOccurrences("abc\ndef", ".*").map((m) => m.groups[0])).toEqual([
+      "abc",
+      "def",
+    ]);
+    expect(findRegexOccurrences("aaa", "a*")).toHaveLength(1);
+  });
+
+  it("captures groups for replacements", () => {
+    const [hit] = findRegexOccurrences("姓名：张三", "姓名：(\\S+)");
+    expect(hit.groups).toEqual(["姓名：张三", "张三"]);
+    expect(expandRegexReplacement(hit.groups, "$1 你好")).toBe("张三 你好");
+    expect(expandRegexReplacement(["whole", "cap"], "[$&] $1 $2 $$")).toBe(
+      "[whole] cap $2 $",
+    );
+  });
+
+  it("matches across styled spans and keeps document offsets", () => {
+    const spans: FindSpan[] = [
+      { text: "使用 ", docFrom: 1 },
+      { text: "Noteva", docFrom: 4 },
+      { text: " 编辑器", docFrom: 10 },
+    ];
+    expect(findRegexRangesInSpans(spans, "使用\\s+(\\w+)")).toEqual([
+      { from: 1, to: 10, groups: ["使用 Noteva", "Noteva"] },
+    ]);
+    expect(findRegexRangesInSpans(spans, "(")).toEqual([]);
   });
 });
