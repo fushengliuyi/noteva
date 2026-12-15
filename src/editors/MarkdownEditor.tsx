@@ -26,6 +26,8 @@ import {
   AlignLeft,
   AlignRight,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Bold,
   CheckCircle2,
   CheckSquare,
@@ -35,6 +37,7 @@ import {
   Code,
   Code2,
   Columns,
+  Copy,
   FileSpreadsheet,
   Heading1,
   Heading2,
@@ -51,6 +54,7 @@ import {
   OctagonAlert,
   Plus,
   Quote,
+  RemoveFormatting,
   Rows,
   Search,
   Strikethrough,
@@ -76,14 +80,17 @@ import {
 import type { FindSpan } from "../core/find";
 import { outdentWidth } from "../core/codeIndent";
 import { planSiblingMove } from "../core/blockMove";
+import { slashMatchScore } from "../core/slashMatch";
+import { shouldExitTrailingCodeBlock } from "../core/editorKeys";
 import { isRelativeMarkdownLink } from "../core/paths";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
-import { CalloutBlockquote } from "./extensions/Callout";
+import { CalloutBlockquote, type CalloutType } from "./extensions/Callout";
 import { NotevaCodeBlock } from "./extensions/CodeBlockView";
 import { mdLowlight } from "./extensions/lowlight";
 import { alignTableColumnTransaction } from "./tableAlign";
 import { NotevaListItem } from "./extensions/NotevaListItem";
 import { ParagraphFocus } from "./extensions/ParagraphFocus";
+import { EmptyLineHint } from "./extensions/EmptyLineHint";
 
 interface MarkdownEditorProps {
   /** Absolute path of the document, used to place pasted images beside it. */
@@ -479,6 +486,16 @@ function handleCodeBlockTab(view: EditorView, outdent: boolean): boolean {
 
 const RECENT_SLASH_KEY = "noteva-recent-slash";
 
+type PinyinModule = typeof import("../core/pinyin");
+
+// The pinyin table is ~43 KB; load it as a separate chunk the first time the
+// slash menu opens, and share the promise across opens.
+let slashPinyinPromise: Promise<PinyinModule> | null = null;
+function loadSlashPinyin(): Promise<PinyinModule> {
+  slashPinyinPromise ??= import("../core/pinyin");
+  return slashPinyinPromise;
+}
+
 function loadRecentSlash(): string[] {
   try {
     const raw = localStorage.getItem(RECENT_SLASH_KEY);
@@ -492,40 +509,49 @@ function loadRecentSlash(): string[] {
   }
 }
 
-/**
- * Score a slash command against the typed query. Lower is better:
- * 0 = a label/keyword token starts with the query (the intuitive winner,
- *     e.g. `/code` → 代码块), 1 = the query appears as a substring anywhere,
- * 2 = only a loose subsequence matches (e.g. `/code` also matches “成功块
- *     success check done”), -1 = no match. Without this ranking the menu kept
- *     insertion order, so Enter on `/code` inserted a success callout.
- */
-function slashMatchScore(label: string, keywords: string, query: string): number {
-  if (!query) return 0;
-  const q = query.toLowerCase();
-  const labelLower = label.toLowerCase();
-  const keywordsLower = keywords.toLowerCase();
-  const tokens = `${labelLower} ${keywordsLower}`
-    .split(/[\s,，、/]+/)
-    .filter(Boolean);
-  if (labelLower.startsWith(q) || tokens.some((token) => token.startsWith(q))) {
-    return 0;
-  }
-  if (labelLower.includes(q) || keywordsLower.includes(q)) return 1;
-  const hay = `${labelLower} ${keywordsLower}`;
-  let cursor = 0;
-  for (const ch of hay) {
-    if (ch === q[cursor]) cursor += 1;
-    if (cursor >= q.length) return 2;
-  }
-  return -1;
-}
-
 function parseTableSize(query: string): { rows: number; cols: number } {
   const match = query.match(TABLE_SIZE_RE);
   if (!match) return { rows: 3, cols: 3 };
   const clamp = (n: number) => Math.min(Math.max(n, 1), 12);
   return { rows: clamp(Number(match[1])), cols: clamp(Number(match[2])) };
+}
+
+/** Half of the 22px block handle, used to centre it on a block's first line. */
+const BLOCK_HANDLE_HALF = 11;
+/** Conservative floating-toolbar width before the real width is measured. */
+const BUBBLE_WIDTH_EST = 480;
+/** Keep the floating toolbar clear of the 40–44px top bar. */
+const BUBBLE_TOP_SAFE = 48;
+
+/**
+ * Vertical centre (viewport px) of a top-level block's first line. Uses the
+ * first client rect of the block's contents so paragraphs/headings align with
+ * their text line; tall non-text blocks (images, tables) anchor near the top.
+ */
+function firstLineCenter(el: HTMLElement): number {
+  const rect = el.getBoundingClientRect();
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const rects = Array.from(range.getClientRects()).filter(
+      (r) => r.height > 0,
+    );
+    const first = rects[0];
+    if (first) {
+      const center = first.top + Math.min(first.height, 32) / 2;
+      return Math.max(rect.top, Math.min(center, rect.top + 28));
+    }
+  } catch {
+    // Fall through to the block's own top edge.
+  }
+  return rect.top + Math.min(14, rect.height / 2);
+}
+
+/** Top-level block types that are not editable text lines. */
+function isNonTextBlock(node: PMNode | null | undefined): boolean {
+  return Boolean(
+    node && node.type.name !== "paragraph" && node.type.name !== "heading",
+  );
 }
 
 export function MarkdownEditor({
@@ -566,8 +592,12 @@ export function MarkdownEditor({
   const [bubbleState, setBubbleState] = useState<{
     visible: boolean;
     top: number;
-    left: number;
-  }>({ visible: false, top: 0, left: 0 });
+    /** Viewport X of the selection centre; the toolbar is centred on it. */
+    center: number;
+  }>({ visible: false, top: 0, center: 0 });
+  const [toolbarWidth, setToolbarWidth] = useState(0);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const [slashPinyin, setSlashPinyin] = useState<PinyinModule | null>(null);
   /** Hovered top-level block, anchored to viewport coordinates for the portal. */
   const [blockHandle, setBlockHandle] = useState<{
     pos: number;
@@ -648,6 +678,10 @@ export function MarkdownEditor({
   const pendingImageSeqRef = useRef(0);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
+  /** Typewriter centring only follows keyboard-driven caret moves. */
+  const lastInputRef = useRef<"keyboard" | "mouse" | null>(null);
+  /** Set after a wheel scroll so typing does not yank the view back mid-read. */
+  const typewriterPausedRef = useRef(false);
 
   const slashQueryRef = useRef("");
   const [slashState, setSlashState] = useState<{
@@ -662,6 +696,8 @@ export function MarkdownEditor({
     selectedIndex: number;
     /** True once the user has moved through the menu with the arrow keys. */
     navigated: boolean;
+    /** Opened from the block handle `+`: Enter runs the highlighted item at once. */
+    fromPlus: boolean;
   }>({
     open: false,
     query: "",
@@ -671,6 +707,7 @@ export function MarkdownEditor({
     maxHeight: 440,
     selectedIndex: 0,
     navigated: false,
+    fromPlus: false,
   });
   // Read the live query from a ref so the command list can stay memoized on
   // [editor] instead of rebuilding 15 closures on every typed character.
@@ -718,6 +755,11 @@ export function MarkdownEditor({
     try {
       const dom = instance.view.nodeDOM(selection.from);
       const rect = dom instanceof HTMLElement ? dom.getBoundingClientRect() : null;
+      // Scrolled out of view: drop the bar instead of leaving it floating.
+      if (rect && (rect.bottom < 0 || rect.top > window.innerHeight)) {
+        setImageBar(null);
+        return;
+      }
       const coords = instance.view.coordsAtPos(selection.from);
       const top = Math.min(
         (rect?.bottom ?? coords.bottom) + 8,
@@ -738,6 +780,61 @@ export function MarkdownEditor({
     } catch {
       setImageBar(null);
     }
+  };
+
+  /**
+   * Typewriter mode: keep the caret's line near the scroll container's vertical
+   * centre. Only follows keyboard-driven caret moves with an empty selection;
+   * mouse clicks, IME composition and manual wheel scrolling are left alone.
+   */
+  const centerTypewriterCaret = (instance: EditorInstance) => {
+    if (!typewriterMode || readOnly || isComposingRef.current) return;
+    if (lastInputRef.current !== "keyboard" || typewriterPausedRef.current) {
+      return;
+    }
+    const wrap = scrollWrapRef.current;
+    if (!wrap) return;
+    const { selection } = instance.state;
+    if (!selection.empty) return;
+    try {
+      const coords = instance.view.coordsAtPos(selection.from);
+      const wrapRect = wrap.getBoundingClientRect();
+      const middle = wrapRect.top + wrapRect.height / 2;
+      const caretMiddle = (coords.top + coords.bottom) / 2;
+      const delta = caretMiddle - middle;
+      if (Math.abs(delta) < 2) return;
+      const nextTop = wrap.scrollTop + delta;
+      if (typeof wrap.scrollTo === "function") {
+        wrap.scrollTo({ top: nextTop, behavior: "smooth" });
+      } else {
+        wrap.scrollTop = nextTop;
+      }
+    } catch {
+      // Layout not ready (e.g. the editor is being torn down): skip this tick.
+    }
+  };
+
+  /**
+   * Focus the editor with the caret at the end of the document, appending an
+   * empty paragraph when the last block is not an editable text line (code
+   * block, table, image, divider, quote…). Used by blank-canvas clicks.
+   */
+  const focusDocEnd = () => {
+    const instance = editorRef.current;
+    if (!instance || !instance.isEditable) return;
+    const { state } = instance;
+    const doc = state.doc;
+    const last = doc.lastChild;
+    const tr = state.tr;
+    if (last && !isNonTextBlock(last)) {
+      tr.setSelection(TextSelection.near(tr.doc.resolve(doc.content.size), -1));
+    } else {
+      const insertPos = doc.content.size;
+      tr.insert(insertPos, state.schema.nodes.paragraph.create());
+      tr.setSelection(TextSelection.near(tr.doc.resolve(insertPos + 1)));
+    }
+    instance.view.dispatch(tr.scrollIntoView());
+    instance.commands.focus();
   };
 
   /** All non-overlapping matches of `query` inside the current document. */
@@ -959,15 +1056,14 @@ export function MarkdownEditor({
     try {
       const start = instance.view.coordsAtPos(from);
       const end = instance.view.coordsAtPos(to);
-      const top = Math.max(8, Math.min(start.top, end.top) - 46);
+      const top = Math.max(
+        BUBBLE_TOP_SAFE,
+        Math.min(start.top, end.top) - 46,
+      );
       const center = (start.left + end.right) / 2;
-      setBubbleState({
-        visible: true,
-        top,
-        left: Math.max(12, Math.min(center - 130, window.innerWidth - 280)),
-      });
+      setBubbleState({ visible: true, top, center });
     } catch {
-      setBubbleState({ visible: true, top: 96, left: 140 });
+      setBubbleState({ visible: true, top: 96, center: 240 });
     }
     setLinkInputOpen(true);
   };
@@ -1048,6 +1144,7 @@ export function MarkdownEditor({
       CalloutBlockquote,
       FindHighlightExtension,
       ParagraphFocus,
+      EmptyLineHint,
       Placeholder.configure({
         placeholder:
           "开始输入，或按 Ctrl+O / 拖入 .md 文件打开预览；键入 / 插入标题、表格、代码块...",
@@ -1102,6 +1199,86 @@ export function MarkdownEditor({
           queueMicrotask(flushPendingEmit);
           return false;
         },
+        // Blank-canvas click and gap insertion: clicking the prose tail focuses
+        // the document end; clicking the narrow gap between two adjacent
+        // non-text blocks (or just above a leading one) inserts a paragraph.
+        mousedown: (view, event) => {
+          if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) {
+            return false;
+          }
+          lastInputRef.current = "mouse";
+          if (!view.editable) return false;
+          const target = event.target instanceof HTMLElement ? event.target : null;
+          if (!target) return false;
+          if (
+            target.closest(
+              "button, a, input, textarea, select, .callout-header, .noteva-codeblock-header, .noteva-codeblock-lang, .noteva-codeblock-copy",
+            )
+          ) {
+            return false;
+          }
+          const blocks = domTopLevelBlocks();
+          if (blocks.length === 0) return false;
+          const rects = blocks.map((block) => block.el.getBoundingClientRect());
+          const y = event.clientY;
+          const x = event.clientX;
+          const withinBand = (left: number, right: number) =>
+            x >= left - 8 && x <= right + 8;
+          const insertParagraphAt = (pos: number) => {
+            const { state } = view;
+            const tr = state.tr.insert(
+              pos,
+              state.schema.nodes.paragraph.create(),
+            );
+            tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1)));
+            view.dispatch(tr.scrollIntoView());
+            editorRef.current?.commands.focus();
+            event.preventDefault();
+            return true;
+          };
+          const doc = view.state.doc;
+
+          // Gap between two adjacent non-text blocks (code block/table/image/…).
+          for (let i = 0; i < blocks.length - 1; i++) {
+            if (
+              !isNonTextBlock(doc.nodeAt(blocks[i].pos)) ||
+              !isNonTextBlock(doc.nodeAt(blocks[i + 1].pos))
+            ) {
+              continue;
+            }
+            const a = rects[i];
+            const b = rects[i + 1];
+            const gap = b.top - a.bottom;
+            const pad = gap < 10 ? 8 : 2;
+            if (
+              y >= a.bottom - pad &&
+              y <= b.top + pad &&
+              withinBand(Math.min(a.left, b.left), Math.max(a.right, b.right))
+            ) {
+              return insertParagraphAt(blocks[i + 1].pos);
+            }
+          }
+
+          // Narrow band just above a leading non-text block.
+          const firstRect = rects[0];
+          if (
+            isNonTextBlock(doc.nodeAt(blocks[0].pos)) &&
+            y >= firstRect.top - 14 &&
+            y <= firstRect.top + 2 &&
+            withinBand(firstRect.left, firstRect.right)
+          ) {
+            return insertParagraphAt(0);
+          }
+
+          // Blank area below the last block: focus the end of the document.
+          const lastRect = rects[rects.length - 1];
+          if (target === view.dom && y > lastRect.bottom) {
+            focusDocEnd();
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        },
         // Ctrl/Cmd+click on a relative `.md` link asks the app to open the
         // target in a tab. Plain clicks keep the caret-editing behavior.
         click: (view, event) => {
@@ -1121,6 +1298,10 @@ export function MarkdownEditor({
       handleKeyDown: (view, event) => {
         // Let the IME own Enter/arrow keys while composing; never intercept them.
         if (event.isComposing || event.keyCode === 229) return false;
+
+        // A real keystroke re-enables typewriter centring after a wheel scroll.
+        lastInputRef.current = "keyboard";
+        typewriterPausedRef.current = false;
 
         // Any real keystroke means the pointer is no longer choosing a block.
         setBlockHandle(null);
@@ -1277,46 +1458,36 @@ export function MarkdownEditor({
 
         if (event.key !== "Enter" || event.shiftKey || isMod) return false;
 
-        // Plain Enter at the end of a *trailing* code block/table escapes instead of
-        // trapping the caret inside the block (this is why “Enter” could look broken).
-        const atBlockEnd = $from.parentOffset === $from.parent.content.size;
+        // Plain Enter inside a code block always inserts a newline so trailing
+        // multi-line code can be typed normally. Only on the trailing top-level
+        // code block, when the caret sits on a trailing empty line (content
+        // ends with "\n" and the caret is at the very end), pressing Enter
+        // again exits: drop that empty line and insert a paragraph below.
+        // Ctrl/Cmd+Enter (handled above) always escapes immediately.
         if (inCodeBlock) {
-          const isLastTopBlock = $from.index(0) === state.doc.childCount - 1;
-          if (atBlockEnd && isLastTopBlock) {
-            if (insertParagraphAfterBlock(view, $from.depth)) {
-              event.preventDefault();
-              return true;
-            }
+          const exit = shouldExitTrailingCodeBlock({
+            depth: $from.depth,
+            index: $from.index(0),
+            docChildCount: state.doc.childCount,
+            parentOffset: $from.parentOffset,
+            contentSize: $from.parent.content.size,
+            text: $from.parent.textContent,
+          });
+          if (exit) {
+            const nodeEnd = $from.after($from.depth);
+            const tr = state.tr.delete(nodeEnd - 2, nodeEnd - 1);
+            const insertPos = nodeEnd - 1;
+            tr.insert(insertPos, state.schema.nodes.paragraph.create());
+            tr.setSelection(TextSelection.near(tr.doc.resolve(insertPos + 1)));
+            view.dispatch(tr.scrollIntoView());
+            event.preventDefault();
+            return true;
           }
           return false;
         }
 
-        if (inTable && atBlockEnd && tableDepth >= 0) {
-          const tableIndex =
-            tableDepth === 0 ? 0 : $from.index(tableDepth - 1);
-          const isLastTopBlock = tableIndex === state.doc.childCount - 1;
-          if (!isLastTopBlock) return false;
-
-          // Only when the caret is in the very last cell of the last row.
-          const tableNode = $from.node(tableDepth);
-          let rowIndex = -1;
-          let cellIndex = -1;
-          for (let d = tableDepth + 1; d <= $from.depth; d++) {
-            const name = $from.node(d).type.name;
-            if (name === "tableRow") rowIndex = $from.index(d - 1);
-            if (name === "tableCell" || name === "tableHeader") {
-              cellIndex = $from.index(d - 1);
-            }
-          }
-          const lastRow = tableNode.childCount - 1;
-          const lastCell = lastRow >= 0 ? tableNode.child(lastRow).childCount - 1 : -1;
-          if (rowIndex === lastRow && cellIndex === lastCell) {
-            if (insertParagraphAfterBlock(view, tableDepth)) {
-              event.preventDefault();
-              return true;
-            }
-          }
-        }
+        // Plain Enter in a table cell (last cell included) stays inside the cell;
+        // Ctrl/Cmd+Enter is the explicit escape.
         return false;
       },
       handlePaste: (_view, event) => {
@@ -1410,6 +1581,7 @@ export function MarkdownEditor({
     onSelectionUpdate: ({ editor: instance }) => {
       syncBlockContext(instance);
       syncImageBar(instance);
+      centerTypewriterCaret(instance);
       setLinkInputOpen(false);
 
       const { selection } = instance.state;
@@ -1433,13 +1605,12 @@ export function MarkdownEditor({
       try {
         const start = instance.view.coordsAtPos(selection.from);
         const end = instance.view.coordsAtPos(selection.to);
-        const top = Math.max(8, Math.min(start.top, end.top) - 46);
+        const top = Math.max(
+          BUBBLE_TOP_SAFE,
+          Math.min(start.top, end.top) - 46,
+        );
         const center = (start.left + end.right) / 2;
-        setBubbleState({
-          visible: true,
-          top,
-          left: Math.max(12, Math.min(center - 130, window.innerWidth - 280)),
-        });
+        setBubbleState({ visible: true, top, center });
       } catch {
         setBubbleState((prev) =>
           prev.visible ? { ...prev, visible: false } : prev,
@@ -1453,6 +1624,7 @@ export function MarkdownEditor({
         isComposingRef.current = false;
         queueMicrotask(flushPendingEmit);
       }
+      setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
       // Focus moved into the link URL input — that popover lives inside the
       // floating toolbar, so keep it mounted while the user types a URL.
       if (linkInputOpenRef.current) return;
@@ -1462,6 +1634,7 @@ export function MarkdownEditor({
       syncBlockContext(instance);
       syncImageBar(instance);
       if (isComposingRef.current) return;
+      centerTypewriterCaret(instance);
       // Keep find highlights aligned with edits while the find bar is open.
       if (findUiRef.current.open) {
         queueMicrotask(() => {
@@ -1528,6 +1701,7 @@ export function MarkdownEditor({
           ),
           selectedIndex: 0,
           navigated: false,
+          fromPlus: false,
         });
       } else {
         setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
@@ -1570,14 +1744,71 @@ export function MarkdownEditor({
     setBlockMenu(null);
   }, [immersiveFocus, readOnly]);
 
-  // Scrolling moves blocks out from under a viewport-anchored handle.
+  // Scrolling moves viewport-anchored overlays out from under their anchors:
+  // hide the block handle, floating toolbar and image width bar, and pause
+  // typewriter centring until the next keystroke.
   useEffect(() => {
     const wrap = scrollWrapRef.current;
     if (!wrap) return;
-    const hide = () => setBlockHandle(null);
-    wrap.addEventListener("scroll", hide, { passive: true });
-    return () => wrap.removeEventListener("scroll", hide);
+    const onScroll = () => {
+      setBlockHandle(null);
+      setBubbleState((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      setImageBar((prev) => (prev ? null : prev));
+    };
+    const onWheel = () => {
+      typewriterPausedRef.current = true;
+    };
+    wrap.addEventListener("scroll", onScroll, { passive: true });
+    wrap.addEventListener("wheel", onWheel, { passive: true });
+    return () => {
+      wrap.removeEventListener("scroll", onScroll);
+      wrap.removeEventListener("wheel", onWheel);
+    };
   }, []);
+
+  // Measure the floating toolbar's real width so narrow windows clamp it inside
+  // the viewport instead of relying on a fixed guess.
+  useEffect(() => {
+    const el = toolbarRef.current;
+    if (!bubbleState.visible || !el) return;
+    const measure = () => {
+      const width = el.offsetWidth;
+      if (width > 0) setToolbarWidth(width);
+    };
+    measure();
+    const observer =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    observer?.observe(el);
+    return () => observer?.disconnect();
+  }, [bubbleState.visible, linkInputOpen]);
+
+  // The pinyin table loads lazily the first time the slash menu opens.
+  useEffect(() => {
+    if (!slashState.open || slashPinyin) return;
+    let cancelled = false;
+    loadSlashPinyin()
+      .then((mod) => {
+        if (!cancelled) setSlashPinyin(mod);
+      })
+      .catch(() => {
+        // Without the table the menu falls back to literal matching.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [slashState.open, slashPinyin]);
+
+  // Clicking anywhere outside the slash menu dismisses it.
+  useEffect(() => {
+    if (!slashState.open) return;
+    const onMouseDown = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(".slash-menu")) return;
+      setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
+    };
+    window.addEventListener("mousedown", onMouseDown, true);
+    return () => window.removeEventListener("mousedown", onMouseDown, true);
+  }, [slashState.open]);
 
   // Lightbox: wheel zooms without scrolling the page, Esc closes, +/- zoom.
   useEffect(() => {
@@ -1925,7 +2156,7 @@ export function MarkdownEditor({
         .map((cmd, index) => ({
           cmd,
           index,
-          score: slashMatchScore(cmd.label, cmd.keywords, textQuery),
+          score: slashMatchScore(cmd.label, cmd.keywords, textQuery, slashPinyin),
         }))
         .filter((entry) => entry.score >= 0)
         .sort((a, b) => a.score - b.score || a.index - b.index)
@@ -1944,7 +2175,7 @@ export function MarkdownEditor({
       if (rb === undefined) return -1;
       return ra - rb;
     });
-  }, [slashCommands, slashState.query, recentSlash]);
+  }, [slashCommands, slashState.query, recentSlash, slashPinyin]);
 
   // The table command's hint reflects the `/table 4x5` size typed in the query.
   const tableSizeHint = useMemo(() => {
@@ -1981,9 +2212,11 @@ export function MarkdownEditor({
         }));
       } else if (e.key === "Enter") {
         // Pressing Enter right after “/” creates a normal new line, unless the user
-        // has explicitly moved through the menu with the arrow keys or typed a query.
+        // has explicitly moved through the menu with the arrow keys, typed a query,
+        // or opened the menu from the block handle `+`.
         const query = slashState.query.trim();
-        const wantsCommand = query.length > 0 || slashState.navigated;
+        const wantsCommand =
+          query.length > 0 || slashState.navigated || slashState.fromPlus;
         if (!wantsCommand || filteredCommands.length === 0) {
           const inst = editorRef.current;
           if (inst) {
@@ -2011,7 +2244,7 @@ export function MarkdownEditor({
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slashState.open, slashState.selectedIndex, slashState.query, filteredCommands]);
+  }, [slashState.open, slashState.selectedIndex, slashState.query, slashState.fromPlus, filteredCommands]);
 
   // Keep the keyboard-selected command visible inside the scrollable menu.
   useEffect(() => {
@@ -2120,17 +2353,16 @@ export function MarkdownEditor({
   const domTopLevelBlocks = () => {
     const instance = editorRef.current;
     if (!instance) return [];
-    const children = Array.from(instance.view.dom.children).filter(
-      (el) => !el.classList.contains("ProseMirror-gapcursor"),
-    ) as HTMLElement[];
-    const doc = instance.state.doc;
-    let pos = 0;
-    return children.map((el, index) => {
-      const node = doc.child(index);
-      const start = pos;
-      pos += node?.nodeSize ?? 0;
-      return { el, pos: start, nodeSize: node?.nodeSize ?? 0 };
+    const blocks: Array<{ el: HTMLElement; pos: number; nodeSize: number }> = [];
+    // Map each top-level node to its own DOM node instead of trusting the
+    // child index of view.dom (decorations/gap cursors can skew that list).
+    instance.state.doc.forEach((node, offset) => {
+      const dom = instance.view.nodeDOM(offset);
+      if (dom instanceof HTMLElement) {
+        blocks.push({ el: dom, pos: offset, nodeSize: node.nodeSize });
+      }
     });
+    return blocks;
   };
 
   const blockAtPoint = (clientX: number, clientY: number) => {
@@ -2144,9 +2376,40 @@ export function MarkdownEditor({
     return domTopLevelBlocks().find((block) => block.el === el) ?? null;
   };
 
+  /**
+   * Horizontal hover band left of / across the sheet: lets the pointer travel
+   * through the left gutter to the portal handle without dropping it.
+   */
+  const blockFromBridge = (clientX: number, clientY: number) => {
+    const instance = editorRef.current;
+    if (!instance) return null;
+    const sheet = instance.view.dom.closest(".md-editor-sheet") ?? instance.view.dom;
+    const sheetRect = sheet.getBoundingClientRect();
+    if (clientX < sheetRect.left - 56 || clientX > sheetRect.right) return null;
+    for (const block of domTopLevelBlocks()) {
+      const rect = block.el.getBoundingClientRect();
+      if (clientY >= rect.top && clientY <= rect.bottom) return block;
+    }
+    return null;
+  };
+
   const handleBlockMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (readOnly || immersiveFocus || blockMenu) return;
-    const block = blockAtPoint(e.clientX, e.clientY);
+    const instance = editorRef.current;
+    if (!instance) return;
+    const doc = instance.state.doc;
+    // A pristine document with a single empty paragraph shows no handle.
+    if (
+      doc.childCount === 1 &&
+      doc.firstChild?.type.name === "paragraph" &&
+      doc.firstChild.content.size === 0
+    ) {
+      setBlockHandle((prev) => (prev ? null : prev));
+      return;
+    }
+    const block =
+      blockAtPoint(e.clientX, e.clientY) ??
+      blockFromBridge(e.clientX, e.clientY);
     if (!block) {
       setBlockHandle((prev) => (prev ? null : prev));
       return;
@@ -2154,7 +2417,7 @@ export function MarkdownEditor({
     const rect = block.el.getBoundingClientRect();
     const next = {
       pos: block.pos,
-      top: Math.max(4, rect.top + 1),
+      top: Math.max(4, firstLineCenter(block.el) - BLOCK_HANDLE_HALF),
       left: Math.max(6, rect.left - 42),
     };
     setBlockHandle((prev) =>
@@ -2167,15 +2430,51 @@ export function MarkdownEditor({
     );
   };
 
+  /** Keep the handle while the pointer moves into the portal; hide otherwise. */
+  const handleBlockHandleLeave = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (blockMenu) return;
+    const related = e.relatedTarget instanceof Element ? e.relatedTarget : null;
+    if (related?.closest(".md-editor-scroll, .block-menu")) return;
+    setBlockHandle(null);
+  };
+
+  /** Leaving the scroll container into the handle/menu portals keeps it alive. */
+  const handleScrollMouseLeave = (e: React.MouseEvent<HTMLDivElement>) => {
+    const related = e.relatedTarget instanceof Element ? e.relatedTarget : null;
+    if (related?.closest(".block-handle, .block-menu")) return;
+    setBlockHandle(null);
+  };
+
+  /**
+   * Blank canvas click: focus the editor at the document end (appending a
+   * paragraph after non-text blocks). Clicks on controls or inside the prose
+   * keep their own behavior.
+   */
+  const handleScrollMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (readOnly || e.button !== 0) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const target = e.target instanceof HTMLElement ? e.target : null;
+    if (!target) return;
+    if (
+      target.closest(
+        ".noteva-prose, .frontmatter-card, .editor-find-bar, .table-context-bar, button, a, input, textarea, select",
+      )
+    ) {
+      return;
+    }
+    e.preventDefault();
+    focusDocEnd();
+  };
+
   const openBlockMenu = () => {
     const anchor = blockHandle;
     if (!anchor) return;
     setBlockMenu({
       pos: anchor.pos,
-      top: Math.max(8, Math.min(anchor.top, window.innerHeight - 320)),
+      top: Math.max(8, Math.min(anchor.top, window.innerHeight - 420)),
       left: Math.max(
         8,
-        Math.min(anchor.left + 50, window.innerWidth - 190),
+        Math.min(anchor.left + 50, window.innerWidth - 200),
       ),
     });
   };
@@ -2196,14 +2495,105 @@ export function MarkdownEditor({
     setBlockHandle(null);
   };
 
+  /**
+   * Block handle `+`: open the slash insert menu right away — reuse the
+   * current block when it is already an empty paragraph, otherwise insert a
+   * fresh paragraph below first.
+   */
+  const handlePlusClick = () => {
+    const instance = editorRef.current;
+    const target = blockHandle;
+    if (!instance || !target || readOnly) return;
+    const doc = instance.state.doc;
+    const node = doc.nodeAt(target.pos);
+    if (!node) return;
+    const paragraph = instance.state.schema.nodes.paragraph;
+    const isEmptyParagraph =
+      node.type.name === "paragraph" && node.content.size === 0;
+    const { tr } = instance.state;
+    let slashPos: number;
+    if (isEmptyParagraph) {
+      slashPos = target.pos + 1;
+    } else {
+      const insertPos = target.pos + node.nodeSize;
+      tr.insert(insertPos, paragraph.create());
+      slashPos = insertPos + 1;
+    }
+    tr.insertText("/", slashPos);
+    tr.setSelection(TextSelection.create(tr.doc, slashPos + 1));
+    instance.view.dispatch(tr.scrollIntoView());
+    instance.commands.focus();
+    // Opened from `+`: Enter should run the highlighted item immediately.
+    setSlashState((prev) => ({
+      ...prev,
+      open: true,
+      query: "",
+      selectedIndex: 0,
+      navigated: false,
+      fromPlus: true,
+    }));
+    setBlockHandle(null);
+  };
+
   const convertBlock = (kind: string) => {
     const instance = editorRef.current;
     const target = blockMenu;
     if (!instance || !target) return;
-    if (!instance.state.doc.nodeAt(target.pos)) return;
+    const doc = instance.state.doc;
+    const node = doc.nodeAt(target.pos);
+    if (!node) return;
+    const { schema } = instance.state;
+
+    if (!node.isTextblock) {
+      // Tables, images, dividers… can only become plain text blocks; reuse the
+      // node's text so nothing visible is lost.
+      const text = node.textContent;
+      const textNode = text ? schema.text(text) : null;
+      let replacement: typeof node | null = null;
+      if (
+        kind === "paragraph" ||
+        kind === "h1" ||
+        kind === "h2" ||
+        kind === "h3"
+      ) {
+        const type =
+          kind === "paragraph" ? schema.nodes.paragraph : schema.nodes.heading;
+        const attrs =
+          kind === "paragraph" ? undefined : { level: Number(kind[1]) };
+        replacement = type.create(attrs, textNode);
+      } else if (kind === "quote") {
+        replacement = schema.nodes.blockquote.create(
+          null,
+          schema.nodes.paragraph.create(null, textNode),
+        );
+      } else if (kind === "code") {
+        replacement = schema.nodes.codeBlock.create(null, textNode);
+      } else if (kind.startsWith("callout-")) {
+        const callout = kind.slice("callout-".length) as CalloutType;
+        replacement = schema.nodes.blockquote.create(
+          { callout, calloutCollapsed: false },
+          schema.nodes.paragraph.create(null, textNode),
+        );
+      }
+      if (replacement) {
+        const tr = instance.state.tr.replaceWith(
+          target.pos,
+          target.pos + node.nodeSize,
+          replacement,
+        );
+        tr.setSelection(TextSelection.near(tr.doc.resolve(target.pos + 1)));
+        instance.view.dispatch(tr.scrollIntoView());
+      }
+      setBlockMenu(null);
+      setBlockHandle(null);
+      return;
+    }
+
+    // Textblocks (paragraphs/headings) cannot be a NodeSelection; place a text
+    // selection inside the block so list/heading/quote commands apply.
     instance.view.dispatch(
       instance.state.tr.setSelection(
-        NodeSelection.create(instance.state.doc, target.pos),
+        TextSelection.near(doc.resolve(target.pos + 1)),
       ),
     );
     const chain = instance.chain().focus();
@@ -2214,7 +2604,7 @@ export function MarkdownEditor({
       case "h1":
       case "h2":
       case "h3":
-        chain.toggleHeading({ level: Number(kind[1]) as 1 | 2 | 3 }).run();
+        chain.setHeading({ level: Number(kind[1]) as 1 | 2 | 3 }).run();
         break;
       case "bullet":
         chain.toggleBulletList().run();
@@ -2231,8 +2621,97 @@ export function MarkdownEditor({
       case "code":
         chain.toggleCodeBlock().run();
         break;
+      case "callout-info":
+      case "callout-tip":
+      case "callout-success":
+      case "callout-warning":
+      case "callout-danger": {
+        const callout = kind.slice("callout-".length) as CalloutType;
+        chain.setCallout(callout).run();
+        break;
+      }
       default:
         break;
+    }
+    setBlockMenu(null);
+    setBlockHandle(null);
+  };
+
+  /** Duplicate the menu's block right below itself in one undoable transaction. */
+  const duplicateBlock = () => {
+    const instance = editorRef.current;
+    const target = blockMenu;
+    if (!instance || !target) return;
+    const node = instance.state.doc.nodeAt(target.pos);
+    if (!node) return;
+    const insertPos = target.pos + node.nodeSize;
+    const { tr } = instance.state;
+    tr.insert(insertPos, node);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(insertPos + 1)));
+    instance.view.dispatch(tr.scrollIntoView());
+    setBlockMenu(null);
+    setBlockHandle(null);
+  };
+
+  /** Move the menu's block one sibling up or down in a single transaction. */
+  const moveBlockByMenu = (delta: -1 | 1) => {
+    const instance = editorRef.current;
+    const target = blockMenu;
+    if (!instance || !target) return;
+    const doc = instance.state.doc;
+    const node = doc.nodeAt(target.pos);
+    if (!node) return;
+    let index = -1;
+    doc.forEach((_child, offset, i) => {
+      if (offset === target.pos) index = i;
+    });
+    if (index < 0) return;
+    const prev = index > 0 ? doc.child(index - 1) : null;
+    const next = index < doc.childCount - 1 ? doc.child(index + 1) : null;
+    const plan = planSiblingMove({
+      index,
+      count: doc.childCount,
+      delta,
+      nodeStart: target.pos,
+      nodeSize: node.nodeSize,
+      offsetInNode: 1,
+      prevSize: prev?.nodeSize,
+      nextSize: next?.nodeSize,
+    });
+    if (!plan) return;
+    const { tr } = instance.state;
+    tr.delete(plan.from, plan.to);
+    tr.insert(plan.insertPos, node);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(plan.caret)));
+    instance.view.dispatch(tr.scrollIntoView());
+    setBlockMenu(null);
+    setBlockHandle(null);
+  };
+
+  /** Insert a table or divider at the menu's block (replacing an empty paragraph). */
+  const insertBlockFromMenu = (kind: "table" | "divider") => {
+    const instance = editorRef.current;
+    const target = blockMenu;
+    if (!instance || !target) return;
+    const doc = instance.state.doc;
+    const node = doc.nodeAt(target.pos);
+    if (!node) return;
+    const isEmptyParagraph =
+      node.type.name === "paragraph" && node.content.size === 0;
+    const { tr } = instance.state;
+    if (isEmptyParagraph) {
+      tr.setSelection(TextSelection.create(doc, target.pos + 1));
+    } else {
+      const insertPos = target.pos + node.nodeSize;
+      tr.insert(insertPos, instance.state.schema.nodes.paragraph.create());
+      tr.setSelection(TextSelection.create(tr.doc, insertPos + 1));
+    }
+    instance.view.dispatch(tr);
+    const chain = instance.chain().focus();
+    if (kind === "table") {
+      chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run();
+    } else {
+      chain.setHorizontalRule().run();
     }
     setBlockMenu(null);
     setBlockHandle(null);
@@ -2376,12 +2855,66 @@ export function MarkdownEditor({
 
   if (!editor) return null;
 
+  const bubbleWidth = toolbarWidth || BUBBLE_WIDTH_EST;
+  const bubbleLeft = Math.max(
+    12,
+    Math.min(
+      bubbleState.center - bubbleWidth / 2,
+      window.innerWidth - bubbleWidth - 12,
+    ),
+  );
+  let menuBlockIndex = -1;
+  if (blockMenu && editor) {
+    editor.state.doc.forEach((_node, offset, index) => {
+      if (offset === blockMenu.pos) menuBlockIndex = index;
+    });
+  }
+  const menuBlockCount = editor?.state.doc.childCount ?? 0;
+  const menuBlockIsTextblock =
+    blockMenu && editor
+      ? Boolean(editor.state.doc.nodeAt(blockMenu.pos)?.isTextblock)
+      : true;
+
+  const applyBubbleBlock = (
+    kind: "paragraph" | "h1" | "h2" | "h3" | "bullet" | "task" | "quote",
+  ) => {
+    if (!editor) return;
+    const chain = editor.chain().focus();
+    switch (kind) {
+      case "paragraph":
+        chain.setParagraph().run();
+        break;
+      case "h1":
+      case "h2":
+      case "h3":
+        chain.setHeading({ level: Number(kind[1]) as 1 | 2 | 3 }).run();
+        break;
+      case "bullet":
+        chain.toggleBulletList().run();
+        break;
+      case "task":
+        chain.toggleTaskList().run();
+        break;
+      case "quote":
+        chain.toggleBlockquote().run();
+        break;
+    }
+  };
+
+  const clearFormatting = () => {
+    if (!editor) return;
+    editor.chain().focus().unsetAllMarks().clearNodes().run();
+  };
+
   return (
     <div
       ref={scrollWrapRef}
-      className={`md-editor-scroll ${typewriterMode ? "typewriter" : ""}`}
+      className={`md-editor-scroll ${typewriterMode ? "typewriter" : ""}${
+        readOnly ? " is-readonly" : ""
+      }${immersiveFocus ? " is-immersive" : ""}`}
       onMouseMove={handleBlockMouseMove}
-      onMouseLeave={() => setBlockHandle(null)}
+      onMouseLeave={handleScrollMouseLeave}
+      onMouseDown={handleScrollMouseDown}
       onDragOver={handleEditorDragOver}
       onDrop={handleEditorDrop}
     >
@@ -2660,7 +3193,8 @@ export function MarkdownEditor({
         bubbleState.visible && !readOnly ? (
           <div
             className="floating-toolbar"
-            style={{ top: bubbleState.top, left: bubbleState.left }}
+            ref={toolbarRef}
+            style={{ top: bubbleState.top, left: bubbleLeft }}
             onMouseDown={(e) => e.preventDefault()}
           >
             {linkInputOpen ? (
@@ -2689,16 +3223,75 @@ export function MarkdownEditor({
               <>
                 <button
                   type="button"
-                  className={
+                  className={`tb-text ${
+                    editor.isActive("paragraph") &&
+                    !editor.isActive("bulletList") &&
+                    !editor.isActive("orderedList") &&
+                    !editor.isActive("taskList") &&
+                    !editor.isActive("blockquote")
+                      ? "active"
+                      : ""
+                  }`}
+                  onClick={() => applyBubbleBlock("paragraph")}
+                  title="正文"
+                >
+                  正文
+                </button>
+                <button
+                  type="button"
+                  className={`tb-text ${
+                    editor.isActive("heading", { level: 1 }) ? "active" : ""
+                  }`}
+                  onClick={() => applyBubbleBlock("h1")}
+                  title="一级标题"
+                >
+                  H1
+                </button>
+                <button
+                  type="button"
+                  className={`tb-text ${
                     editor.isActive("heading", { level: 2 }) ? "active" : ""
-                  }
-                  onClick={() =>
-                    editor.chain().focus().toggleHeading({ level: 2 }).run()
-                  }
+                  }`}
+                  onClick={() => applyBubbleBlock("h2")}
                   title="二级标题"
                 >
-                  <Heading2 size={15} />
+                  H2
                 </button>
+                <button
+                  type="button"
+                  className={`tb-text ${
+                    editor.isActive("heading", { level: 3 }) ? "active" : ""
+                  }`}
+                  onClick={() => applyBubbleBlock("h3")}
+                  title="三级标题"
+                >
+                  H3
+                </button>
+                <button
+                  type="button"
+                  className={editor.isActive("bulletList") ? "active" : ""}
+                  onClick={() => applyBubbleBlock("bullet")}
+                  title="无序列表"
+                >
+                  <List size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={editor.isActive("taskList") ? "active" : ""}
+                  onClick={() => applyBubbleBlock("task")}
+                  title="待办列表"
+                >
+                  <CheckSquare size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={editor.isActive("blockquote") ? "active" : ""}
+                  onClick={() => applyBubbleBlock("quote")}
+                  title="引用"
+                >
+                  <Quote size={15} />
+                </button>
+                <span className="floating-toolbar-divider" />
                 <button
                   type="button"
                   className={editor.isActive("bold") ? "active" : ""}
@@ -2746,6 +3339,14 @@ export function MarkdownEditor({
                   title="插入或编辑超链接"
                 >
                   <Link2 size={15} />
+                </button>
+                <span className="floating-toolbar-divider" />
+                <button
+                  type="button"
+                  onClick={clearFormatting}
+                  title="清除格式"
+                >
+                  <RemoveFormatting size={15} />
                 </button>
               </>
             )}
@@ -2799,12 +3400,13 @@ export function MarkdownEditor({
           <div
             className="block-handle"
             style={{ top: blockHandle.top, left: blockHandle.left }}
+            onMouseLeave={handleBlockHandleLeave}
           >
             <button
               type="button"
               className="block-handle-btn"
-              title="在下方插入段落"
-              onClick={insertParagraphBelow}
+              title="插入内容块"
+              onClick={handlePlusClick}
             >
               <Plus size={13} />
             </button>
@@ -2847,13 +3449,25 @@ export function MarkdownEditor({
             <button type="button" onClick={() => convertBlock("h3")}>
               <Heading3 size={13} /> 标题 3
             </button>
-            <button type="button" onClick={() => convertBlock("bullet")}>
+            <button
+              type="button"
+              disabled={!menuBlockIsTextblock}
+              onClick={() => convertBlock("bullet")}
+            >
               <List size={13} /> 无序列表
             </button>
-            <button type="button" onClick={() => convertBlock("ordered")}>
+            <button
+              type="button"
+              disabled={!menuBlockIsTextblock}
+              onClick={() => convertBlock("ordered")}
+            >
               <ListOrdered size={13} /> 有序列表
             </button>
-            <button type="button" onClick={() => convertBlock("task")}>
+            <button
+              type="button"
+              disabled={!menuBlockIsTextblock}
+              onClick={() => convertBlock("task")}
+            >
               <CheckSquare size={13} /> 任务列表
             </button>
             <button type="button" onClick={() => convertBlock("quote")}>
@@ -2861,6 +3475,60 @@ export function MarkdownEditor({
             </button>
             <button type="button" onClick={() => convertBlock("code")}>
               <Code2 size={13} /> 代码块
+            </button>
+            <div className="block-menu-divider" />
+            <div className="block-menu-title">高亮块</div>
+            <button type="button" onClick={() => convertBlock("callout-info")}>
+              <Info size={13} /> 提示块
+            </button>
+            <button type="button" onClick={() => convertBlock("callout-tip")}>
+              <Lightbulb size={13} /> 想法块
+            </button>
+            <button
+              type="button"
+              onClick={() => convertBlock("callout-success")}
+            >
+              <CheckCircle2 size={13} /> 成功块
+            </button>
+            <button
+              type="button"
+              onClick={() => convertBlock("callout-warning")}
+            >
+              <AlertTriangle size={13} /> 注意块
+            </button>
+            <button
+              type="button"
+              onClick={() => convertBlock("callout-danger")}
+            >
+              <OctagonAlert size={13} /> 危险块
+            </button>
+            <div className="block-menu-divider" />
+            <button type="button" onClick={() => insertBlockFromMenu("table")}>
+              <TableIcon size={13} /> 表格
+            </button>
+            <button
+              type="button"
+              onClick={() => insertBlockFromMenu("divider")}
+            >
+              <Minus size={13} /> 分割线
+            </button>
+            <div className="block-menu-divider" />
+            <button type="button" onClick={duplicateBlock}>
+              <Copy size={13} /> 复制一份
+            </button>
+            <button
+              type="button"
+              onClick={() => moveBlockByMenu(-1)}
+              disabled={menuBlockIndex <= 0}
+            >
+              <ArrowUp size={13} /> 上移
+            </button>
+            <button
+              type="button"
+              onClick={() => moveBlockByMenu(1)}
+              disabled={menuBlockIndex < 0 || menuBlockIndex >= menuBlockCount - 1}
+            >
+              <ArrowDown size={13} /> 下移
             </button>
             <div className="block-menu-divider" />
             <button type="button" onClick={insertParagraphBelow}>

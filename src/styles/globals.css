@@ -883,7 +883,8 @@ textarea {
 }
 
 .md-editor-scroll.typewriter {
-  padding-top: 30vh;
+  /* Only the bottom runway is padded; JS centres the caret line as you type,
+     so short documents keep their natural top position. */
   padding-bottom: 45vh;
 }
 
@@ -1280,6 +1281,8 @@ textarea {
   font-size: calc(16px * var(--editor-font-scale, 1));
   line-height: 1.82;
   color: var(--text-primary);
+  /* Make the blank canvas below short documents clickable. */
+  min-height: calc(100vh - 220px);
 }
 
 .noteva-prose h1 {
@@ -1335,6 +1338,22 @@ textarea {
   color: var(--text-muted);
   pointer-events: none;
   height: 0;
+}
+
+/* Faint hint on the focused empty paragraph (Feishu-style). Only while the
+   editor actually holds focus, and never in read-only, immersive or print. */
+.noteva-prose:focus-within p.is-empty-active::before {
+  content: "输入 / 插入内容块";
+  float: left;
+  color: var(--text-muted);
+  opacity: 0.55;
+  pointer-events: none;
+  height: 0;
+}
+
+.md-editor-scroll.is-readonly .noteva-prose p.is-empty-active::before,
+.md-editor-scroll.is-immersive .noteva-prose p.is-empty-active::before {
+  content: none;
 }
 
 .noteva-prose mark {
@@ -1743,6 +1762,21 @@ textarea {
 .floating-toolbar button.active {
   background: rgba(255, 255, 255, 0.16);
   color: #fff;
+}
+
+.floating-toolbar button.tb-text {
+  padding: 0 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.floating-toolbar-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: rgba(255, 255, 255, 0.18);
+  flex-shrink: 0;
 }
 
 .link-popover {
@@ -3432,27 +3466,33 @@ textarea {
 }
 
 /* ---- Block handles (hover rail left of a block) ---- */
+/* Quiet ghost buttons: no card, border or shadow; only the hovered button
+   picks up a soft background so the rail never reads as a white pill. */
 .block-handle {
   position: fixed;
   z-index: 55;
   display: flex;
   align-items: center;
-  gap: 1px;
-  padding: 1px;
-  border: 0.5px solid var(--ring-hairline);
-  border-radius: 6px;
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow-float);
+  gap: 2px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  opacity: 0.55;
+  transition: opacity 0.12s ease;
+}
+
+.block-handle:hover {
+  opacity: 1;
 }
 
 .block-handle-btn {
   width: 19px;
-  height: 20px;
+  height: 22px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: none;
-  border-radius: 4px;
+  border-radius: 5px;
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
@@ -3474,7 +3514,10 @@ textarea {
 .block-menu {
   position: fixed;
   z-index: 56;
-  width: 176px;
+  width: 188px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -3484,6 +3527,15 @@ textarea {
   border-radius: 9px;
   box-shadow: var(--shadow-modal);
   animation: modal-pop 0.12s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.block-menu button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.block-menu button:disabled:hover {
+  background: transparent;
 }
 
 .block-menu-title {
@@ -3764,6 +3816,9 @@ textarea {
   .callout-toggle,
   .floating-toolbar,
   .slash-menu,
+  .block-handle,
+  .block-menu,
+  .image-width-bar,
   .panel-resizer {
     display: none !important;
   }
@@ -3796,6 +3851,14 @@ textarea {
   .noteva-prose,
   .noteva-prose * {
     color: #1f1e1b !important;
+  }
+
+  .noteva-prose {
+    min-height: 0 !important;
+  }
+
+  .noteva-prose p.is-empty-active::before {
+    content: none !important;
   }
 
   .noteva-prose a {
