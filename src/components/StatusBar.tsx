@@ -11,6 +11,7 @@ import {
   Maximize2,
   MoreHorizontal,
   Palette,
+  Pilcrow,
   Printer,
   RefreshCw,
   Save,
@@ -29,6 +30,7 @@ interface StatusBarProps {
   markdownSourceMode: boolean;
   theme: ThemeMode;
   focusMode: boolean;
+  paragraphFocus: boolean;
   typewriterMode: boolean;
   pageWidth: PageWidthMode;
   editorZoom: number;
@@ -43,6 +45,7 @@ interface StatusBarProps {
   onToggleEol: (next: FileEol) => void;
   onCycleTheme: () => void;
   onToggleFocusMode: () => void;
+  onToggleParagraphFocus: () => void;
   onToggleTypewriterMode: () => void;
   onCyclePageWidth: () => void;
   onResetEditorZoom: () => void;
@@ -107,6 +110,7 @@ export function StatusBar({
   markdownSourceMode,
   theme,
   focusMode,
+  paragraphFocus,
   typewriterMode,
   pageWidth,
   editorZoom,
@@ -121,6 +125,7 @@ export function StatusBar({
   onToggleEol,
   onCycleTheme,
   onToggleFocusMode,
+  onToggleParagraphFocus,
   onToggleTypewriterMode,
   onCyclePageWidth,
   onResetEditorZoom,
@@ -321,6 +326,29 @@ export function StatusBar({
                 </span>
               </button>
               <div className="status-menu-divider" />
+              <div className="status-menu-section">写作模式</div>
+              <button
+                type="button"
+                onClick={runAndClose(onToggleParagraphFocus)}
+              >
+                <Pilcrow size={13} />
+                <span>段落专注</span>
+                {paragraphFocus ? (
+                  <span className="status-menu-value">开</span>
+                ) : (
+                  <span className="status-menu-value">F8</span>
+                )}
+              </button>
+              <button type="button" onClick={runAndClose(onToggleFocusMode)}>
+                <Maximize2 size={13} />
+                <span>专注模式</span>
+                {focusMode ? (
+                  <span className="status-menu-value">开</span>
+                ) : (
+                  <span className="status-menu-value">Ctrl+\</span>
+                )}
+              </button>
+              <div className="status-menu-divider" />
               <div className="status-menu-section">界面</div>
               <button
                 type="button"
@@ -329,11 +357,6 @@ export function StatusBar({
                 <AlignCenter size={13} />
                 <span>打字机模式</span>
                 {typewriterMode && <span className="status-menu-value">开</span>}
-              </button>
-              <button type="button" onClick={runAndClose(onToggleFocusMode)}>
-                <Maximize2 size={13} />
-                <span>专注模式</span>
-                {focusMode && <span className="status-menu-value">开</span>}
               </button>
               <button type="button" onClick={runAndClose(onOpenShortcuts)}>
                 <Keyboard size={13} />

@@ -22,6 +22,8 @@ interface EditorHostProps {
   session: DocumentSession;
   markdownSourceMode: boolean;
   typewriterMode: boolean;
+  paragraphFocus?: boolean;
+  immersiveFocus?: boolean;
   pendingCrashDraft: CrashDraftRecord | null;
   jumpToLine: { line: number; seq: number } | null;
   jumpToHeadingText: {
@@ -63,6 +65,8 @@ export function EditorHost({
   session,
   markdownSourceMode,
   typewriterMode,
+  paragraphFocus = false,
+  immersiveFocus = false,
   pendingCrashDraft,
   jumpToLine,
   jumpToHeadingText,
@@ -138,6 +142,8 @@ export function EditorHost({
                 initialContent={session.content}
                 readOnly={readOnly}
                 typewriterMode={typewriterMode}
+                paragraphFocus={paragraphFocus}
+                immersiveFocus={immersiveFocus}
                 jumpToHeadingText={jumpToHeadingText}
                 onOpenLocalLink={onOpenLocalLink}
                 pendingImageInsert={pendingImageInsert}

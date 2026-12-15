@@ -2,7 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { Extension } from "@tiptap/core";
-import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
+import {
+  NodeSelection,
+  Plugin,
+  PluginKey,
+  TextSelection,
+} from "@tiptap/pm/state";
 import { Decoration, DecorationSet, EditorView } from "@tiptap/pm/view";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
@@ -34,6 +39,7 @@ import {
   Heading1,
   Heading2,
   Heading3,
+  GripVertical,
   Highlighter,
   Info,
   Italic,
@@ -43,6 +49,7 @@ import {
   ListOrdered,
   Minus,
   OctagonAlert,
+  Plus,
   Quote,
   Rows,
   Search,
@@ -71,6 +78,7 @@ import { NotevaCodeBlock } from "./extensions/CodeBlockView";
 import { mdLowlight } from "./extensions/lowlight";
 import { alignTableColumnTransaction } from "./tableAlign";
 import { NotevaListItem } from "./extensions/NotevaListItem";
+import { ParagraphFocus } from "./extensions/ParagraphFocus";
 
 interface MarkdownEditorProps {
   /** Absolute path of the document, used to place pasted images beside it. */
@@ -79,6 +87,10 @@ interface MarkdownEditorProps {
   initialContent: string;
   readOnly?: boolean;
   typewriterMode?: boolean;
+  /** Dim all blocks except the one holding the caret (F8 / 段落专注). */
+  paragraphFocus?: boolean;
+  /** Immersive focus hides every editing aid, block handles included. */
+  immersiveFocus?: boolean;
   jumpToHeadingText?: {
     text: string;
     occurrence: number;
@@ -492,6 +504,8 @@ export function MarkdownEditor({
   initialContent,
   readOnly = false,
   typewriterMode = false,
+  paragraphFocus = false,
+  immersiveFocus = false,
   jumpToHeadingText,
   onOpenLocalLink,
   pendingImageInsert,
@@ -524,6 +538,24 @@ export function MarkdownEditor({
     top: number;
     left: number;
   }>({ visible: false, top: 0, left: 0 });
+  /** Hovered top-level block, anchored to viewport coordinates for the portal. */
+  const [blockHandle, setBlockHandle] = useState<{
+    pos: number;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [blockMenu, setBlockMenu] = useState<{
+    pos: number;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [blockDropLine, setBlockDropLine] = useState<{
+    top: number;
+    left: number;
+    width: number;
+  } | null>(null);
+  /** Range of the block being dragged by its handle (before-coordinates). */
+  const blockDragRef = useRef<{ from: number; to: number } | null>(null);
   const [recentSlash, setRecentSlash] = useState<string[]>(loadRecentSlash);
   const [findOpen, setFindOpen] = useState(false);
   const [findReplaceOpen, setFindReplaceOpen] = useState(false);
@@ -905,6 +937,7 @@ export function MarkdownEditor({
       }),
       CalloutBlockquote,
       FindHighlightExtension,
+      ParagraphFocus,
       Placeholder.configure({
         placeholder:
           "开始输入，或按 Ctrl+O / 拖入 .md 文件打开预览；键入 / 插入标题、表格、代码块...",
@@ -962,6 +995,9 @@ export function MarkdownEditor({
       handleKeyDown: (view, event) => {
         // Let the IME own Enter/arrow keys while composing; never intercept them.
         if (event.isComposing || event.keyCode === 229) return false;
+
+        // Any real keystroke means the pointer is no longer choosing a block.
+        setBlockHandle(null);
 
         // Ctrl/Cmd+Shift+V is the explicit plain-text paste escape hatch: flag
         // it so the paste handler inserts the clipboard verbatim even when it
@@ -1362,6 +1398,58 @@ export function MarkdownEditor({
   });
 
   editorRef.current = editor;
+
+  // Paragraph focus lives in plugin state, so toggling it never rebuilds the
+  // editor (selection, scroll and undo history all survive).
+  useEffect(() => {
+    if (!editor) return;
+    editor.commands.setParagraphFocus(paragraphFocus);
+  }, [editor, paragraphFocus]);
+
+  // Dismiss the block menu like any other overlay.
+  useEffect(() => {
+    if (!blockMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (target?.closest(".block-menu, .block-handle")) return;
+      setBlockMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setBlockMenu(null);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [blockMenu]);
+
+  // Editing aids disappear entirely in immersive focus or read-only.
+  useEffect(() => {
+    if (!immersiveFocus && !readOnly) return;
+    setBlockHandle(null);
+    setBlockMenu(null);
+  }, [immersiveFocus, readOnly]);
+
+  // Scrolling moves blocks out from under a viewport-anchored handle.
+  useEffect(() => {
+    const wrap = scrollWrapRef.current;
+    if (!wrap) return;
+    const hide = () => setBlockHandle(null);
+    wrap.addEventListener("scroll", hide, { passive: true });
+    return () => wrap.removeEventListener("scroll", hide);
+  }, []);
+
+  // A block handle belongs to text that was just edited; drop it on any update.
+  useEffect(() => {
+    if (!editor) return;
+    const hide = () => setBlockHandle(null);
+    editor.on("update", hide);
+    return () => {
+      editor.off("update", hide);
+    };
+  }, [editor]);
 
   // Dev-only hook so automated browser E2E can drive the rich-text engine deterministically.
   useEffect(() => {
@@ -1842,12 +1930,250 @@ export function MarkdownEditor({
     setLinkUrl("");
   };
 
+  /* ---- Block handles: hover a block to insert below, convert, copy, delete
+     or drag it. Everything renders through portals, so ProseMirror never has
+     its DOM moved out from under React (see CLAUDE.md invariant 8). ---- */
+
+  const domTopLevelBlocks = () => {
+    const instance = editorRef.current;
+    if (!instance) return [];
+    const children = Array.from(instance.view.dom.children).filter(
+      (el) => !el.classList.contains("ProseMirror-gapcursor"),
+    ) as HTMLElement[];
+    const doc = instance.state.doc;
+    let pos = 0;
+    return children.map((el, index) => {
+      const node = doc.child(index);
+      const start = pos;
+      pos += node?.nodeSize ?? 0;
+      return { el, pos: start, nodeSize: node?.nodeSize ?? 0 };
+    });
+  };
+
+  const blockAtPoint = (clientX: number, clientY: number) => {
+    const instance = editorRef.current;
+    if (!instance) return null;
+    const hit = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+    if (!hit || !instance.view.dom.contains(hit)) return null;
+    let el: HTMLElement | null = hit;
+    while (el && el.parentElement !== instance.view.dom) el = el.parentElement;
+    if (!el) return null;
+    return domTopLevelBlocks().find((block) => block.el === el) ?? null;
+  };
+
+  const handleBlockMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (readOnly || immersiveFocus || blockMenu) return;
+    const block = blockAtPoint(e.clientX, e.clientY);
+    if (!block) {
+      setBlockHandle((prev) => (prev ? null : prev));
+      return;
+    }
+    const rect = block.el.getBoundingClientRect();
+    const next = {
+      pos: block.pos,
+      top: Math.max(4, rect.top + 1),
+      left: Math.max(6, rect.left - 42),
+    };
+    setBlockHandle((prev) =>
+      prev &&
+      prev.pos === next.pos &&
+      Math.abs(prev.top - next.top) < 1 &&
+      Math.abs(prev.left - next.left) < 1
+        ? prev
+        : next,
+    );
+  };
+
+  const openBlockMenu = () => {
+    const anchor = blockHandle;
+    if (!anchor) return;
+    setBlockMenu({
+      pos: anchor.pos,
+      top: Math.max(8, Math.min(anchor.top, window.innerHeight - 320)),
+      left: Math.max(
+        8,
+        Math.min(anchor.left + 50, window.innerWidth - 190),
+      ),
+    });
+  };
+
+  const insertParagraphBelow = () => {
+    const instance = editorRef.current;
+    const target = blockMenu ?? blockHandle;
+    if (!instance || !target) return;
+    const node = instance.state.doc.nodeAt(target.pos);
+    if (!node) return;
+    const pos = target.pos + node.nodeSize;
+    const { tr } = instance.state;
+    tr.insert(pos, instance.state.schema.nodes.paragraph.create());
+    tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1)));
+    instance.view.dispatch(tr.scrollIntoView());
+    instance.commands.focus(pos + 1);
+    setBlockMenu(null);
+    setBlockHandle(null);
+  };
+
+  const convertBlock = (kind: string) => {
+    const instance = editorRef.current;
+    const target = blockMenu;
+    if (!instance || !target) return;
+    if (!instance.state.doc.nodeAt(target.pos)) return;
+    instance.view.dispatch(
+      instance.state.tr.setSelection(
+        NodeSelection.create(instance.state.doc, target.pos),
+      ),
+    );
+    const chain = instance.chain().focus();
+    switch (kind) {
+      case "paragraph":
+        chain.setParagraph().run();
+        break;
+      case "h1":
+      case "h2":
+      case "h3":
+        chain.toggleHeading({ level: Number(kind[1]) as 1 | 2 | 3 }).run();
+        break;
+      case "bullet":
+        chain.toggleBulletList().run();
+        break;
+      case "ordered":
+        chain.toggleOrderedList().run();
+        break;
+      case "task":
+        chain.toggleTaskList().run();
+        break;
+      case "quote":
+        chain.toggleBlockquote().run();
+        break;
+      case "code":
+        chain.toggleCodeBlock().run();
+        break;
+      default:
+        break;
+    }
+    setBlockMenu(null);
+    setBlockHandle(null);
+  };
+
+  const copyBlockMarkdown = async () => {
+    const instance = editorRef.current;
+    const target = blockMenu;
+    if (!instance || !target) return;
+    const node = instance.state.doc.nodeAt(target.pos);
+    if (!node) return;
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [node.toJSON()],
+    });
+    try {
+      await navigator.clipboard.writeText(md);
+    } catch {
+      // Clipboard permission denied: leave the document untouched.
+    }
+    setBlockMenu(null);
+    setBlockHandle(null);
+  };
+
+  const deleteBlock = () => {
+    const instance = editorRef.current;
+    const target = blockMenu;
+    if (!instance || !target) return;
+    const node = instance.state.doc.nodeAt(target.pos);
+    if (!node) return;
+    const { tr } = instance.state;
+    tr.delete(target.pos, target.pos + node.nodeSize);
+    if (tr.doc.childCount === 0) {
+      tr.insert(0, instance.state.schema.nodes.paragraph.create());
+    }
+    instance.view.dispatch(tr);
+    instance.commands.focus();
+    setBlockMenu(null);
+    setBlockHandle(null);
+  };
+
+  const startBlockDrag = (e: React.DragEvent<HTMLButtonElement>) => {
+    const instance = editorRef.current;
+    const target = blockHandle ?? blockMenu;
+    if (!instance || !target) return;
+    const node = instance.state.doc.nodeAt(target.pos);
+    if (!node) return;
+    blockDragRef.current = {
+      from: target.pos,
+      to: target.pos + node.nodeSize,
+    };
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", String(target.pos));
+  };
+
+  const dragBoundaryAt = (clientY: number) => {
+    const blocks = domTopLevelBlocks();
+    if (blocks.length === 0) return null;
+    for (const block of blocks) {
+      const rect = block.el.getBoundingClientRect();
+      if (clientY < rect.top + rect.height / 2) {
+        return {
+          pos: block.pos,
+          top: rect.top,
+          left: rect.left,
+          width: rect.width,
+        };
+      }
+    }
+    const last = blocks[blocks.length - 1];
+    const rect = last.el.getBoundingClientRect();
+    return {
+      pos: last.pos + last.nodeSize,
+      top: rect.bottom,
+      left: rect.left,
+      width: rect.width,
+    };
+  };
+
+  const handleEditorDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!blockDragRef.current) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    setBlockDropLine(dragBoundaryAt(e.clientY));
+  };
+
+  const handleEditorDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    const drag = blockDragRef.current;
+    blockDragRef.current = null;
+    setBlockDropLine(null);
+    if (!drag) return;
+    e.preventDefault();
+    const instance = editorRef.current;
+    const boundary = dragBoundaryAt(e.clientY);
+    if (!instance || !boundary) return;
+    if (boundary.pos === drag.from || boundary.pos === drag.to) return;
+    const node = instance.state.doc.nodeAt(drag.from);
+    if (!node) return;
+    const { tr } = instance.state;
+    tr.delete(drag.from, drag.to);
+    let insertPos = boundary.pos;
+    if (insertPos > drag.from) insertPos -= node.nodeSize;
+    insertPos = Math.max(0, Math.min(insertPos, tr.doc.content.size));
+    tr.insert(insertPos, node);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(insertPos + 1)));
+    instance.view.dispatch(tr.scrollIntoView());
+    setBlockHandle(null);
+  };
+
+  const endBlockDrag = () => {
+    blockDragRef.current = null;
+    setBlockDropLine(null);
+  };
+
   if (!editor) return null;
 
   return (
     <div
       ref={scrollWrapRef}
       className={`md-editor-scroll ${typewriterMode ? "typewriter" : ""}`}
+      onMouseMove={handleBlockMouseMove}
+      onMouseLeave={() => setBlockHandle(null)}
+      onDragOver={handleEditorDragOver}
+      onDrop={handleEditorDrop}
     >
       {findOpen && (
         <div
@@ -2233,6 +2559,107 @@ export function MarkdownEditor({
               );
             })}
           </div>
+        ) : null,
+        document.body,
+      )}
+
+      {createPortal(
+        blockHandle && !readOnly && !immersiveFocus ? (
+          <div
+            className="block-handle"
+            style={{ top: blockHandle.top, left: blockHandle.left }}
+          >
+            <button
+              type="button"
+              className="block-handle-btn"
+              title="在下方插入段落"
+              onClick={insertParagraphBelow}
+            >
+              <Plus size={13} />
+            </button>
+            <button
+              type="button"
+              className="block-handle-btn grip"
+              title="拖动排序，或打开块菜单"
+              onClick={openBlockMenu}
+              draggable
+              onDragStart={startBlockDrag}
+              onDragEnd={endBlockDrag}
+            >
+              <GripVertical size={13} />
+            </button>
+          </div>
+        ) : null,
+        document.body,
+      )}
+
+      {createPortal(
+        blockMenu && !readOnly && !immersiveFocus ? (
+          <div
+            className="block-menu"
+            style={{ top: blockMenu.top, left: blockMenu.left }}
+            role="menu"
+          >
+            <div className="block-menu-title">转换为</div>
+            <button
+              type="button"
+              onClick={() => convertBlock("paragraph")}
+            >
+              正文
+            </button>
+            <button type="button" onClick={() => convertBlock("h1")}>
+              <Heading1 size={13} /> 标题 1
+            </button>
+            <button type="button" onClick={() => convertBlock("h2")}>
+              <Heading2 size={13} /> 标题 2
+            </button>
+            <button type="button" onClick={() => convertBlock("h3")}>
+              <Heading3 size={13} /> 标题 3
+            </button>
+            <button type="button" onClick={() => convertBlock("bullet")}>
+              <List size={13} /> 无序列表
+            </button>
+            <button type="button" onClick={() => convertBlock("ordered")}>
+              <ListOrdered size={13} /> 有序列表
+            </button>
+            <button type="button" onClick={() => convertBlock("task")}>
+              <CheckSquare size={13} /> 任务列表
+            </button>
+            <button type="button" onClick={() => convertBlock("quote")}>
+              <Quote size={13} /> 引用
+            </button>
+            <button type="button" onClick={() => convertBlock("code")}>
+              <Code2 size={13} /> 代码块
+            </button>
+            <div className="block-menu-divider" />
+            <button type="button" onClick={insertParagraphBelow}>
+              <Plus size={13} /> 在下方插入段落
+            </button>
+            <button type="button" onClick={() => void copyBlockMarkdown()}>
+              复制 Markdown
+            </button>
+            <button
+              type="button"
+              className="danger"
+              onClick={deleteBlock}
+            >
+              <Trash2 size={13} /> 删除块
+            </button>
+          </div>
+        ) : null,
+        document.body,
+      )}
+
+      {createPortal(
+        blockDropLine ? (
+          <div
+            className="block-drop-indicator"
+            style={{
+              top: blockDropLine.top - 1,
+              left: blockDropLine.left,
+              width: blockDropLine.width,
+            }}
+          />
         ) : null,
         document.body,
       )}

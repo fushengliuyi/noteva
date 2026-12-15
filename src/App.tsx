@@ -167,6 +167,9 @@ export function App() {
   );
   const [rightPanel, setRightPanel] = useState<RightPanelTab>("none");
   const [focusMode, setFocusMode] = useState(false);
+  const [focusExitVisible, setFocusExitVisible] = useState(false);
+  const focusExitTimerRef = useRef<number | null>(null);
+  const [paragraphFocus, setParagraphFocus] = useState(false);
   const [typewriterMode, setTypewriterMode] = useState(false);
   const [pageWidth, setPageWidth] = useState<PageWidthMode>(loadPageWidth);
   const [editorZoom, setEditorZoom] = useState<number>(loadEditorZoom);
@@ -427,6 +430,49 @@ export function App() {
     setEditorZoom(1);
     showToast("正文字号已重置为 100%");
   }, [showToast]);
+
+  const revealFocusExit = useCallback(() => {
+    if (focusExitTimerRef.current !== null) {
+      window.clearTimeout(focusExitTimerRef.current);
+      focusExitTimerRef.current = null;
+    }
+    setFocusExitVisible(true);
+  }, []);
+
+  const scheduleFocusExitHide = useCallback(() => {
+    if (focusExitTimerRef.current !== null) {
+      window.clearTimeout(focusExitTimerRef.current);
+    }
+    focusExitTimerRef.current = window.setTimeout(() => {
+      focusExitTimerRef.current = null;
+      setFocusExitVisible(false);
+    }, 400);
+  }, []);
+
+  // Immersive focus: hovering the top edge reveals the exit chip, which fades
+  // back out ~400ms after the pointer leaves it.
+  useEffect(() => {
+    if (!focusMode) {
+      setFocusExitVisible(false);
+      return;
+    }
+    const onMove = (e: MouseEvent) => {
+      if (e.clientY <= 18) revealFocusExit();
+      else if (focusExitVisible) scheduleFocusExitHide();
+    };
+    window.addEventListener("mousemove", onMove);
+    return () => window.removeEventListener("mousemove", onMove);
+  }, [focusMode, focusExitVisible, revealFocusExit, scheduleFocusExitHide]);
+
+  useEffect(
+    () => () => {
+      if (focusExitTimerRef.current !== null) {
+        window.clearTimeout(focusExitTimerRef.current);
+        focusExitTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   const cyclePageWidth = useCallback(() => {
     const next =
@@ -1277,6 +1323,28 @@ export function App() {
   // Global keyboard shortcuts.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // F8 toggles paragraph focus (写作模式), except while a form field such
+      // as the find/replace input owns the keystroke.
+      if (e.key === "F8") {
+        const target = e.target instanceof HTMLElement ? e.target : null;
+        const tag = target?.tagName.toLowerCase() ?? "";
+        if (tag === "input" || tag === "textarea" || tag === "select") return;
+        e.preventDefault();
+        setParagraphFocus((v) => !v);
+        return;
+      }
+      // Esc leaves immersive focus only when no overlay is consuming it; an
+      // open menu finds its own Escape handler first.
+      if (e.key === "Escape" && focusMode) {
+        const overlayOpen = document.querySelector(
+          ".modal-backdrop, .slash-menu, .floating-toolbar, .status-menu, .editor-find-bar, .block-menu",
+        );
+        if (!overlayOpen) {
+          e.preventDefault();
+          setFocusMode(false);
+        }
+        return;
+      }
       // Alt+1…Alt+9 jumps straight to the n-th tab (Sublime-style).
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
         const digit = Number(e.key);
@@ -1362,6 +1430,7 @@ export function App() {
     adjustEditorZoom,
     cycleTab,
     flushActiveSave,
+    focusMode,
     handleNewUntitled,
     handleOpenFileDialog,
     handleOpenFolderDialog,
@@ -1764,6 +1833,19 @@ export function App() {
       )}
 
       <main className="main-pane">
+        {focusMode && (
+          <button
+            type="button"
+            className={`focus-exit-btn ${focusExitVisible ? "visible" : ""}`}
+            onMouseEnter={revealFocusExit}
+            onMouseLeave={scheduleFocusExitHide}
+            onClick={() => setFocusMode(false)}
+            title="退出专注模式 (Esc)"
+          >
+            退出专注 · Esc
+          </button>
+        )}
+        {!focusMode && (
         <header className="top-bar">
           <button
             type="button"
@@ -1815,6 +1897,7 @@ export function App() {
             </button>
           </div>
         </header>
+        )}
 
         <div className="stage-with-right">
           <section className="workspace-stage">
@@ -1823,6 +1906,8 @@ export function App() {
                 session={activeSession}
                 markdownSourceMode={markdownSourceMode}
                 typewriterMode={typewriterMode}
+                paragraphFocus={paragraphFocus}
+                immersiveFocus={focusMode}
                 pendingCrashDraft={activeCrashDraft}
                 jumpToLine={jumpToLine}
                 jumpToHeadingText={jumpToHeadingText}
@@ -1942,11 +2027,13 @@ export function App() {
           )}
         </div>
 
+        {!focusMode && (
         <StatusBar
           session={activeSession}
           markdownSourceMode={markdownSourceMode}
           theme={theme}
           focusMode={focusMode}
+          paragraphFocus={paragraphFocus}
           typewriterMode={typewriterMode}
           pageWidth={pageWidth}
           editorZoom={editorZoom}
@@ -1969,6 +2056,7 @@ export function App() {
             )
           }
           onToggleFocusMode={() => setFocusMode((v) => !v)}
+          onToggleParagraphFocus={() => setParagraphFocus((v) => !v)}
           onToggleTypewriterMode={() => setTypewriterMode((v) => !v)}
           onCyclePageWidth={cyclePageWidth}
           onResetEditorZoom={resetEditorZoom}
@@ -2006,6 +2094,7 @@ export function App() {
           onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
           onOpenUpdate={() => setUpdateOpen(true)}
         />
+        )}
       </main>
 
       {dragActive && (
