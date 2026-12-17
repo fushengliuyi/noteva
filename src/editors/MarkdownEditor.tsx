@@ -125,6 +125,11 @@ interface MarkdownEditorProps {
     docKey: string;
   } | null;
   onPendingImageConsumed?: () => void;
+  /** Reading scroll position (px) to restore after mounting this document. */
+  initialScrollTop?: number;
+  onScrollTopChange?: (scrollTop: number) => void;
+  /** Only the focused pane exposes window.__notevaEditor in dev builds. */
+  exposeDevHook?: boolean;
   onChange: (markdown: string) => void;
 }
 
@@ -571,6 +576,9 @@ export function MarkdownEditor({
   onOpenLocalLink,
   pendingImageInsert,
   onPendingImageConsumed,
+  initialScrollTop = 0,
+  onScrollTopChange,
+  exposeDevHook = true,
   onChange,
 }: MarkdownEditorProps) {
   const initialSplit = useMemo(
@@ -672,6 +680,13 @@ export function MarkdownEditor({
   // Set by Ctrl/Cmd+Shift+V so the next paste stays verbatim plain text.
   const plainPasteRef = useRef(false);
   const loadedDocKeyRef = useRef<string>(docKey);
+  /**
+   * Last markdown this editor pushed up to App. When the same document is open
+   * in both split panes, the other editor's edits flow back through the session
+   * as a new `initialContent`; comparing against this avoids echoing our own
+   * change back into ProseMirror.
+   */
+  const lastEmittedRef = useRef<string>(initialContent);
   const editorRef = useRef<ReturnType<typeof useEditor>>(null);
   const docPathRef = useRef<string | null>(docPath ?? null);
   docPathRef.current = docPath ?? null;
@@ -682,6 +697,12 @@ export function MarkdownEditor({
   /** Highest drag-drop image seq already inserted; the prop is replayable. */
   const pendingImageSeqRef = useRef(0);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
+  const initialScrollTopRef = useRef<number>(initialScrollTop);
+  const onScrollTopChangeRef = useRef(onScrollTopChange);
+  onScrollTopChangeRef.current = onScrollTopChange;
+  // Suppress scroll-memory updates while a smooth restore animation is still
+  // in flight, so intermediate frames don't overwrite the saved position.
+  const restoringScrollRef = useRef(false);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   /** Typewriter centring only follows keyboard-driven caret moves. */
   const lastInputRef = useRef<"keyboard" | "mouse" | null>(null);
@@ -720,7 +741,9 @@ export function MarkdownEditor({
 
   const emitMarkdown = (instance: NonNullable<ReturnType<typeof useEditor>>) => {
     const bodyMd = tiptapJsonToMarkdown(instance.getJSON());
-    onChange(combineFrontmatter(frontmatterRef.current, bodyMd));
+    const markdown = combineFrontmatter(frontmatterRef.current, bodyMd);
+    lastEmittedRef.current = markdown;
+    onChange(markdown);
   };
 
   /**
@@ -1752,6 +1775,54 @@ export function MarkdownEditor({
     setBlockMenu(null);
   }, [immersiveFocus, readOnly]);
 
+  // Restore the reading position remembered for this document/pane, smoothly
+  // once the content has been laid out. Runs once per mounted editor instance.
+  useEffect(() => {
+    const wrap = scrollWrapRef.current;
+    const target = initialScrollTopRef.current;
+    if (!wrap || target <= 0) return;
+    let cancelled = false;
+    let raf = 0;
+    let fallbackTimer: number | undefined;
+    let releaseTimer: number | undefined;
+    const release = () => {
+      restoringScrollRef.current = false;
+    };
+    restoringScrollRef.current = true;
+    raf = requestAnimationFrame(() => {
+      if (cancelled) return;
+      const start = wrap.scrollTop;
+      if (typeof wrap.scrollTo === "function") {
+        wrap.scrollTo({ top: target, behavior: "smooth" });
+      } else {
+        wrap.scrollTop = target;
+      }
+      // Some environments (including headless Chromium) skip smooth scrollTo
+      // on nested scrollers; fall back to an instant jump when nothing moved.
+      fallbackTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        if (
+          Math.abs(wrap.scrollTop - start) <= 1 &&
+          Math.abs(wrap.scrollTop - target) > 1
+        ) {
+          wrap.scrollTop = target;
+        }
+      }, 120);
+      wrap.addEventListener("scrollend", release, { once: true });
+      releaseTimer = window.setTimeout(release, 800);
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+      if (releaseTimer !== undefined) window.clearTimeout(releaseTimer);
+      wrap.removeEventListener("scrollend", release);
+      restoringScrollRef.current = false;
+    };
+    // The scroll container only exists once TipTap has created the editor
+    // instance (before that the component renders null), so wait for it.
+  }, [editor]);
+
   // Scrolling moves viewport-anchored overlays out from under their anchors:
   // hide the block handle, floating toolbar and image width bar, and pause
   // typewriter centring until the next keystroke.
@@ -1759,6 +1830,9 @@ export function MarkdownEditor({
     const wrap = scrollWrapRef.current;
     if (!wrap) return;
     const onScroll = () => {
+      if (!restoringScrollRef.current) {
+        onScrollTopChangeRef.current?.(wrap.scrollTop);
+      }
       setBlockHandle(null);
       setBubbleState((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       setImageBar((prev) => (prev ? null : prev));
@@ -1772,7 +1846,7 @@ export function MarkdownEditor({
       wrap.removeEventListener("scroll", onScroll);
       wrap.removeEventListener("wheel", onWheel);
     };
-  }, []);
+  }, [editor]);
 
   // Measure the floating toolbar's real width so narrow windows clamp it inside
   // the viewport instead of relying on a fixed guess.
@@ -1875,21 +1949,22 @@ export function MarkdownEditor({
 
   // Dev-only hook so automated browser E2E can drive the rich-text engine deterministically.
   useEffect(() => {
-    if (import.meta.env.DEV && editor) {
-      (window as unknown as { __notevaEditor?: unknown }).__notevaEditor = editor;
-    }
+    const w = window as unknown as { __notevaEditor?: unknown };
+    if (!import.meta.env.DEV || !editor || !exposeDevHook) return;
+    w.__notevaEditor = editor;
     return () => {
-      if (import.meta.env.DEV) {
-        delete (window as unknown as { __notevaEditor?: unknown }).__notevaEditor;
+      if (import.meta.env.DEV && w.__notevaEditor === editor) {
+        delete w.__notevaEditor;
       }
     };
-  }, [editor]);
+  }, [editor, exposeDevHook]);
 
   useEffect(() => {
     if (!editor) return;
     if (loadedDocKeyRef.current === docKey) return;
     loadedDocKeyRef.current = docKey;
     const split = extractFrontmatter(initialContent);
+    lastEmittedRef.current = initialContent;
     setFrontmatter(split.frontmatter);
     frontmatterRef.current = split.frontmatter;
     setFmExpanded(false);
@@ -1920,6 +1995,47 @@ export function MarkdownEditor({
     clearFindTr.setMeta(findHighlightKey, { matches: [], activeIndex: 0 });
     editor.view.dispatch(clearFindTr);
   }, [docKey, initialContent, readOnly, editor]);
+
+  // Keep two panes showing the same document in sync: another editor (or a
+  // session update) changed the document text while our docKey stayed the
+  // same. Apply it without stealing scroll position, selection or focus.
+  useEffect(() => {
+    if (!editor) return;
+    if (loadedDocKeyRef.current !== docKey) return;
+    if (initialContent === lastEmittedRef.current) return;
+    const currentMd = combineFrontmatter(
+      frontmatterRef.current,
+      tiptapJsonToMarkdown(editor.getJSON()),
+    );
+    lastEmittedRef.current = initialContent;
+    if (currentMd === initialContent) return;
+    const split = extractFrontmatter(initialContent);
+    if (split.frontmatter !== frontmatterRef.current) {
+      setFrontmatter(split.frontmatter);
+      frontmatterRef.current = split.frontmatter;
+    }
+    const wrap = scrollWrapRef.current;
+    const prevTop = wrap?.scrollTop ?? 0;
+    const { from, to } = editor.state.selection;
+    editor.commands.setContent(
+      markdownToHtml(split.body, imageOptionsForPath(docPathRef.current)),
+      false,
+    );
+    if (wrap) {
+      wrap.scrollTop = prevTop;
+      requestAnimationFrame(() => {
+        if (scrollWrapRef.current === wrap) wrap.scrollTop = prevTop;
+      });
+    }
+    try {
+      const size = editor.state.doc.content.size;
+      const anchor = Math.min(from, size);
+      const head = Math.min(to, size);
+      editor.commands.setTextSelection({ from: anchor, to: head });
+    } catch {
+      // Selection cannot be mapped across a full replacement; leave default.
+    }
+  }, [initialContent, docKey, editor]);
 
   // Images dropped from the OS: App archived the file into assets/ and hands
   // the result here. `seq` makes the prop replayable without double-inserting
@@ -2370,7 +2486,9 @@ export function MarkdownEditor({
     frontmatterRef.current = nextFm;
     if (editor) {
       const bodyMd = tiptapJsonToMarkdown(editor.getJSON());
-      onChange(combineFrontmatter(nextFm, bodyMd));
+      const markdown = combineFrontmatter(nextFm, bodyMd);
+      lastEmittedRef.current = markdown;
+      onChange(markdown);
     }
   };
 

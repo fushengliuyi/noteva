@@ -50,6 +50,20 @@ export interface SessionTabSnapshot {
   /** Disk sha256 the buffered content was based on when the snapshot was saved. */
   baseDiskSha256?: string;
   untitledSeq?: number | null;
+  /** Pinned tabs stay at the left of their pane and ignore close shortcuts. */
+  pinned?: boolean;
+  /** Last reading scroll position (px) of this document. */
+  scrollTop?: number;
+}
+
+/** Saved left/right split layout. Tab identifiers are paths or `untitled:<n>`. */
+export interface SessionSplitSnapshot {
+  ratio: number;
+  activePane: "left" | "right";
+  leftOrder: string[];
+  rightOrder: string[];
+  leftActive: string | null;
+  rightActive: string | null;
 }
 
 export interface SessionSnapshot {
@@ -57,6 +71,7 @@ export interface SessionSnapshot {
   activeTab: string | null;
   sidebarOpen: boolean;
   tabs: SessionTabSnapshot[];
+  split?: SessionSplitSnapshot | null;
 }
 
 export interface SavedImageAsset {
@@ -96,6 +111,8 @@ export interface DocumentSession {
   sizeBytes: number;
   isLargeFile: boolean;
   isDirty: boolean;
+  /** Pinned tabs stay at the left of their pane and resist Ctrl+W / close. */
+  pinned: boolean;
   reloadVersion: number;
   saveState: DocumentSaveState;
   lastSavedAt: number | null;

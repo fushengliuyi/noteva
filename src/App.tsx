@@ -13,11 +13,34 @@ import { PanelResizer } from "./components/PanelResizer";
 import { SearchModal } from "./components/SearchModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { Sidebar } from "./components/Sidebar";
+import { SplitDivider } from "./components/SplitDivider";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { UpdateModal, type UpdatePhase } from "./components/UpdateModal";
 import { baseNameOf, editorKindFor, extensionOf } from "./core/fileKind";
 import { extractOutline, outlineOccurrence } from "./core/outline";
+import {
+  activePaneKey,
+  addTabToPane,
+  createDefaultPaneLayout,
+  cyclePaneTab,
+  focusPane,
+  isSplitOpen,
+  layoutFromSnapshot,
+  openInSplit,
+  removeKeyFromPane,
+  removeKeysFromLayout,
+  reorderPaneKeys,
+  reorderPinnedInLayout,
+  replaceKeyInLayout,
+  scrollPositionKey,
+  selectPaneTab,
+  selectPaneTabs,
+  setSplitRatio,
+  type DropPlacement,
+  type PaneId,
+  type PaneLayout,
+} from "./core/paneLayout";
 import { joinFolderPath, parentDirOf, resolveDocumentLink } from "./core/paths";
 import {
   checkForUpdate,
@@ -149,6 +172,7 @@ function createUntitledSession(seq: number): DocumentSession {
     sizeBytes: 0,
     isLargeFile: false,
     isDirty: false,
+    pinned: false,
     reloadVersion: 0,
     saveState: "clean",
     lastSavedAt: null,
@@ -184,7 +208,7 @@ export function App() {
   const [recentFiles, setRecentFiles] = useState<RecentFile[]>([]);
 
   const [tabs, setTabs] = useState<DocumentSession[]>([]);
-  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [paneLayout, setPaneLayout] = useState<PaneLayout>(createDefaultPaneLayout);
   const [markdownSourceMode, setMarkdownSourceMode] = useState(false);
   const [crashDrafts, setCrashDrafts] = useState<CrashDraftRecord[]>([]);
 
@@ -225,13 +249,23 @@ export function App() {
   } | null>(null);
   const imageInsertSeqRef = useRef(0);
 
+  const activeKey = activePaneKey(paneLayout);
+  const splitOpen = isSplitOpen(paneLayout);
   const activeSession = useMemo(
     () => tabs.find((t) => t.key === activeKey) ?? null,
     [tabs, activeKey],
   );
+  const leftTabs = useMemo(
+    () => selectPaneTabs(tabs, paneLayout.left.keys),
+    [tabs, paneLayout.left.keys],
+  );
 
   const tabsRef = useRef<DocumentSession[]>(tabs);
   tabsRef.current = tabs;
+  const paneLayoutRef = useRef<PaneLayout>(paneLayout);
+  paneLayoutRef.current = paneLayout;
+  const activePaneRef = useRef<PaneId>(paneLayout.activePane);
+  activePaneRef.current = paneLayout.activePane;
   const activeSessionRef = useRef<DocumentSession | null>(activeSession);
   activeSessionRef.current = activeSession;
   const markdownSourceModeRef = useRef(markdownSourceMode);
@@ -240,6 +274,38 @@ export function App() {
   activeKeyRef.current = activeKey;
   const folderRef = useRef<AuthorizedPath | null>(folder);
   folderRef.current = folder;
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  // Per-document scroll memory keyed by pane + tab key, so the same document
+  // open in both panes keeps two independent reading positions. Persisted in
+  // the Hot Exit snapshot (AppData only).
+  const scrollPositionsRef = useRef<Map<string, number>>(new Map());
+  const scrollPersistTimerRef = useRef<number | null>(null);
+
+  /**
+   * Synchronous pane-layout commit: refs update immediately (handlers often
+   * read them right after), then React renders. An updater returning the same
+   * layout reference is a no-op so focus events on the active pane stay cheap.
+   */
+  const applyPaneLayout = useCallback(
+    (updater: (layout: PaneLayout) => PaneLayout) => {
+      const current = paneLayoutRef.current;
+      const proposed = updater(current);
+      if (proposed === current) return;
+      // Normalize in place; the helper returns a fresh coherent layout.
+      const next =
+        proposed.left === current.left &&
+        proposed.right === current.right &&
+        proposed.activePane === current.activePane &&
+        proposed.ratio === current.ratio
+          ? current
+          : proposed;
+      paneLayoutRef.current = next;
+      activePaneRef.current = next.activePane;
+      activeKeyRef.current = activePaneKey(next);
+      setPaneLayout(next);
+    },
+    [],
+  );
 
   const untitledSeqRef = useRef(0);
   // Debounced WAL/auto-save timers keyed by tab key. A single shared timer let a
@@ -289,6 +355,26 @@ export function App() {
    * snapshot lives in AppData behind `save_session`.
    */
   const buildSessionSnapshot = useCallback((): SessionSnapshot => {
+    const layout = paneLayoutRef.current;
+    const tabId = (key: string): string => {
+      const tab = tabsRef.current.find((item) => item.key === key);
+      return tab ? (tab.path ?? tab.key) : key;
+    };
+    const scrollTopFor = (key: string): number => {
+      const scroll = scrollPositionsRef.current;
+      const activePane = layout.activePane;
+      const order: PaneId[] =
+        activePane === "right" && layout.right.keys.includes(key)
+          ? ["right", "left"]
+          : ["left", "right"];
+      for (const pane of order) {
+        const value = scroll.get(scrollPositionKey(pane, key));
+        if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+          return value;
+        }
+      }
+      return 0;
+    };
     return {
       folder: folderRef.current?.path ?? null,
       activeTab: activeKeyRef.current,
@@ -302,7 +388,19 @@ export function App() {
         dirty: tab.isDirty,
         baseDiskSha256: tab.diskSha256,
         untitledSeq: tab.path ? null : untitledSeqOf(tab.key),
+        pinned: tab.pinned,
+        scrollTop: scrollTopFor(tab.key),
       })),
+      split: isSplitOpen(layout)
+        ? {
+            ratio: layout.ratio,
+            activePane: layout.activePane,
+            leftOrder: layout.left.keys.map(tabId),
+            rightOrder: layout.right.keys.map(tabId),
+            leftActive: layout.left.active ? tabId(layout.left.active) : null,
+            rightActive: layout.right.active ? tabId(layout.right.active) : null,
+          }
+        : null,
     };
   }, []);
 
@@ -313,6 +411,36 @@ export function App() {
       // Session persistence is a convenience; never surface failures.
     }
   }, [buildSessionSnapshot]);
+
+  const scheduleScrollPersist = useCallback(() => {
+    if (!sessionReadyRef.current) return;
+    if (scrollPersistTimerRef.current !== null) {
+      window.clearTimeout(scrollPersistTimerRef.current);
+    }
+    scrollPersistTimerRef.current = window.setTimeout(() => {
+      scrollPersistTimerRef.current = null;
+      void persistSessionNow();
+    }, SESSION_SAVE_DEBOUNCE_MS);
+  }, [persistSessionNow]);
+
+  const handleScrollTopChange = useCallback(
+    (paneId: PaneId, key: string, scrollTop: number) => {
+      scrollPositionsRef.current.set(scrollPositionKey(paneId, key), scrollTop);
+      scheduleScrollPersist();
+    },
+    [scheduleScrollPersist],
+  );
+
+  const migrateScrollPositions = useCallback((oldKey: string, newKey: string) => {
+    if (oldKey === newKey) return;
+    for (const paneId of ["left", "right"] as PaneId[]) {
+      const from = scrollPositionKey(paneId, oldKey);
+      const value = scrollPositionsRef.current.get(from);
+      if (value === undefined) continue;
+      scrollPositionsRef.current.delete(from);
+      scrollPositionsRef.current.set(scrollPositionKey(paneId, newKey), value);
+    }
+  }, []);
 
   const checkUpdates = useCallback(
     async (manual: boolean) => {
@@ -787,9 +915,12 @@ export function App() {
           errorMessage: undefined,
         };
         setTabs((prev) => prev.map((t) => (t.key === target.key ? updated : t)));
-        if (activeKeyRef.current === target.key) {
-          setActiveKey(updated.key);
-        }
+        applyPaneLayout((layout) =>
+          replaceKeyInLayout(layout, (key) =>
+            key === target.key ? updated.key : key,
+          ),
+        );
+        migrateScrollPositions(target.key, updated.key);
         setCrashDrafts((prev) => prev.filter((d) => d.path !== updated.path));
         void refreshRecents();
         if (folder && pathIsUnder(authorized.path, folder.path)) {
@@ -802,7 +933,15 @@ export function App() {
         return null;
       }
     },
-    [folder, recordDiskFingerprint, refreshFolder, refreshRecents, showToast],
+    [
+      applyPaneLayout,
+      folder,
+      migrateScrollPositions,
+      recordDiskFingerprint,
+      refreshFolder,
+      refreshRecents,
+      showToast,
+    ],
   );
 
   const openFolderPath = useCallback(
@@ -822,13 +961,19 @@ export function App() {
   );
 
   const openPath = useCallback(
-    async (rawPath: string, opts?: { jumpLine?: number }) => {
+    async (
+      rawPath: string,
+      opts?: { jumpLine?: number; pane?: PaneId; split?: boolean },
+    ) => {
       const normalized = normalizePath(rawPath);
+      const targetPane: PaneId = opts?.split
+        ? "right"
+        : (opts?.pane ?? paneLayoutRef.current.activePane);
       const existing = tabsRef.current.find(
         (t) => t.path !== null && normalizePath(t.path) === normalized,
       );
       if (existing) {
-        setActiveKey(existing.key);
+        applyPaneLayout((layout) => addTabToPane(layout, targetPane, existing.key));
         if (opts?.jumpLine) {
           setJumpToLine({ line: opts.jumpLine, seq: Date.now() });
         }
@@ -862,6 +1007,7 @@ export function App() {
           sizeBytes: payload.sizeBytes,
           isLargeFile: payload.isLargeFile,
           isDirty: false,
+          pinned: false,
           reloadVersion: 0,
           saveState: "clean",
           lastSavedAt: null,
@@ -871,7 +1017,9 @@ export function App() {
           if (prev.some((t) => t.key === session.key)) return prev;
           return [...prev, session];
         });
-        setActiveKey(session.key);
+        applyPaneLayout((layout) =>
+          addTabToPane(layout, targetPane, session.key),
+        );
         setJumpToLine(
           opts?.jumpLine ? { line: opts.jumpLine, seq: Date.now() } : null,
         );
@@ -880,7 +1028,14 @@ export function App() {
         showToast(`无法打开文件：${(err as Error)?.message ?? err}`);
       }
     },
-    [flushActiveSave, openFolderPath, recordDiskFingerprint, refreshRecents, showToast],
+    [
+      applyPaneLayout,
+      flushActiveSave,
+      openFolderPath,
+      recordDiskFingerprint,
+      refreshRecents,
+      showToast,
+    ],
   );
   const openPathRef = useRef(openPath);
   openPathRef.current = openPath;
@@ -908,18 +1063,48 @@ export function App() {
       setSidebarOpen(snapshot.sidebarOpen);
 
       const restored: DocumentSession[] = [];
+      // Map snapshot tab identifiers (path or untitled:<n>) to the restored
+      // session keys; authorized paths can differ in case/separators.
+      const idToKey = new Map<string, string>();
+      const normalizedIdToKey = new Map<string, string>();
+      const restoredScroll = new Map<string, number>();
+      const registerId = (id: string, key: string) => {
+        idToKey.set(id, key);
+        if (!id.startsWith("untitled:")) {
+          normalizedIdToKey.set(normalizePath(id), key);
+        }
+      };
+      const resolveId = (id: string | null | undefined): string | null => {
+        if (!id) return null;
+        const exact = idToKey.get(id);
+        if (exact) return exact;
+        if (/^untitled:\d+$/.test(id)) return null;
+        return normalizedIdToKey.get(normalizePath(id)) ?? null;
+      };
+
       for (const tab of snapshot.tabs) {
         if (!isActive()) return null;
+        const scrollTop =
+          typeof tab.scrollTop === "number" &&
+          Number.isFinite(tab.scrollTop) &&
+          tab.scrollTop > 0
+            ? tab.scrollTop
+            : 0;
+        const pinned = Boolean(tab.pinned);
         if (!tab.path) {
           const seq = tab.untitledSeq ?? untitledSeqRef.current + 1;
           untitledSeqRef.current = Math.max(untitledSeqRef.current, seq);
+          const key = `untitled:${seq}`;
           restored.push({
             ...createUntitledSession(seq),
             fileName: tab.fileName || `未命名-${seq}.md`,
             content: tab.content,
             isDirty: tab.content.length > 0,
             saveState: tab.content.length > 0 ? "dirty" : "clean",
+            pinned,
           });
+          registerId(key, key);
+          restoredScroll.set(key, scrollTop);
           continue;
         }
         try {
@@ -960,6 +1145,7 @@ export function App() {
             sizeBytes: payload.sizeBytes,
             isLargeFile: payload.isLargeFile,
             isDirty: useBuffer,
+            pinned,
             reloadVersion: 0,
             saveState: useBuffer
               ? externalChange
@@ -968,38 +1154,47 @@ export function App() {
               : "clean",
             lastSavedAt: null,
           });
+          registerId(tab.path, authorized.path);
+          idToKey.set(authorized.path, authorized.path);
+          restoredScroll.set(authorized.path, scrollTop);
         } catch {
           // File was deleted or is no longer accessible: skip it silently.
         }
       }
 
       if (!isActive()) return null;
-      const savedActive = snapshot.activeTab;
-      const activeKey =
-        (savedActive &&
-          restored.find(
-            (t) =>
-              t.key === savedActive ||
-              normalizePath(t.key) === normalizePath(savedActive),
-          )?.key) ||
-        restored[0]?.key ||
-        null;
+      const layout = layoutFromSnapshot(
+        snapshot.split ?? null,
+        snapshot.activeTab,
+        restored.map((t) => t.key),
+        resolveId,
+      );
+      // Seed the in-memory scroll memory for the panes each restored tab sits
+      // in; both panes get the saved value if a document is shown in both.
+      for (const paneId of ["left", "right"] as PaneId[]) {
+        for (const key of layout[paneId].keys) {
+          const top = restoredScroll.get(key);
+          if (top !== undefined) {
+            scrollPositionsRef.current.set(scrollPositionKey(paneId, key), top);
+          }
+        }
+      }
       setTabs(restored);
-      setActiveKey(activeKey);
+      applyPaneLayout(() => layout);
       setMarkdownSourceMode(false);
-      return { tabs: restored, activeKey };
+      return { tabs: restored, activeKey: activePaneKey(layout) };
     },
-    [openFolderPath, recordDiskFingerprint],
+    [applyPaneLayout, openFolderPath, recordDiskFingerprint],
   );
 
-  const cycleTab = useCallback((delta: number) => {
-    const list = tabsRef.current;
-    if (list.length < 2) return;
-    const index = list.findIndex((t) => t.key === activeKeyRef.current);
-    const next =
-      index < 0 ? list[0] : list[(index + delta + list.length) % list.length];
-    setActiveKey(next.key);
-  }, []);
+  const cycleTab = useCallback(
+    (delta: number) => {
+      const layout = paneLayoutRef.current;
+      const next = cyclePaneTab(layout, layout.activePane, delta);
+      if (next !== layout) applyPaneLayout(() => next);
+    },
+    [applyPaneLayout],
+  );
 
   const reopenClosedTab = useCallback(() => {
     const snapshot = closedTabsRef.current.pop();
@@ -1019,18 +1214,22 @@ export function App() {
     setTabs((prev) =>
       prev.some((t) => t.key === snapshot.key) ? prev : [...prev, snapshot],
     );
-    setActiveKey(snapshot.key);
+    applyPaneLayout((layout) =>
+      addTabToPane(layout, layout.activePane, snapshot.key),
+    );
     setMarkdownSourceMode(false);
-  }, [showToast]);
+  }, [applyPaneLayout, showToast]);
 
   const handleNewUntitled = useCallback(() => {
     const seq = untitledSeqRef.current + 1;
     untitledSeqRef.current = seq;
     const session = createUntitledSession(seq);
     setTabs((prev) => [...prev, session]);
-    setActiveKey(session.key);
+    applyPaneLayout((layout) =>
+      addTabToPane(layout, layout.activePane, session.key),
+    );
     setMarkdownSourceMode(false);
-  }, []);
+  }, [applyPaneLayout]);
 
   const handleOpenFileDialog = useCallback(async () => {
     try {
@@ -1085,15 +1284,18 @@ export function App() {
       if ((restored?.tabs.length ?? 0) === 0 && pending.length === 0) {
         const seq = untitledSeqRef.current + 1;
         untitledSeqRef.current = seq;
-        setTabs([createUntitledSession(seq)]);
-        setActiveKey(`untitled:${seq}`);
+        const session = createUntitledSession(seq);
+        setTabs([session]);
+        applyPaneLayout(() =>
+          addTabToPane(createDefaultPaneLayout(), "left", session.key),
+        );
       }
       sessionReadyRef.current = true;
     })();
     return () => {
       active = false;
     };
-  }, [restoreSession]);
+  }, [applyPaneLayout, restoreSession]);
 
   // Hot Exit: debounce a session snapshot after any tab/selection change so a
   // crash or a force-close loses at most the last few keystrokes.
@@ -1103,7 +1305,7 @@ export function App() {
       void persistSessionNow();
     }, SESSION_SAVE_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [tabs, activeKey, folder, sidebarOpen, persistSessionNow]);
+  }, [tabs, paneLayout, folder, sidebarOpen, persistSessionNow]);
 
   // Drag & drop from Explorer / Finder: open dropped files or folders.
   useEffect(() => {
@@ -1161,7 +1363,11 @@ export function App() {
                   mdSrc: saved.markdownPath,
                   alt: baseNameOf(path),
                   seq: imageInsertSeqRef.current,
-                  docKey: editorDocKey(session, markdownSourceModeRef.current),
+                  docKey: editorDocKey(
+                    session,
+                    markdownSourceModeRef.current,
+                    activePaneRef.current,
+                  ),
                 });
               } catch (err) {
                 showToast(`图片插入失败：${(err as Error)?.message ?? err}`);
@@ -1188,8 +1394,8 @@ export function App() {
    * an unauthorized target is refused with a hint instead of a raw error.
    */
   const handleOpenLocalLink = useCallback(
-    async (href: string) => {
-      const current = activeSessionRef.current;
+    async (href: string, sourceSession?: DocumentSession | null) => {
+      const current = sourceSession ?? activeSessionRef.current;
       if (!current?.path) {
         showToast("请先保存当前文档，再跳转本地链接");
         return;
@@ -1278,6 +1484,10 @@ export function App() {
       walTimers.clear();
       saveTimers.forEach((id) => window.clearTimeout(id));
       saveTimers.clear();
+      if (scrollPersistTimerRef.current !== null) {
+        window.clearTimeout(scrollPersistTimerRef.current);
+        scrollPersistTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -1337,7 +1547,7 @@ export function App() {
       // open menu finds its own Escape handler first.
       if (e.key === "Escape" && focusMode) {
         const overlayOpen = document.querySelector(
-          ".modal-backdrop, .slash-menu, .floating-toolbar, .status-menu, .editor-find-bar, .block-menu",
+          ".modal-backdrop, .slash-menu, .floating-toolbar, .status-menu, .editor-find-bar, .block-menu, .tab-menu",
         );
         if (!overlayOpen) {
           e.preventDefault();
@@ -1345,14 +1555,18 @@ export function App() {
         }
         return;
       }
-      // Alt+1…Alt+9 jumps straight to the n-th tab (Sublime-style).
+      // Alt+1…Alt+9 jumps straight to the n-th tab of the active pane.
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
         const digit = Number(e.key);
         if (Number.isInteger(digit) && digit >= 1 && digit <= 9) {
-          const target = tabsRef.current[digit - 1];
+          const layout = paneLayoutRef.current;
+          const list = selectPaneTabs(tabsRef.current, layout[layout.activePane].keys);
+          const target = list[digit - 1];
           if (target) {
             e.preventDefault();
-            setActiveKey(target.key);
+            applyPaneLayout((prev) =>
+              selectPaneTab(prev, prev.activePane, target.key),
+            );
           }
         }
         return;
@@ -1428,6 +1642,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     adjustEditorZoom,
+    applyPaneLayout,
     cycleTab,
     flushActiveSave,
     focusMode,
@@ -1440,11 +1655,10 @@ export function App() {
     showToast,
   ]);
 
-  const handleContentChange = (nextContent: string) => {
-    const current = activeSessionRef.current;
+  const handleContentChange = (key: string, nextContent: string) => {
+    const current = tabsRef.current.find((t) => t.key === key);
     if (!current || current.content === nextContent) return;
 
-    const key = current.key;
     updateTab(key, (t) => ({
       ...t,
       content: nextContent,
@@ -1488,41 +1702,129 @@ export function App() {
     }
   };
 
-  const handleCloseTab = async (key: string) => {
-    const closing = tabsRef.current.find((t) => t.key === key);
-    if (!closing) return;
-    clearTabTimers(key);
-    if (closing.isDirty) {
-      if (closing.path && closing.saveState !== "external_conflict") {
-        await persistPathSession(closing);
-      } else if (!closing.path) {
-        const ok = window.confirm(
-          `「${closing.fileName}」尚未保存，关闭后将丢失内容。确定关闭吗？`,
-        );
-        if (!ok) return;
+  /**
+   * Close one or more tabs from one pane. A tab that is still present in the
+   * other pane only leaves this pane; the last reference is persisted (dirty
+   * named files), confirmed (dirty untitled buffers) and removed from tabs.
+   * Pinned tabs are always skipped.
+   */
+  const performCloseTabs = async (paneId: PaneId, keys: string[]) => {
+    if (keys.length === 0) return;
+    let layout = paneLayoutRef.current;
+    const removedKeys = new Set<string>();
+    const closedList: DocumentSession[] = [];
+    for (const key of keys) {
+      if (!layout[paneId].keys.includes(key)) continue;
+      const session = tabsRef.current.find((t) => t.key === key);
+      if (session?.pinned) continue;
+      const nextLayout = removeKeyFromPane(layout, paneId, key);
+      const stillReferenced =
+        nextLayout.left.keys.includes(key) ||
+        nextLayout.right.keys.includes(key);
+      if (!stillReferenced && session) {
+        if (session.isDirty) {
+          if (session.path && session.saveState !== "external_conflict") {
+            await persistPathSession(session);
+          } else if (!session.path) {
+            const ok = window.confirm(
+              `「${session.fileName}」尚未保存，关闭后将丢失内容。确定关闭吗？`,
+            );
+            if (!ok) continue;
+          }
+        }
+        clearTabTimers(key);
+        closedList.push(session);
+        removedKeys.add(key);
       }
+      layout = nextLayout;
     }
-    closedTabsRef.current.push(closing);
-    if (closedTabsRef.current.length > CLOSED_TAB_STACK_LIMIT) {
-      closedTabsRef.current.shift();
-    }
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.key === key);
-      const remaining = prev.filter((t) => t.key !== key);
-      if (activeKeyRef.current === key) {
-        const next = remaining[Math.min(idx, remaining.length - 1)] ?? null;
-        setActiveKey(next?.key ?? null);
+    if (closedList.length > 0) {
+      for (const tab of closedList) closedTabsRef.current.push(tab);
+      while (closedTabsRef.current.length > CLOSED_TAB_STACK_LIMIT) {
+        closedTabsRef.current.shift();
       }
-      return remaining;
-    });
-  };
-  handleCloseTabRef.current = (key) => {
-    if (key) void handleCloseTab(key);
+      setTabs((prev) => prev.filter((t) => !removedKeys.has(t.key)));
+    }
+    applyPaneLayout(() => layout);
   };
 
-  const handleReloadFromDisk = async () => {
-    const current = activeSessionRef.current;
-    if (!current?.path) return;
+  const handleCloseTab = async (
+    key: string,
+    paneId: PaneId = activePaneRef.current,
+  ) => {
+    const closing = tabsRef.current.find((t) => t.key === key);
+    if (!closing) return;
+    if (closing.pinned) {
+      showToast("已固定的标签页不会关闭，请先取消固定");
+      return;
+    }
+    await performCloseTabs(paneId, [key]);
+  };
+  handleCloseTabRef.current = (key) => {
+    if (key) void handleCloseTab(key, activePaneRef.current);
+  };
+
+  const handleSelectPaneTab = (paneId: PaneId, key: string) => {
+    applyPaneLayout((layout) => selectPaneTab(layout, paneId, key));
+  };
+
+  const handleOpenInSplit = (key: string) => {
+    applyPaneLayout((layout) => openInSplit(layout, key));
+  };
+
+  const handleCloseOtherTabs = async (key: string, paneId: PaneId) => {
+    const keys = paneLayoutRef.current[paneId].keys.filter((k) => k !== key);
+    await performCloseTabs(paneId, keys);
+  };
+
+  const handleCloseRightTabs = async (key: string, paneId: PaneId) => {
+    const keys = paneLayoutRef.current[paneId].keys;
+    const idx = keys.indexOf(key);
+    if (idx < 0) return;
+    await performCloseTabs(paneId, keys.slice(idx + 1));
+  };
+
+  const handleTogglePin = (key: string) => {
+    const target = tabsRef.current.find((t) => t.key === key);
+    if (!target) return;
+    const nextPinned = !target.pinned;
+    setTabs((prev) =>
+      prev.map((t) => (t.key === key ? { ...t, pinned: nextPinned } : t)),
+    );
+    const predictedPinned = new Set(
+      tabsRef.current.filter((t) => t.pinned).map((t) => t.key),
+    );
+    if (nextPinned) predictedPinned.add(key);
+    else predictedPinned.delete(key);
+    applyPaneLayout((layout) =>
+      reorderPinnedInLayout(layout, (k) => predictedPinned.has(k)),
+    );
+  };
+
+  const handleReorderTab = (
+    paneId: PaneId,
+    sourceKey: string,
+    targetKey: string,
+    placement: DropPlacement,
+  ) => {
+    const pinnedSet = new Set(
+      tabsRef.current.filter((t) => t.pinned).map((t) => t.key),
+    );
+    applyPaneLayout((layout) =>
+      reorderPaneKeys(
+        layout,
+        paneId,
+        sourceKey,
+        targetKey,
+        placement,
+        (k) => pinnedSet.has(k),
+      ),
+    );
+  };
+
+  const handleReloadFromDisk = async (target: DocumentSession) => {
+    const current = target;
+    if (!current.path) return;
     try {
       const fresh = await ipc.readDocument(current.path);
       recordDiskFingerprint(current.path, {
@@ -1597,9 +1899,12 @@ export function App() {
     showToast(`已切换换行符为 ${nextEol.toUpperCase()}`);
   };
 
-  const handleRestoreCrashDraft = async (draft: CrashDraftRecord) => {
-    const current = activeSessionRef.current;
-    if (!current?.path) return;
+  const handleRestoreCrashDraft = async (
+    target: DocumentSession,
+    draft: CrashDraftRecord,
+  ) => {
+    const current = target;
+    if (!current.path) return;
     updateTab(current.key, (t) => ({
       ...t,
       content: draft.content,
@@ -1644,10 +1949,11 @@ export function App() {
       for (const [key, value] of movedFingerprints) {
         diskFingerprintsRef.current.set(key, value);
       }
-      const activeBefore = activeSessionRef.current;
-      let nextActiveKey: string | null = null;
-      if (activeBefore?.path && pathIsUnder(activeBefore.path, oldAbs)) {
-        nextActiveKey = replacePathPrefix(activeBefore.path, oldAbs, finalPath);
+      const renamedKeys = new Map<string, string>();
+      for (const t of tabsRef.current) {
+        if (t.path && pathIsUnder(t.path, oldAbs)) {
+          renamedKeys.set(t.key, replacePathPrefix(t.path, oldAbs, finalPath));
+        }
       }
       setTabs((prev) =>
         prev.map((t) => {
@@ -1664,7 +1970,12 @@ export function App() {
           };
         }),
       );
-      if (nextActiveKey) setActiveKey(nextActiveKey);
+      applyPaneLayout((layout) =>
+        replaceKeyInLayout(layout, (key) => renamedKeys.get(key) ?? key),
+      );
+      for (const [oldKey, nextKey] of renamedKeys) {
+        migrateScrollPositions(oldKey, nextKey);
+      }
       await refreshFolder(currentFolder.path);
       void refreshRecents();
       showToast("已重命名");
@@ -1687,18 +1998,23 @@ export function App() {
       for (const key of Array.from(diskFingerprintsRef.current.keys())) {
         if (pathIsUnder(key, abs)) diskFingerprintsRef.current.delete(key);
       }
-      setTabs((prev) => {
-        const remaining = prev.filter(
-          (t) => !(t.path && pathIsUnder(t.path, abs)),
-        );
-        if (
-          activeKeyRef.current &&
-          !remaining.some((t) => t.key === activeKeyRef.current)
-        ) {
-          setActiveKey(remaining[0]?.key ?? null);
+      const removedKeys = new Set(
+        tabsRef.current
+          .filter((t) => t.path && pathIsUnder(t.path, abs))
+          .map((t) => t.key),
+      );
+      for (const key of removedKeys) {
+        clearTabTimers(key);
+        for (const paneId of ["left", "right"] as PaneId[]) {
+          scrollPositionsRef.current.delete(scrollPositionKey(paneId, key));
         }
-        return remaining;
-      });
+      }
+      setTabs((prev) =>
+        prev.filter((t) => !(t.path && pathIsUnder(t.path, abs))),
+      );
+      applyPaneLayout((layout) =>
+        removeKeysFromLayout(layout, (key) => removedKeys.has(key)),
+      );
       await refreshFolder(currentFolder.path);
       void refreshRecents();
       showToast("已移入系统回收站（并留存删除前快照）");
@@ -1733,18 +2049,16 @@ export function App() {
     }
   };
 
-  const handleRevealInExplorer = async () => {
-    const current = activeSessionRef.current;
-    if (!current?.path) return;
+  const revealPath = async (path: string | null | undefined) => {
+    if (!path) return;
     try {
-      await ipc.revealInFileManager(current.path);
+      await ipc.revealInFileManager(path);
     } catch (err) {
       showToast(`无法在资源管理器中显示：${(err as Error)?.message ?? err}`);
     }
   };
 
-  const handleCopyFilePath = async () => {
-    const path = activeSessionRef.current?.path;
+  const copyFilePath = async (path: string | null | undefined) => {
     if (!path) return;
     try {
       await navigator.clipboard.writeText(path);
@@ -1767,18 +2081,28 @@ export function App() {
     }
   };
 
+  const handleRevealInExplorer = async () => {
+    await revealPath(activeSessionRef.current?.path);
+  };
+
+  const handleCopyFilePath = async () => {
+    await copyFilePath(activeSessionRef.current?.path);
+  };
+
+  const handleRevealTab = (key: string) => {
+    const tab = tabsRef.current.find((t) => t.key === key);
+    void revealPath(tab?.path);
+  };
+
+  const handleCopyTabPath = (key: string) => {
+    const tab = tabsRef.current.find((t) => t.key === key);
+    void copyFilePath(tab?.path);
+  };
+
   const handleRemoveRecent = async (path: string) => {
     await ipc.removeRecentFile(path);
     setRecentFiles((prev) => prev.filter((r) => r.path !== path));
   };
-
-  const activeCrashDraft = useMemo(
-    () =>
-      activeSession?.path
-        ? crashDrafts.find((d) => d.path === activeSession.path) ?? null
-        : null,
-    [activeSession, crashDrafts],
-  );
 
   const activeLocationLabel = useMemo(() => {
     if (activeSession?.path) {
@@ -1790,6 +2114,138 @@ export function App() {
     }
     return folder?.name ?? "";
   }, [activeSession, folder]);
+
+  const renderPane = (paneId: PaneId) => {
+    const pane = paneLayout[paneId];
+    const paneTabs = selectPaneTabs(tabs, pane.keys);
+    const paneActiveKey = pane.active ?? paneTabs[0]?.key ?? null;
+    const paneSession = tabs.find((t) => t.key === paneActiveKey) ?? null;
+    const isActivePane = paneLayout.activePane === paneId;
+    const paneCrashDraft = paneSession?.path
+      ? (crashDrafts.find((d) => d.path === paneSession.path) ?? null)
+      : null;
+    const hiddenByFocus = focusMode && !isActivePane;
+    const focusPaneIfNeeded = () => {
+      if (!isActivePane) {
+        applyPaneLayout((layout) => focusPane(layout, paneId));
+      }
+    };
+
+    return (
+      <div
+        key={paneId}
+        className={`workspace-pane${splitOpen ? " split-pane" : ""}${
+          isActivePane ? " is-active-pane" : ""
+        }${hiddenByFocus ? " focus-hidden" : ""}`}
+        data-pane={paneId}
+        onMouseDownCapture={focusPaneIfNeeded}
+        onFocusCapture={focusPaneIfNeeded}
+      >
+        {splitOpen && (
+          <div className="pane-tab-bar">
+            <TabBar
+              tabs={paneTabs}
+              activeKey={paneActiveKey}
+              pane={paneId}
+              forceStrip
+              onSelectTab={(key) => handleSelectPaneTab(paneId, key)}
+              onCloseTab={(key) => void handleCloseTab(key, paneId)}
+              onTogglePin={handleTogglePin}
+              onOpenInSplit={handleOpenInSplit}
+              onCloseOthers={(key) => void handleCloseOtherTabs(key, paneId)}
+              onCloseRight={(key) => void handleCloseRightTabs(key, paneId)}
+              onRevealTab={handleRevealTab}
+              onCopyTabPath={handleCopyTabPath}
+              onReorder={(source, target, placement) =>
+                handleReorderTab(paneId, source, target, placement)
+              }
+            />
+          </div>
+        )}
+        {paneSession ? (
+          <EditorHost
+            session={paneSession}
+            paneId={paneId}
+            isActivePane={isActivePane}
+            initialScrollTop={
+              scrollPositionsRef.current.get(
+                scrollPositionKey(paneId, paneSession.key),
+              ) ?? 0
+            }
+            onScrollTopChange={(scrollTop) =>
+              handleScrollTopChange(paneId, paneSession.key, scrollTop)
+            }
+            markdownSourceMode={markdownSourceMode}
+            typewriterMode={typewriterMode}
+            paragraphFocus={paragraphFocus}
+            immersiveFocus={focusMode && isActivePane}
+            pendingCrashDraft={paneCrashDraft}
+            jumpToLine={isActivePane ? jumpToLine : null}
+            jumpToHeadingText={isActivePane ? jumpToHeadingText : null}
+            onContentChange={(content) =>
+              handleContentChange(paneSession.key, content)
+            }
+            onOpenLocalLink={(href) =>
+              void handleOpenLocalLink(href, paneSession)
+            }
+            pendingImageInsert={pendingImageInsert}
+            onPendingImageConsumed={() => setPendingImageInsert(null)}
+            onReloadFromDisk={() => void handleReloadFromDisk(paneSession)}
+            onForceSaveOverwrite={() =>
+              paneSession.path
+                ? void persistPathSession(paneSession, {
+                    forceOverwrite: true,
+                  })
+                : void saveAsSession(paneSession)
+            }
+            onRestoreCrashDraft={(draft) =>
+              void handleRestoreCrashDraft(paneSession, draft)
+            }
+            onDiscardCrashDraft={(draft) => void handleDiscardCrashDraft(draft)}
+          />
+        ) : paneId === "left" ? (
+          <div className="welcome-empty">
+            <div className="welcome-mark">
+              <LogoMark size={60} />
+            </div>
+            <h1>Noteva</h1>
+            <p>
+              像编辑器一样直接打开、编辑与保存任意文本文件。Markdown
+              文档自动进入所见即所得预览，其余格式保持源码编辑。
+            </p>
+            <div className="welcome-actions">
+              <button
+                type="button"
+                className="welcome-cta"
+                onClick={handleNewUntitled}
+              >
+                <span>新建文档</span>
+              </button>
+              <button
+                type="button"
+                className="welcome-secondary"
+                onClick={() => void handleOpenFileDialog()}
+              >
+                <span>打开文件…</span>
+              </button>
+              <button
+                type="button"
+                className="welcome-secondary"
+                onClick={() => void handleOpenFolderDialog()}
+              >
+                <span>打开文件夹…</span>
+              </button>
+            </div>
+            <span className="welcome-footnote">
+              不选目录也能直接用 · 保存时才选择位置 · 默认零联网
+            </span>
+          </div>
+        ) : (
+          <div className="pane-empty">右侧窗格暂无文档</div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className={`app-shell ${focusMode ? "focus-mode" : ""}`}>
@@ -1808,10 +2264,16 @@ export function App() {
             onRefreshFolder={() => {
               if (folder) void refreshFolder(folder.path);
             }}
-            onSelectFile={(relPath) => {
-              if (folder) void openPath(joinFolderPath(folder.path, relPath));
+            onSelectFile={(relPath, split) => {
+              if (!folder) return;
+              void openPath(
+                joinFolderPath(folder.path, relPath),
+                split ? { split: true } : undefined,
+              );
             }}
-            onOpenRecent={(path) => void openPath(path)}
+            onOpenRecent={(path, split) =>
+              void openPath(path, split ? { split: true } : undefined)
+            }
             onRemoveRecent={(path) => void handleRemoveRecent(path)}
             onRenamePath={(relPath, newName) =>
               void handleRenamePath(relPath, newName)
@@ -1859,12 +2321,26 @@ export function App() {
             <PanelLeft size={16} />
           </button>
 
-          <TabBar
-            tabs={tabs}
-            activeKey={activeKey}
-            onSelectTab={(key) => setActiveKey(key)}
-            onCloseTab={(key) => void handleCloseTab(key)}
-          />
+          {splitOpen ? (
+            <div className="tab-bar-placeholder" />
+          ) : (
+            <TabBar
+              tabs={leftTabs}
+              activeKey={activeKey}
+              pane="left"
+              onSelectTab={(key) => handleSelectPaneTab("left", key)}
+              onCloseTab={(key) => void handleCloseTab(key, "left")}
+              onTogglePin={handleTogglePin}
+              onOpenInSplit={handleOpenInSplit}
+              onCloseOthers={(key) => void handleCloseOtherTabs(key, "left")}
+              onCloseRight={(key) => void handleCloseRightTabs(key, "left")}
+              onRevealTab={handleRevealTab}
+              onCopyTabPath={handleCopyTabPath}
+              onReorder={(source, target, placement) =>
+                handleReorderTab("left", source, target, placement)
+              }
+            />
+          )}
 
           <div className="top-bar-actions">
             <button
@@ -1900,69 +2376,32 @@ export function App() {
         )}
 
         <div className="stage-with-right">
-          <section className="workspace-stage">
-            {activeSession ? (
-              <EditorHost
-                session={activeSession}
-                markdownSourceMode={markdownSourceMode}
-                typewriterMode={typewriterMode}
-                paragraphFocus={paragraphFocus}
-                immersiveFocus={focusMode}
-                pendingCrashDraft={activeCrashDraft}
-                jumpToLine={jumpToLine}
-                jumpToHeadingText={jumpToHeadingText}
-                onContentChange={handleContentChange}
-                onOpenLocalLink={(href) => void handleOpenLocalLink(href)}
-                pendingImageInsert={pendingImageInsert}
-                onPendingImageConsumed={() => setPendingImageInsert(null)}
-                onReloadFromDisk={() => void handleReloadFromDisk()}
-                onForceSaveOverwrite={() =>
-                  activeSession.path
-                    ? void persistPathSession(activeSession, {
-                        forceOverwrite: true,
-                      })
-                    : void saveAsSession(activeSession)
-                }
-                onRestoreCrashDraft={(d) => void handleRestoreCrashDraft(d)}
-                onDiscardCrashDraft={(d) => void handleDiscardCrashDraft(d)}
-              />
-            ) : (
-              <div className="welcome-empty">
-                <div className="welcome-mark">
-                  <LogoMark size={60} />
-                </div>
-                <h1>Noteva</h1>
-                <p>
-                  像编辑器一样直接打开、编辑与保存任意文本文件。Markdown
-                  文档自动进入所见即所得预览，其余格式保持源码编辑。
-                </p>
-                <div className="welcome-actions">
-                  <button
-                    type="button"
-                    className="welcome-cta"
-                    onClick={handleNewUntitled}
-                  >
-                    <span>新建文档</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="welcome-secondary"
-                    onClick={() => void handleOpenFileDialog()}
-                  >
-                    <span>打开文件…</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="welcome-secondary"
-                    onClick={() => void handleOpenFolderDialog()}
-                  >
-                    <span>打开文件夹…</span>
-                  </button>
-                </div>
-                <span className="welcome-footnote">
-                  不选目录也能直接用 · 保存时才选择位置 · 默认零联网
-                </span>
+          <section
+            className={`workspace-stage${splitOpen ? " is-split" : ""}`}
+            ref={stageRef}
+          >
+            {splitOpen ? (
+              <div
+                className="split-panes"
+                style={{
+                  gridTemplateColumns: `${paneLayout.ratio}fr 7px ${1 - paneLayout.ratio}fr`,
+                }}
+              >
+                {renderPane("left")}
+                <SplitDivider
+                  ratio={paneLayout.ratio}
+                  containerRef={stageRef}
+                  onRatioChange={(ratio) =>
+                    applyPaneLayout((layout) => setSplitRatio(layout, ratio))
+                  }
+                  onRatioCommit={(ratio) =>
+                    applyPaneLayout((layout) => setSplitRatio(layout, ratio))
+                  }
+                />
+                {renderPane("right")}
               </div>
+            ) : (
+              renderPane("left")
             )}
           </section>
 

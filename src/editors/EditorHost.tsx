@@ -2,6 +2,7 @@ import { lazy, Suspense } from "react";
 import { AlertTriangle, RotateCcw } from "lucide-react";
 import { EditorErrorBoundary } from "../components/EditorErrorBoundary";
 import { languageFor } from "../core/fileKind";
+import type { PaneId } from "../core/paneLayout";
 import type { CrashDraftRecord, DocumentSession } from "../types/document";
 
 // The two editors are the heaviest part of the bundle (TipTap/ProseMirror and
@@ -20,6 +21,13 @@ function EditorLoading() {
 
 interface EditorHostProps {
   session: DocumentSession;
+  /** Which split pane owns this editor instance (part of the remount key). */
+  paneId?: PaneId;
+  /** True for the focused pane; only it exposes the dev E2E hook. */
+  isActivePane?: boolean;
+  /** Scroll position to restore when this editor mounts for a document. */
+  initialScrollTop?: number;
+  onScrollTopChange?: (scrollTop: number) => void;
   markdownSourceMode: boolean;
   typewriterMode: boolean;
   paragraphFocus?: boolean;
@@ -57,12 +65,17 @@ interface EditorHostProps {
 export function editorDocKey(
   session: DocumentSession,
   markdownSourceMode: boolean,
+  paneId: PaneId = "left",
 ): string {
-  return `${session.key}::v${session.reloadVersion}::${markdownSourceMode ? "src" : "rich"}`;
+  return `${paneId}::${session.key}::v${session.reloadVersion}::${markdownSourceMode ? "src" : "rich"}`;
 }
 
 export function EditorHost({
   session,
+  paneId = "left",
+  isActivePane = true,
+  initialScrollTop = 0,
+  onScrollTopChange,
   markdownSourceMode,
   typewriterMode,
   paragraphFocus = false,
@@ -79,7 +92,7 @@ export function EditorHost({
   onRestoreCrashDraft,
   onDiscardCrashDraft,
 }: EditorHostProps) {
-  const docKey = editorDocKey(session, markdownSourceMode);
+  const docKey = editorDocKey(session, markdownSourceMode, paneId);
   const readOnly = session.isLargeFile;
   const showWysiwyg =
     session.editorKind === "md" && !markdownSourceMode && !readOnly;
@@ -148,6 +161,9 @@ export function EditorHost({
                 onOpenLocalLink={onOpenLocalLink}
                 pendingImageInsert={pendingImageInsert}
                 onPendingImageConsumed={onPendingImageConsumed}
+                initialScrollTop={initialScrollTop}
+                onScrollTopChange={onScrollTopChange}
+                exposeDevHook={isActivePane}
                 onChange={onContentChange}
               />
             ) : (
@@ -159,6 +175,8 @@ export function EditorHost({
                 initialContent={session.content}
                 readOnly={readOnly}
                 jumpToLine={jumpToLine}
+                initialScrollTop={initialScrollTop}
+                onScrollTopChange={onScrollTopChange}
                 onChange={onContentChange}
               />
             )}

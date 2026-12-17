@@ -33,6 +33,9 @@ export interface CodeTextEditorProps {
   initialContent: string;
   readOnly?: boolean;
   jumpToLine?: { line: number; seq: number } | null;
+  /** Reading scroll position (px) to restore after mounting this document. */
+  initialScrollTop?: number;
+  onScrollTopChange?: (scrollTop: number) => void;
   onChange: (value: string) => void;
 }
 
@@ -156,6 +159,8 @@ export function CodeTextEditor({
   initialContent,
   readOnly = false,
   jumpToLine,
+  initialScrollTop = 0,
+  onScrollTopChange,
   onChange,
 }: CodeTextEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -164,12 +169,32 @@ export function CodeTextEditor({
   const pendingJumpRef = useRef<{ line: number; seq: number } | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onScrollTopChangeRef = useRef(onScrollTopChange);
+  onScrollTopChangeRef.current = onScrollTopChange;
+  const initialScrollTopRef = useRef(initialScrollTop);
+  const initialContentRef = useRef(initialContent);
+  initialContentRef.current = initialContent;
+  /** Last text emitted by this editor (or accepted from the session). */
+  const lastEmittedRef = useRef(initialContent);
+  /** True during a programmatic sync from the other split pane. */
+  const applyingExternalRef = useRef(false);
+  const restoringScrollRef = useRef(false);
 
   useEffect(() => {
     const parent = containerRef.current;
     if (!parent) return;
     let disposed = false;
     let view: EditorView | null = null;
+    let scrollDom: HTMLElement | null = null;
+    let releaseTimer: number | undefined;
+    let fallbackTimer: number | undefined;
+
+    const onScroll = () => {
+      if (!scrollDom) return;
+      if (!restoringScrollRef.current) {
+        onScrollTopChangeRef.current?.(scrollDom.scrollTop);
+      }
+    };
 
     const build = async () => {
       const lang =
@@ -192,7 +217,11 @@ export function CodeTextEditor({
         ]),
         EditorState.readOnly.of(readOnly),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) onChangeRef.current(update.state.doc.toString());
+          if (!update.docChanged) return;
+          const next = update.state.doc.toString();
+          if (applyingExternalRef.current) return;
+          lastEmittedRef.current = next;
+          onChangeRef.current(next);
         }),
       ];
 
@@ -212,14 +241,14 @@ export function CodeTextEditor({
         if (lang) extensions.push(lang);
       }
 
+      const sameDocKey = docKey === prevDocKeyRef.current;
       const currentDoc = viewRef.current?.state.doc.toString();
-      const state = EditorState.create({
-        doc:
-          currentDoc !== undefined && docKey === prevDocKeyRef.current
-            ? currentDoc
-            : initialContent,
-        extensions,
-      });
+      const doc =
+        currentDoc !== undefined && sameDocKey
+          ? currentDoc
+          : initialContentRef.current;
+      if (!sameDocKey) lastEmittedRef.current = doc;
+      const state = EditorState.create({ doc, extensions });
       prevDocKeyRef.current = docKey;
 
       view = new EditorView({ state, parent });
@@ -228,17 +257,70 @@ export function CodeTextEditor({
       if (pending) {
         pendingJumpRef.current = null;
         applyJumpToLine(view, pending);
+      } else {
+        const target = initialScrollTopRef.current;
+        if (target > 0) {
+          scrollDom = view.scrollDOM;
+          restoringScrollRef.current = true;
+          scrollDom.addEventListener("scroll", onScroll, { passive: true });
+          if (typeof scrollDom.scrollTo === "function") {
+            scrollDom.scrollTo({ top: target, behavior: "smooth" });
+          } else {
+            scrollDom.scrollTop = target;
+          }
+          fallbackTimer = window.setTimeout(() => {
+            if (disposed) return;
+            if (
+              scrollDom &&
+              Math.abs(scrollDom.scrollTop - target) > 1 &&
+              scrollDom.scrollTop === 0
+            ) {
+              scrollDom.scrollTop = target;
+            }
+          }, 120);
+          releaseTimer = window.setTimeout(() => {
+            restoringScrollRef.current = false;
+          }, 800);
+        }
+      }
+      if (scrollDom === null) {
+        scrollDom = view.scrollDOM;
+        scrollDom.addEventListener("scroll", onScroll, { passive: true });
       }
     };
     void build();
 
     return () => {
       disposed = true;
+      if (releaseTimer !== undefined) window.clearTimeout(releaseTimer);
+      if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+      if (scrollDom) scrollDom.removeEventListener("scroll", onScroll);
       view?.destroy();
       if (viewRef.current === view) viewRef.current = null;
+      restoringScrollRef.current = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [docKey, editorKind, language, readOnly]);
+
+  // External content sync for the same document shown in the other split pane.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || prevDocKeyRef.current !== docKey) return;
+    if (initialContent === lastEmittedRef.current) return;
+    lastEmittedRef.current = initialContent;
+    const current = view.state.doc.toString();
+    if (current === initialContent) return;
+    const scrollTop = view.scrollDOM.scrollTop;
+    applyingExternalRef.current = true;
+    try {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: initialContent },
+      });
+    } finally {
+      applyingExternalRef.current = false;
+    }
+    view.scrollDOM.scrollTop = scrollTop;
+  }, [initialContent, docKey]);
 
   useEffect(() => {
     if (!jumpToLine) return;

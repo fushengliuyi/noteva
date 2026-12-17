@@ -32,6 +32,40 @@ pub struct SessionTabSnapshot {
     pub base_disk_sha256: String,
     #[serde(default)]
     pub untitled_seq: Option<u32>,
+    /// Pinned tabs stay at the left of their pane and resist accidental close.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Last reading scroll position in pixels. Optional so older snapshots
+    /// (written before scroll memory existed) deserialize cleanly.
+    #[serde(default)]
+    pub scroll_top: f64,
+}
+
+/// Saved two-pane split layout. Tab identifiers are absolute paths or
+/// `untitled:<n>`; unknown identifiers are ignored by the frontend on restore.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSplitSnapshot {
+    #[serde(default = "default_split_ratio")]
+    pub ratio: f64,
+    #[serde(default = "default_active_pane")]
+    pub active_pane: String,
+    #[serde(default)]
+    pub left_order: Vec<String>,
+    #[serde(default)]
+    pub right_order: Vec<String>,
+    #[serde(default)]
+    pub left_active: Option<String>,
+    #[serde(default)]
+    pub right_active: Option<String>,
+}
+
+fn default_split_ratio() -> f64 {
+    0.5
+}
+
+fn default_active_pane() -> String {
+    "left".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +77,8 @@ pub struct SessionSnapshot {
     pub sidebar_open: bool,
     #[serde(default)]
     pub tabs: Vec<SessionTabSnapshot>,
+    #[serde(default)]
+    pub split: Option<SessionSplitSnapshot>,
 }
 
 fn default_sidebar_open() -> bool {
@@ -119,4 +155,87 @@ pub fn load_session(
     drop(allowed);
 
     Ok(Some(snapshot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_snapshot_without_new_fields_deserializes_with_defaults() {
+        let raw = r#"{
+            "folder": null,
+            "activeTab": "a.md",
+            "sidebarOpen": true,
+            "tabs": [{
+                "path": "C:/notes/a.md",
+                "fileName": "a.md",
+                "content": "",
+                "encoding": "utf-8",
+                "eol": "lf",
+                "dirty": false
+            }]
+        }"#;
+        let snapshot: SessionSnapshot = serde_json::from_str(raw).unwrap();
+        assert!(snapshot.split.is_none());
+        assert_eq!(snapshot.tabs.len(), 1);
+        assert!(!snapshot.tabs[0].pinned);
+        assert_eq!(snapshot.tabs[0].scroll_top, 0.0);
+    }
+
+    #[test]
+    fn snapshot_round_trips_pinned_split_and_scroll() {
+        let snapshot = SessionSnapshot {
+            folder: None,
+            active_tab: Some("a.md".into()),
+            sidebar_open: false,
+            tabs: vec![SessionTabSnapshot {
+                path: Some("C:/notes/a.md".into()),
+                file_name: "a.md".into(),
+                content: String::new(),
+                encoding: "utf-8".into(),
+                eol: "lf".into(),
+                dirty: false,
+                base_disk_sha256: String::new(),
+                untitled_seq: None,
+                pinned: true,
+                scroll_top: 640.5,
+            }],
+            split: Some(SessionSplitSnapshot {
+                ratio: 0.35,
+                active_pane: "right".into(),
+                left_order: vec!["C:/notes/a.md".into()],
+                right_order: vec!["untitled:2".into()],
+                left_active: Some("C:/notes/a.md".into()),
+                right_active: Some("untitled:2".into()),
+            }),
+        };
+        let raw = serde_json::to_string(&snapshot).unwrap();
+        let back: SessionSnapshot = serde_json::from_str(&raw).unwrap();
+        assert!(back.tabs[0].pinned);
+        assert_eq!(back.tabs[0].scroll_top, 640.5);
+        let split = back.split.unwrap();
+        assert_eq!(split.ratio, 0.35);
+        assert_eq!(split.active_pane, "right");
+        assert_eq!(split.left_order, vec!["C:/notes/a.md".to_string()]);
+        assert_eq!(split.right_order, vec!["untitled:2".to_string()]);
+        assert_eq!(split.right_active.as_deref(), Some("untitled:2"));
+    }
+
+    #[test]
+    fn partial_split_object_gets_safe_defaults() {
+        let raw = r#"{
+            "folder": null,
+            "activeTab": null,
+            "tabs": [],
+            "split": {}
+        }"#;
+        let snapshot: SessionSnapshot = serde_json::from_str(raw).unwrap();
+        let split = snapshot.split.unwrap();
+        assert_eq!(split.ratio, 0.5);
+        assert_eq!(split.active_pane, "left");
+        assert!(split.left_order.is_empty());
+        assert!(split.right_order.is_empty());
+        assert!(split.left_active.is_none());
+    }
 }

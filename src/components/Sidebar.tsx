@@ -35,8 +35,9 @@ interface SidebarProps {
   onCloseFolder: () => void;
   /** Re-scan the open folder so external additions/removals show up. */
   onRefreshFolder: () => void;
-  onSelectFile: (relPath: string) => void;
-  onOpenRecent: (path: string) => void;
+  /** `split` is true on Ctrl/Cmd+click: open the file in the right pane. */
+  onSelectFile: (relPath: string, split?: boolean) => void;
+  onOpenRecent: (path: string, split?: boolean) => void;
   onRemoveRecent: (path: string) => void;
   onRenamePath: (relPath: string, newName: string) => void;
   onTrashPath: (relPath: string) => void;
@@ -343,10 +344,12 @@ export function Sidebar({
               <button
                 type="button"
                 className={`tree-row file ${active ? "active" : ""}`}
-                onClick={() => {
-                  if (!isRenaming) onSelectFile(node.relPath);
+                onClick={(e) => {
+                  if (!isRenaming) {
+                    onSelectFile(node.relPath, e.ctrlKey || e.metaKey);
+                  }
                 }}
-                title={node.relPath}
+                title={`${node.relPath}（Ctrl+点击在右侧分屏打开）`}
               >
                 <FileBadge ext={node.fileType} />
                 <span className="tree-label">{node.name}</span>
@@ -511,8 +514,8 @@ export function Sidebar({
                 <button
                   type="button"
                   className="recent-main"
-                  onClick={() => onOpenRecent(item.path)}
-                  title={item.path}
+                  onClick={(e) => onOpenRecent(item.path, e.ctrlKey || e.metaKey)}
+                  title={`${item.path}（Ctrl+点击在右侧分屏打开）`}
                 >
                   <span className="recent-icon">
                     <FileBadge ext={extensionOf(item.fileName)} />

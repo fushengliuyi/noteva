@@ -25,6 +25,7 @@ function session(content: string, path: string | null = null): DocumentSession {
     reloadVersion: 0,
     saveState: "clean",
     lastSavedAt: null,
+    pinned: false,
   };
 }
 
