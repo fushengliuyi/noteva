@@ -7,6 +7,7 @@ import {
   Search,
   X,
 } from "lucide-react";
+import { CleanupUnusedModal } from "./components/CleanupUnusedModal";
 import { LogoMark } from "./components/LogoMark";
 import { OutlinePanel } from "./components/OutlinePanel";
 import { PanelResizer } from "./components/PanelResizer";
@@ -17,7 +18,12 @@ import { SplitDivider } from "./components/SplitDivider";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { UpdateModal, type UpdatePhase } from "./components/UpdateModal";
-import { baseNameOf, editorKindFor, extensionOf } from "./core/fileKind";
+import {
+  baseNameOf,
+  editorKindFor,
+  extensionOf,
+  isMarkdownPath,
+} from "./core/fileKind";
 import { extractOutline, outlineOccurrence } from "./core/outline";
 import {
   activePaneKey,
@@ -42,6 +48,7 @@ import {
   type PaneLayout,
 } from "./core/paneLayout";
 import { joinFolderPath, parentDirOf, resolveDocumentLink } from "./core/paths";
+import { resolveWikiNote } from "./core/wikiLinks";
 import {
   checkForUpdate,
   discardPendingUpdate,
@@ -62,7 +69,13 @@ import type {
   SessionSnapshot,
   ThemeMode,
 } from "./types/document";
-import type { AuthorizedPath, FileNode, RecentFile } from "./types/workspace";
+import type {
+  AuthorizedPath,
+  FileNode,
+  RecentFile,
+  UnusedAsset,
+  WorkspaceNote,
+} from "./types/workspace";
 
 const CRASH_WAL_DEBOUNCE_MS = 400;
 const AUTO_SAVE_DEBOUNCE_MS = 1500;
@@ -217,6 +230,18 @@ export function App() {
   );
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [toastAction, setToastAction] = useState<{
+    label: string;
+    onClick: () => void;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const [pinnedPaths, setPinnedPaths] = useState<string[]>([]);
+  const [unusedScan, setUnusedScan] = useState<{
+    folderPath: string;
+    folderName: string;
+    assets: UnusedAsset[];
+  } | null>(null);
+  const [unusedTrashing, setUnusedTrashing] = useState(false);
   const [dragActive, setDragActive] = useState(false);
 
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(
@@ -260,6 +285,35 @@ export function App() {
     [tabs, paneLayout.left.keys],
   );
 
+  /** Markdown notes in the open folder for [[wiki-link]] completion. */
+  const workspaceNotes = useMemo<WorkspaceNote[]>(() => {
+    if (!folder) return [];
+    const base = folder.path.replace(/[\\/]+$/, "");
+    const notes: WorkspaceNote[] = [];
+    const walk = (nodes: FileNode[]) => {
+      for (const node of nodes) {
+        if (node.isDir) {
+          if (node.children) walk(node.children);
+        } else if (isMarkdownPath(node.name)) {
+          notes.push({
+            relPath: node.relPath,
+            fileName: node.name,
+            title: node.name.replace(/\.(md|markdown)$/i, ""),
+            absolutePath: `${base}/${node.relPath}`,
+          });
+        }
+      }
+    };
+    walk(tree);
+    notes.sort((a, b) =>
+      a.relPath.localeCompare(b.relPath, "zh-Hans-CN", {
+        numeric: true,
+        sensitivity: "base",
+      }),
+    );
+    return notes;
+  }, [folder, tree]);
+
   const tabsRef = useRef<DocumentSession[]>(tabs);
   tabsRef.current = tabs;
   const paneLayoutRef = useRef<PaneLayout>(paneLayout);
@@ -274,6 +328,8 @@ export function App() {
   activeKeyRef.current = activeKey;
   const folderRef = useRef<AuthorizedPath | null>(folder);
   folderRef.current = folder;
+  const workspaceNotesRef = useRef<WorkspaceNote[]>(workspaceNotes);
+  workspaceNotesRef.current = workspaceNotes;
   const stageRef = useRef<HTMLDivElement | null>(null);
   // Per-document scroll memory keyed by pane + tab key, so the same document
   // open in both panes keeps two independent reading positions. Persisted in
@@ -332,12 +388,37 @@ export function App() {
   // through this ref so a stale closure can never bind to an old tab list.
   const handleCloseTabRef = useRef<(key: string | null) => void>(() => {});
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev));
-    }, 2400);
-  }, []);
+  const showToast = useCallback(
+    (
+      msg: string,
+      action?: { label: string; onClick: () => void } | null,
+    ) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      setToast(msg);
+      setToastAction(action ?? null);
+      toastTimerRef.current = window.setTimeout(
+        () => {
+          setToast((prev) => (prev === msg ? null : prev));
+          setToastAction((prev) => (prev === (action ?? null) ? null : prev));
+          toastTimerRef.current = null;
+        },
+        action ? 7000 : 2400,
+      );
+    },
+    [],
+  );
+
+  // Clear any pending toast timer if the app unmounts.
+  useEffect(
+    () => () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const recordDiskFingerprint = useCallback(
     (path: string | null | undefined, fingerprint: DiskFingerprint) => {
@@ -641,6 +722,26 @@ export function App() {
       // Recents are a convenience; ignore failures.
     }
   }, []);
+
+  const refreshPinnedFiles = useCallback(async () => {
+    try {
+      setPinnedPaths(await ipc.listPinnedFiles());
+    } catch {
+      // Pins are an AppData convenience; ignore transient DB errors.
+    }
+  }, []);
+
+  const handleTogglePinned = useCallback(
+    async (absolutePath: string, pinned: boolean) => {
+      try {
+        await ipc.setFilePinned(absolutePath, pinned);
+        setPinnedPaths(await ipc.listPinnedFiles());
+      } catch (err) {
+        showToast(`置顶失败：${(err as Error)?.message ?? err}`);
+      }
+    },
+    [showToast],
+  );
 
   const refreshFolder = useCallback(async (rootPath: string) => {
     try {
@@ -1260,15 +1361,18 @@ export function App() {
   useEffect(() => {
     let active = true;
     (async () => {
-      const [recent, drafts, pending, savedSession] = await Promise.all([
-        ipc.listRecentFiles().catch(() => [] as RecentFile[]),
-        ipc.listCrashDrafts().catch(() => [] as CrashDraftRecord[]),
-        ipc.takePendingOpenPaths().catch(() => [] as string[]),
-        ipc.loadSession().catch(() => null as SessionSnapshot | null),
-      ]);
+      const [recent, drafts, pending, savedSession, pins] =
+        await Promise.all([
+          ipc.listRecentFiles().catch(() => [] as RecentFile[]),
+          ipc.listCrashDrafts().catch(() => [] as CrashDraftRecord[]),
+          ipc.takePendingOpenPaths().catch(() => [] as string[]),
+          ipc.loadSession().catch(() => null as SessionSnapshot | null),
+          ipc.listPinnedFiles().catch(() => [] as string[]),
+        ]);
       if (!active) return;
       setRecentFiles(recent);
       setCrashDrafts(drafts);
+      setPinnedPaths(pins);
 
       const restored = savedSession
         ? await restoreSession(savedSession, () => active)
@@ -1418,6 +1522,38 @@ export function App() {
         return;
       }
       await openPathRef.current(target);
+    },
+    [showToast],
+  );
+
+  /**
+   * Ctrl+click on a `[[wiki-link]]`: resolve against notes in the open folder
+   * only, then confirm the target is still inside the session allow-list
+   * before opening it. Unknown targets and outside paths are refused.
+   */
+  const handleOpenWikiLink = useCallback(
+    async (target: string) => {
+      if (!folderRef.current) {
+        showToast("请先打开文件夹，再跳转双链");
+        return;
+      }
+      const note = resolveWikiNote(workspaceNotesRef.current, target);
+      if (!note) {
+        showToast(`未在当前文件夹找到「${target}」`);
+        return;
+      }
+      try {
+        const authorized = await ipc.authorizePath(note.absolutePath);
+        if (authorized.isDir) return;
+        await openPathRef.current(authorized.path);
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        showToast(
+          code === "PATH_OUTSIDE_WORKSPACE"
+            ? "双链目标不在已授权的文件夹范围内"
+            : `无法打开双链：${(err as Error)?.message ?? err}`,
+        );
+      }
     },
     [showToast],
   );
@@ -1978,6 +2114,7 @@ export function App() {
       }
       await refreshFolder(currentFolder.path);
       void refreshRecents();
+      void refreshPinnedFiles();
       showToast("已重命名");
     } catch (err) {
       showToast(`重命名失败：${(err as Error)?.message ?? err}`);
@@ -2017,9 +2154,145 @@ export function App() {
       );
       await refreshFolder(currentFolder.path);
       void refreshRecents();
+      void refreshPinnedFiles();
       showToast("已移入系统回收站（并留存删除前快照）");
     } catch (err) {
       showToast(`删除失败：${(err as Error)?.message ?? err}`);
+    }
+  };
+
+  /** Follow a moved/renamed file across fingerprints, tabs, panes and scroll memory. */
+  const applyMovedFilePath = useCallback(
+    (oldAbs: string, finalPath: string) => {
+      const movedFingerprints = new Map<string, DiskFingerprint>();
+      for (const [key, value] of diskFingerprintsRef.current) {
+        if (pathIsUnder(key, oldAbs)) {
+          movedFingerprints.set(
+            normalizePath(replacePathPrefix(key, oldAbs, finalPath)),
+            value,
+          );
+        }
+      }
+      for (const key of Array.from(diskFingerprintsRef.current.keys())) {
+        if (pathIsUnder(key, oldAbs)) diskFingerprintsRef.current.delete(key);
+      }
+      for (const [key, value] of movedFingerprints) {
+        diskFingerprintsRef.current.set(key, value);
+      }
+      const movedKeys = new Map<string, string>();
+      for (const t of tabsRef.current) {
+        if (t.path && pathIsUnder(t.path, oldAbs)) {
+          movedKeys.set(t.key, replacePathPrefix(t.path, oldAbs, finalPath));
+        }
+      }
+      setTabs((prev) =>
+        prev.map((t) => {
+          if (!t.path || !pathIsUnder(t.path, oldAbs)) return t;
+          const nextPath = replacePathPrefix(t.path, oldAbs, finalPath);
+          const extension = extensionOf(nextPath);
+          return {
+            ...t,
+            key: nextPath,
+            path: nextPath,
+            fileName: baseNameOf(nextPath),
+            extension,
+            editorKind: editorKindFor(extension),
+          };
+        }),
+      );
+      applyPaneLayout((layout) =>
+        replaceKeyInLayout(layout, (key) => movedKeys.get(key) ?? key),
+      );
+      for (const [oldKey, nextKey] of movedKeys) {
+        migrateScrollPositions(oldKey, nextKey);
+      }
+    },
+    [applyPaneLayout, migrateScrollPositions],
+  );
+
+  const handleMovePath = async (relPath: string, destRelDir: string) => {
+    const currentFolder = folderRef.current;
+    if (!currentFolder) return;
+    const sourceAbs = joinFolderPath(currentFolder.path, relPath);
+    const destAbs = joinFolderPath(currentFolder.path, destRelDir);
+    await flushActiveSave();
+    let finalPath: string;
+    try {
+      finalPath = await ipc.movePathEntry(sourceAbs, destAbs);
+    } catch (err) {
+      showToast(`移动失败：${(err as Error)?.message ?? err}`);
+      return;
+    }
+    applyMovedFilePath(sourceAbs, finalPath);
+    await refreshFolder(currentFolder.path);
+    void refreshRecents();
+    void refreshPinnedFiles();
+    const fileName = baseNameOf(finalPath);
+    const destLabel = destRelDir
+      ? destRelDir.split("/").pop() || destRelDir
+      : "根目录";
+    const originalParent = parentDirOf(sourceAbs);
+    showToast(`已移动「${fileName}」到 ${destLabel}`, {
+      label: "撤销",
+      onClick: () => {
+        void (async () => {
+          await flushActiveSave();
+          try {
+            const restored = await ipc.movePathEntry(finalPath, originalParent);
+            applyMovedFilePath(finalPath, restored);
+            const activeFolder = folderRef.current;
+            if (activeFolder) await refreshFolder(activeFolder.path);
+            void refreshRecents();
+            void refreshPinnedFiles();
+            showToast(`已撤销移动「${fileName}」`);
+          } catch (err) {
+            showToast(`撤销移动失败：${(err as Error)?.message ?? err}`);
+          }
+        })();
+      },
+    });
+  };
+
+  const handleFindUnusedAssets = async () => {
+    const currentFolder = folderRef.current;
+    if (!currentFolder) return;
+    try {
+      const assets = await ipc.findUnusedAssets(currentFolder.path);
+      if (assets.length === 0) {
+        showToast("没有发现未使用的图片");
+        return;
+      }
+      setUnusedScan({
+        folderPath: currentFolder.path,
+        folderName: currentFolder.name,
+        assets,
+      });
+    } catch (err) {
+      showToast(`扫描未使用图片失败：${(err as Error)?.message ?? err}`);
+    }
+  };
+
+  const handleTrashUnusedAssets = async (relPaths: string[]) => {
+    const scan = unusedScan;
+    if (!scan || relPaths.length === 0) return;
+    setUnusedTrashing(true);
+    try {
+      const trashed = await ipc.trashUnusedAssets(scan.folderPath, relPaths);
+      setUnusedScan(null);
+      if (folderRef.current?.path === scan.folderPath) {
+        await refreshFolder(scan.folderPath);
+      }
+      void refreshRecents();
+      void refreshPinnedFiles();
+      showToast(
+        trashed.length > 0
+          ? `已将 ${trashed.length} 张未使用图片移入系统回收站`
+          : "没有移动任何图片",
+      );
+    } catch (err) {
+      showToast(`清理失败：${(err as Error)?.message ?? err}`);
+    } finally {
+      setUnusedTrashing(false);
     }
   };
 
@@ -2188,6 +2461,8 @@ export function App() {
             onOpenLocalLink={(href) =>
               void handleOpenLocalLink(href, paneSession)
             }
+            workspaceNotes={workspaceNotes}
+            onOpenWikiLink={(target) => void handleOpenWikiLink(target)}
             pendingImageInsert={pendingImageInsert}
             onPendingImageConsumed={() => setPendingImageInsert(null)}
             onReloadFromDisk={() => void handleReloadFromDisk(paneSession)}
@@ -2282,6 +2557,14 @@ export function App() {
             onCreateEntry={(parentRel, name, kind) =>
               void handleCreateEntry(parentRel, name, kind)
             }
+            pinnedPaths={pinnedPaths}
+            onTogglePinned={(absPath, pinned) =>
+              void handleTogglePinned(absPath, pinned)
+            }
+            onMovePath={(relPath, destRelDir) =>
+              void handleMovePath(relPath, destRelDir)
+            }
+            onCleanupUnusedAssets={() => void handleFindUnusedAssets()}
           />
           <PanelResizer
             edge="right"
@@ -2477,6 +2760,7 @@ export function App() {
           pageWidth={pageWidth}
           editorZoom={editorZoom}
           toast={toast}
+          toastAction={toastAction}
           rootLabel={activeLocationLabel}
           checkingUpdates={checkingUpdates}
           autoCheckUpdates={autoCheckUpdates}
@@ -2560,6 +2844,18 @@ export function App() {
 
       {shortcutsOpen && (
         <ShortcutsModal onClose={() => setShortcutsOpen(false)} />
+      )}
+
+      {unusedScan && (
+        <CleanupUnusedModal
+          folderName={unusedScan.folderName}
+          assets={unusedScan.assets}
+          busy={unusedTrashing}
+          onClose={() => {
+            if (!unusedTrashing) setUnusedScan(null);
+          }}
+          onConfirm={(relPaths) => void handleTrashUnusedAssets(relPaths)}
+        />
       )}
 
       {updateOpen && updateInfo && (

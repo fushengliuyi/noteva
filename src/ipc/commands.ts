@@ -13,6 +13,7 @@ import type {
   AuthorizedPath,
   FileNode,
   RecentFile,
+  UnusedAsset,
 } from "../types/workspace";
 
 export interface NotevaIpcClient {
@@ -45,6 +46,15 @@ export interface NotevaIpcClient {
   openExternal(url: string): Promise<void>;
   renamePath(oldPath: string, newPath: string): Promise<string>;
   trashPath(path: string): Promise<void>;
+  /** Move an authorized file into an authorized sub-folder (duplicate refused). */
+  movePathEntry(sourcePath: string, destDir: string): Promise<string>;
+  /** Sidebar pins, stored only in AppData/state.db. */
+  listPinnedFiles(): Promise<string[]>;
+  setFilePinned(path: string, pinned: boolean): Promise<void>;
+  /** Unreferenced images under `assets/` folders in the opened root. */
+  findUnusedAssets(rootPath: string): Promise<UnusedAsset[]>;
+  /** Send confirmed unused assets to the OS recycle bin (never permanent). */
+  trashUnusedAssets(rootPath: string, relPaths: string[]): Promise<string[]>;
   saveImageAssetForPath(params: {
     docPath: string;
     originalName: string;

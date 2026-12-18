@@ -35,6 +35,7 @@ interface StatusBarProps {
   pageWidth: PageWidthMode;
   editorZoom: number;
   toast: string | null;
+  toastAction?: { label: string; onClick: () => void } | null;
   rootLabel: string;
   checkingUpdates: boolean;
   autoCheckUpdates: boolean;
@@ -115,6 +116,7 @@ export function StatusBar({
   pageWidth,
   editorZoom,
   toast,
+  toastAction,
   rootLabel,
   checkingUpdates,
   autoCheckUpdates,
@@ -198,6 +200,15 @@ export function StatusBar({
           <>
             <span className="status-divider" aria-hidden="true" />
             <span className="status-toast">{toast}</span>
+            {toastAction && (
+              <button
+                type="button"
+                className="status-toast-action"
+                onClick={toastAction.onClick}
+              >
+                {toastAction.label}
+              </button>
+            )}
           </>
         )}
       </div>

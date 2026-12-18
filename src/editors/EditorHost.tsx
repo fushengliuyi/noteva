@@ -4,6 +4,7 @@ import { EditorErrorBoundary } from "../components/EditorErrorBoundary";
 import { languageFor } from "../core/fileKind";
 import type { PaneId } from "../core/paneLayout";
 import type { CrashDraftRecord, DocumentSession } from "../types/document";
+import type { WorkspaceNote } from "../types/workspace";
 
 // The two editors are the heaviest part of the bundle (TipTap/ProseMirror and
 // CodeMirror with language packs). Loading them lazily lets the app shell paint
@@ -42,6 +43,10 @@ interface EditorHostProps {
   onContentChange: (content: string) => void;
   /** Ctrl+click on a relative `.md` link inside the rich editor. */
   onOpenLocalLink?: (href: string) => void;
+  /** Markdown notes in the open folder, offered by `[[` completion. */
+  workspaceNotes?: WorkspaceNote[];
+  /** Ctrl+click on a `[[wiki-link]]` inside the rich editor. */
+  onOpenWikiLink?: (target: string) => void;
   /** Drag-drop image archived into assets/, to insert at the caret. */
   pendingImageInsert?: {
     src: string;
@@ -85,6 +90,8 @@ export function EditorHost({
   jumpToHeadingText,
   onContentChange,
   onOpenLocalLink,
+  workspaceNotes,
+  onOpenWikiLink,
   pendingImageInsert,
   onPendingImageConsumed,
   onReloadFromDisk,
@@ -159,6 +166,8 @@ export function EditorHost({
                 immersiveFocus={immersiveFocus}
                 jumpToHeadingText={jumpToHeadingText}
                 onOpenLocalLink={onOpenLocalLink}
+                workspaceNotes={workspaceNotes}
+                onOpenWikiLink={onOpenWikiLink}
                 pendingImageInsert={pendingImageInsert}
                 onPendingImageConsumed={onPendingImageConsumed}
                 initialScrollTop={initialScrollTop}

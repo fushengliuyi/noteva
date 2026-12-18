@@ -86,6 +86,12 @@ import { planSiblingMove } from "../core/blockMove";
 import { slashMatchScore } from "../core/slashMatch";
 import { shouldExitTrailingCodeBlock } from "../core/editorKeys";
 import { isRelativeMarkdownLink } from "../core/paths";
+import {
+  findWikiLinkAtOffset,
+  formatWikiLink,
+  matchWikiTrigger,
+} from "../core/wikiLinks";
+import type { WorkspaceNote } from "../types/workspace";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
 import { CalloutBlockquote, type CalloutType } from "./extensions/Callout";
 import { NotevaCodeBlock } from "./extensions/CodeBlockView";
@@ -115,6 +121,10 @@ interface MarkdownEditorProps {
   } | null;
   /** Ctrl+click on a relative `.md` link; App resolves and opens the target. */
   onOpenLocalLink?: (href: string) => void;
+  /** Markdown notes in the open folder, offered by `[[` completion. */
+  workspaceNotes?: WorkspaceNote[];
+  /** Ctrl+click on a `[[wiki-link]]`; App resolves and opens the target. */
+  onOpenWikiLink?: (target: string) => void;
   /** Drag & drop asked for an archived image to be inserted at the caret. */
   pendingImageInsert?: {
     src: string;
@@ -386,6 +396,13 @@ const SLASH_MENU_MARGIN = 10;
 const SLASH_MENU_ESTIMATE = 500;
 const SLASH_MENU_MIN_HEIGHT = 180;
 
+const WIKI_MENU_WIDTH = 300;
+const WIKI_MENU_GAP = 6;
+const WIKI_MENU_MARGIN = 10;
+const WIKI_MENU_ESTIMATE = 280;
+const WIKI_MENU_MIN_HEIGHT = 96;
+const EMPTY_WORKSPACE_NOTES: WorkspaceNote[] = [];
+
 /**
  * Insert an empty paragraph after the block the caret sits in and move the caret into it.
  * Used to escape a trailing code block / table so Enter never feels “stuck”.
@@ -574,6 +591,8 @@ export function MarkdownEditor({
   immersiveFocus = false,
   jumpToHeadingText,
   onOpenLocalLink,
+  workspaceNotes,
+  onOpenWikiLink,
   pendingImageInsert,
   onPendingImageConsumed,
   initialScrollTop = 0,
@@ -692,6 +711,12 @@ export function MarkdownEditor({
   docPathRef.current = docPath ?? null;
   const onOpenLocalLinkRef = useRef(onOpenLocalLink);
   onOpenLocalLinkRef.current = onOpenLocalLink;
+  const onOpenWikiLinkRef = useRef(onOpenWikiLink);
+  onOpenWikiLinkRef.current = onOpenWikiLink;
+  const workspaceNotesRef = useRef<WorkspaceNote[]>(
+    workspaceNotes ?? EMPTY_WORKSPACE_NOTES,
+  );
+  workspaceNotesRef.current = workspaceNotes ?? EMPTY_WORKSPACE_NOTES;
   const onPendingImageConsumedRef = useRef(onPendingImageConsumed);
   onPendingImageConsumedRef.current = onPendingImageConsumed;
   /** Highest drag-drop image seq already inserted; the prop is replayable. */
@@ -704,6 +729,7 @@ export function MarkdownEditor({
   // in flight, so intermediate frames don't overwrite the saved position.
   const restoringScrollRef = useRef(false);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
+  const wikiMenuRef = useRef<HTMLDivElement | null>(null);
   /** Typewriter centring only follows keyboard-driven caret moves. */
   const lastInputRef = useRef<"keyboard" | "mouse" | null>(null);
   /** Set after a wheel scroll so typing does not yank the view back mid-read. */
@@ -738,6 +764,61 @@ export function MarkdownEditor({
   // Read the live query from a ref so the command list can stay memoized on
   // [editor] instead of rebuilding 15 closures on every typed character.
   slashQueryRef.current = slashState.query;
+
+  const [wikiState, setWikiState] = useState<{
+    open: boolean;
+    query: string;
+    /** Document range of the `[[query` trigger being replaced on accept. */
+    from: number;
+    to: number;
+    top: number | null;
+    bottom: number | null;
+    left: number;
+    maxHeight: number;
+    selectedIndex: number;
+  }>({
+    open: false,
+    query: "",
+    from: 0,
+    to: 0,
+    top: 0,
+    bottom: null,
+    left: 0,
+    maxHeight: WIKI_MENU_ESTIMATE,
+    selectedIndex: 0,
+  });
+
+  const filteredWikiNotes = useMemo(() => {
+    const notes = workspaceNotes ?? EMPTY_WORKSPACE_NOTES;
+    const q = wikiState.query.trim().toLowerCase();
+    if (!q) return notes;
+    const scored: { note: WorkspaceNote; rank: number }[] = [];
+    for (const note of notes) {
+      const title = note.title.toLowerCase();
+      const file = note.fileName.toLowerCase();
+      const rel = note.relPath.toLowerCase();
+      let rank: number;
+      if (title === q) rank = 0;
+      else if (title.startsWith(q)) rank = 1;
+      else if (title.includes(q) || file.includes(q)) rank = 2;
+      else if (rel.includes(q)) rank = 3;
+      else continue;
+      scored.push({ note, rank });
+    }
+    scored.sort(
+      (a, b) =>
+        a.rank - b.rank ||
+        a.note.title.localeCompare(b.note.title, "zh-Hans-CN", {
+          numeric: true,
+          sensitivity: "base",
+        }),
+    );
+    return scored.map((entry) => entry.note);
+  }, [workspaceNotes, wikiState.query]);
+  const wikiSelectedIndex =
+    filteredWikiNotes.length === 0
+      ? 0
+      : Math.min(wikiState.selectedIndex, filteredWikiNotes.length - 1);
 
   const emitMarkdown = (instance: NonNullable<ReturnType<typeof useEditor>>) => {
     const bodyMd = tiptapJsonToMarkdown(instance.getJSON());
@@ -1317,12 +1398,35 @@ export function MarkdownEditor({
           const target =
             event.target instanceof HTMLElement ? event.target : null;
           const anchor = target?.closest<HTMLAnchorElement>("a[href]");
-          if (!anchor || !view.dom.contains(anchor)) return false;
-          const href = anchor.getAttribute("href") ?? "";
-          if (!isRelativeMarkdownLink(href)) return false;
+          if (anchor && view.dom.contains(anchor)) {
+            const href = anchor.getAttribute("href") ?? "";
+            if (!isRelativeMarkdownLink(href)) return false;
+            event.preventDefault();
+            event.stopPropagation();
+            onOpenLocalLinkRef.current?.(href);
+            return true;
+          }
+          // `[[wiki-link]]` is plain text in the document; resolve the text
+          // block under the pointer and check whether the click lands inside
+          // one of its `[[target]]` / `[[target|alias]]` spans.
+          const posInfo = view.posAtCoords({
+            left: event.clientX,
+            top: event.clientY,
+          });
+          if (!posInfo) return false;
+          const $pos = view.state.doc.resolve(posInfo.pos);
+          let blockDepth = $pos.depth;
+          while (blockDepth > 0 && !$pos.node(blockDepth).isTextblock) {
+            blockDepth--;
+          }
+          const block = $pos.node(blockDepth);
+          if (!block.isTextblock) return false;
+          const offset = posInfo.pos - $pos.start(blockDepth);
+          const wiki = findWikiLinkAtOffset(block.textContent, offset);
+          if (!wiki) return false;
           event.preventDefault();
           event.stopPropagation();
-          onOpenLocalLinkRef.current?.(href);
+          onOpenWikiLinkRef.current?.(wiki.target);
           return true;
         },
       },
@@ -1656,6 +1760,7 @@ export function MarkdownEditor({
         queueMicrotask(flushPendingEmit);
       }
       setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
+      setWikiState((prev) => (prev.open ? { ...prev, open: false } : prev));
       // Focus moved into the link URL input — that popover lives inside the
       // floating toolbar, so keep it mounted while the user types a URL.
       if (linkInputOpenRef.current) return;
@@ -1683,6 +1788,7 @@ export function MarkdownEditor({
       const textblock = $from.parent.type.name;
       if (!empty || (textblock !== "paragraph" && textblock !== "heading")) {
         setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
+        setWikiState((prev) => (prev.open ? { ...prev, open: false } : prev));
         return;
       }
 
@@ -1692,6 +1798,53 @@ export function MarkdownEditor({
         undefined,
         "￼",
       );
+      // `[[query` opens the wiki-link picker for notes in the open folder.
+      const wikiTrigger = matchWikiTrigger(textBefore);
+      if (wikiTrigger && workspaceNotesRef.current.length > 0) {
+        const coords = instance.view.coordsAtPos($from.pos);
+        const caretTop = Math.max(
+          WIKI_MENU_MARGIN,
+          Math.min(coords.top, window.innerHeight - WIKI_MENU_MARGIN),
+        );
+        const caretBottom = Math.max(
+          WIKI_MENU_MARGIN,
+          Math.min(coords.bottom, window.innerHeight - WIKI_MENU_MARGIN),
+        );
+        const spaceBelow =
+          window.innerHeight - WIKI_MENU_MARGIN - (caretBottom + WIKI_MENU_GAP);
+        const spaceAbove = caretTop - WIKI_MENU_GAP - WIKI_MENU_MARGIN;
+        const openAbove =
+          spaceBelow < Math.min(WIKI_MENU_ESTIMATE, WIKI_MENU_MIN_HEIGHT) &&
+          spaceAbove > spaceBelow;
+        const left = Math.max(
+          WIKI_MENU_MARGIN,
+          Math.min(
+            coords.left,
+            window.innerWidth - WIKI_MENU_WIDTH - WIKI_MENU_MARGIN,
+          ),
+        );
+        const query = wikiTrigger.query.toLowerCase();
+        setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
+        setWikiState((prev) => ({
+          open: true,
+          query,
+          from: $from.pos - wikiTrigger.length,
+          to: $from.pos,
+          top: openAbove ? null : caretBottom + WIKI_MENU_GAP,
+          bottom: openAbove
+            ? window.innerHeight - caretTop + WIKI_MENU_GAP
+            : null,
+          left,
+          maxHeight: Math.max(
+            96,
+            Math.min(WIKI_MENU_ESTIMATE, openAbove ? spaceAbove : spaceBelow),
+          ),
+          selectedIndex:
+            prev.open && prev.query === query ? prev.selectedIndex : 0,
+        }));
+        return;
+      }
+      setWikiState((prev) => (prev.open ? { ...prev, open: false } : prev));
       // Narrow trigger: `/` + letters/digits/CJK, optional table size token only.
       const match = textBefore.match(SLASH_TRIGGER_RE);
       if (match) {
@@ -2420,6 +2573,107 @@ export function MarkdownEditor({
     return () => window.removeEventListener("keydown", onKeyDown, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slashState.open, slashState.selectedIndex, slashState.query, slashState.fromPlus, filteredCommands]);
+
+  // Clicking anywhere outside the wiki menu dismisses it.
+  useEffect(() => {
+    if (!wikiState.open) return;
+    const onMouseDown = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(".wiki-menu")) return;
+      setWikiState((prev) => (prev.open ? { ...prev, open: false } : prev));
+    };
+    window.addEventListener("mousedown", onMouseDown, true);
+    return () => window.removeEventListener("mousedown", onMouseDown, true);
+  }, [wikiState.open]);
+
+  // Replace the live `[[query` trigger at the caret with `[[note title]]`.
+  const acceptWikiNote = (note: WorkspaceNote) => {
+    const inst = editorRef.current;
+    if (!inst) return;
+    const { state, view } = inst;
+    const { $from } = state.selection;
+    const blockName = $from.parent.type.name;
+    const editableBlock =
+      blockName === "paragraph" || blockName === "heading";
+    const textBefore = editableBlock
+      ? $from.parent.textBetween(0, $from.parentOffset, undefined, "￼")
+      : "";
+    const trigger = editableBlock ? matchWikiTrigger(textBefore) : null;
+    const from = trigger ? $from.pos - trigger.length : wikiState.from;
+    const to = trigger ? $from.pos : wikiState.to;
+    if (from < 0 || to < from || to > state.doc.content.size) {
+      setWikiState((prev) => ({ ...prev, open: false }));
+      return;
+    }
+    const insert = formatWikiLink(note);
+    const tr = state.tr.insertText(insert, from, to);
+    tr.setSelection(
+      TextSelection.create(
+        tr.doc,
+        Math.min(from + insert.length, tr.doc.content.size),
+      ),
+    );
+    view.dispatch(tr.scrollIntoView());
+    inst.commands.focus();
+    setWikiState((prev) => ({ ...prev, open: false }));
+  };
+
+  useEffect(() => {
+    if (!wikiState.open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setWikiState((prev) => ({ ...prev, open: false }));
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (filteredWikiNotes.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        setWikiState((prev) => {
+          const current =
+            filteredWikiNotes.length === 0
+              ? 0
+              : Math.min(prev.selectedIndex, filteredWikiNotes.length - 1);
+          return {
+            ...prev,
+            selectedIndex:
+              (current + delta + filteredWikiNotes.length) %
+              filteredWikiNotes.length,
+          };
+        });
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        const note = filteredWikiNotes[wikiSelectedIndex];
+        if (!note) return;
+        e.preventDefault();
+        e.stopPropagation();
+        acceptWikiNote(note);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    wikiState.open,
+    wikiState.selectedIndex,
+    wikiState.from,
+    wikiState.to,
+    filteredWikiNotes,
+    wikiSelectedIndex,
+  ]);
+
+  // Keep the keyboard-selected wiki note visible inside its scroll box.
+  useEffect(() => {
+    if (!wikiState.open) return;
+    wikiMenuRef.current
+      ?.querySelector<HTMLElement>(".wiki-menu-item.selected")
+      ?.scrollIntoView({ block: "nearest" });
+  }, [wikiState.open, wikiSelectedIndex]);
 
   // Keep the keyboard-selected command visible inside the scrollable menu.
   useEffect(() => {
@@ -3567,6 +3821,44 @@ export function MarkdownEditor({
                 </button>
               );
             })}
+          </div>
+        ) : null,
+        document.body,
+      )}
+
+      {createPortal(
+        wikiState.open ? (
+          <div
+            className="wiki-menu"
+            ref={wikiMenuRef}
+            style={{
+              top: wikiState.top ?? undefined,
+              bottom: wikiState.bottom ?? undefined,
+              left: wikiState.left,
+              maxHeight: wikiState.maxHeight,
+            }}
+          >
+            <div className="wiki-menu-title">链接到笔记</div>
+            {filteredWikiNotes.length === 0 ? (
+              <div className="wiki-menu-empty">没有匹配的笔记</div>
+            ) : (
+              filteredWikiNotes.map((note, idx) => (
+                <button
+                  key={note.relPath}
+                  type="button"
+                  className={`wiki-menu-item ${
+                    idx === wikiSelectedIndex ? "selected" : ""
+                  }`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    acceptWikiNote(note);
+                  }}
+                >
+                  <span className="wiki-menu-label">{note.title}</span>
+                  <span className="wiki-menu-hint">{note.relPath}</span>
+                </button>
+              ))
+            )}
           </div>
         ) : null,
         document.body,

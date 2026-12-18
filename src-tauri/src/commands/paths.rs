@@ -193,6 +193,29 @@ pub fn remove_recent_file(path: String, state: State<'_, AppState>) -> Result<()
 }
 
 #[tauri::command]
+pub fn list_pinned_files(state: State<'_, AppState>) -> Result<Vec<String>, AppError> {
+    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+    db.list_pinned_files()
+}
+
+/// Pin or unpin a document inside the opened folder. Pins are stored only in
+/// AppData (`state.db`); nothing is written into the user's folder.
+#[tauri::command]
+pub fn set_file_pinned(
+    path: String,
+    pinned: bool,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let target = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&path))?
+    };
+    let display = display_root_path(&target);
+    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+    db.set_file_pinned(&display, pinned)
+}
+
+#[tauri::command]
 pub fn write_path_crash_draft(
     path: String,
     content: String,
@@ -457,6 +480,7 @@ pub fn rename_path(
         allowed.revoke(&src);
         let _ = allowed.grant(&dst);
     }
+    let old_display = crate::security::display_root_path(&src);
     let display = crate::security::display_root_path(&dst);
     if let Ok(db) = state.db.lock() {
         let name = dst
@@ -464,8 +488,9 @@ pub fn rename_path(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        let _ = db.remove_recent_file(&crate::security::display_root_path(&src));
+        let _ = db.remove_recent_file(&old_display);
         let _ = db.record_recent_file(&display, &name);
+        let _ = db.rename_pinned_under(&old_display, &display);
     }
     Ok(display)
 }
@@ -478,9 +503,171 @@ pub fn trash_path(path: String, state: State<'_, AppState>) -> Result<(), AppErr
     };
     trash::delete(&target).map_err(|e| AppError::Trash(e.to_string()))?;
     if let Ok(db) = state.db.lock() {
-        let _ = db.remove_recent_file(&crate::security::display_root_path(&target));
+        let display = crate::security::display_root_path(&target);
+        let _ = db.remove_recent_file(&display);
+        let _ = db.remove_pinned_under(&display);
     }
     Ok(())
+}
+
+/// Move a document into another (authorized) sub-folder. Both endpoints are
+/// validated through the allow-list; an existing destination name is refused
+/// so a drag can never overwrite another file. Open tabs, recents, and pins
+/// are migrated by the caller/frontend after this returns the new path.
+#[tauri::command]
+pub fn move_path_entry(
+    source_path: String,
+    dest_dir: String,
+    state: State<'_, AppState>,
+) -> Result<String, AppError> {
+    let (src, dest) = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        (
+            allowed.ensure(Path::new(&source_path))?,
+            allowed.ensure(Path::new(&dest_dir))?,
+        )
+    };
+    if !src.exists() {
+        return Err(AppError::InvalidPath(format!(
+            "Source does not exist: {source_path}"
+        )));
+    }
+    if !src.is_file() {
+        return Err(AppError::InvalidPath(format!(
+            "Only files can be moved: {source_path}"
+        )));
+    }
+    if !dest.is_dir() {
+        return Err(AppError::InvalidPath(format!(
+            "Not a folder: {dest_dir}"
+        )));
+    }
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| AppError::InvalidPath(source_path.clone()))?
+        .to_os_string();
+    let src_parent = src
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok());
+    let dest_canon = std::fs::canonicalize(&dest)?;
+    if let Some(parent) = &src_parent {
+        if crate::allowed::same_path(parent, &dest_canon) {
+            return Err(AppError::InvalidPath(
+                "Source is already in the target folder".to_string(),
+            ));
+        }
+    }
+    let target = dest_canon.join(&file_name);
+    if target.exists() {
+        return Err(AppError::InvalidPath(format!(
+            "Target already exists: {}",
+            target.display()
+        )));
+    }
+    std::fs::rename(&src, &target)?;
+    if let Ok(mut allowed) = state.allowed.lock() {
+        allowed.revoke(&src);
+        let _ = allowed.grant(&target);
+    }
+    let display_src = display_root_path(&src);
+    let display = display_root_path(&target);
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if let Ok(db) = state.db.lock() {
+        let _ = db.remove_recent_file(&display_src);
+        let _ = db.record_recent_file(&display, &name);
+        let _ = db.rename_pinned_under(&display_src, &display);
+    }
+    Ok(display)
+}
+
+/// Scan the opened folder's `assets/` images and return only those that no
+/// Markdown document in the folder references.
+#[tauri::command]
+pub async fn find_unused_assets(
+    root_path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::fs::assets::UnusedAsset>, AppError> {
+    let root = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&root_path))?
+    };
+    run_blocking(move || crate::fs::assets::find_unused_assets(&root)).await
+}
+
+/// Move explicitly confirmed image files to the OS recycle bin. Every path is
+/// re-validated against the opened root and must be an image inside an
+/// `assets/` folder; there is deliberately no permanent-delete path.
+#[tauri::command]
+pub async fn trash_unused_assets(
+    root_path: String,
+    rel_paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, AppError> {
+    let root = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&root_path))?
+    };
+    let mut viewed = std::collections::HashSet::new();
+    let mut targets: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for rel in rel_paths {
+        let key = rel.replace('\\', "/").to_lowercase();
+        if !viewed.insert(key) {
+            continue;
+        }
+        let target = crate::allowed::resolve_existing_within(&root, &rel)?;
+        if !target.is_file() {
+            return Err(AppError::InvalidPath(format!("Not a file: {rel}")));
+        }
+        let name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if crate::fs::assets::image_ext(name).is_none() {
+            return Err(AppError::InvalidPath(format!(
+                "Not a supported image: {rel}"
+            )));
+        }
+        let relative = target
+            .strip_prefix(&root)
+            .map_err(|_| AppError::PathOutsideWorkspace(rel.clone()))?;
+        let in_assets = relative.components().any(|part| {
+            part.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("assets")
+        });
+        if !in_assets {
+            return Err(AppError::InvalidPath(format!(
+                "Not inside an assets folder: {rel}"
+            )));
+        }
+        targets.push((rel, target));
+    }
+    let displays: Vec<(String, String)> = targets
+        .iter()
+        .map(|(rel, target)| (rel.clone(), display_root_path(target)))
+        .collect();
+    let trashed = run_blocking(move || -> Result<Vec<String>, AppError> {
+        let mut done = Vec::new();
+        for (rel, target) in targets {
+            trash::delete(&target).map_err(|e| AppError::Trash(e.to_string()))?;
+            done.push(rel);
+        }
+        Ok(done)
+    })
+    .await?;
+    if let Ok(db) = state.db.lock() {
+        for (rel, display) in &displays {
+            if trashed.iter().any(|done| done == rel) {
+                let _ = db.remove_recent_file(display);
+                let _ = db.remove_pinned_file(display);
+            }
+        }
+    }
+    Ok(trashed)
 }
 
 #[cfg(test)]

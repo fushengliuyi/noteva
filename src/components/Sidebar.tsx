@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Clock3,
   File,
   FileCode2,
   FilePlus,
@@ -12,14 +13,24 @@ import {
   FolderOpen,
   FolderPlus,
   Image as ImageIcon,
+  ImageOff,
+  ArrowDownAZ,
   Pencil,
+  Pin,
+  PinOff,
   RefreshCw,
   Search,
   Trash2,
   X,
 } from "lucide-react";
 import { baseNameOf, extensionOf } from "../core/fileKind";
-import { compactPath, joinFolderPath } from "../core/paths";
+import {
+  normalizeTreePath,
+  resolvePinnedEntries,
+  sortFileTree,
+  type SidebarSortMode,
+} from "../core/fileTreeSort";
+import { compactPath, joinFolderPath, parentDirOf } from "../core/paths";
 import type { AuthorizedPath, FileNode, RecentFile } from "../types/workspace";
 
 interface SidebarProps {
@@ -47,6 +58,13 @@ interface SidebarProps {
     name: string,
     kind: "file" | "folder",
   ) => void;
+  /** Absolute paths pinned from the sidebar (persisted in AppData). */
+  pinnedPaths: string[];
+  onTogglePinned: (absolutePath: string, pinned: boolean) => void;
+  /** Drag a file onto a sub-folder (dest "" = folder root); App moves it. */
+  onMovePath: (relPath: string, destRelDir: string) => void;
+  /** Open the "clean unused images" confirmation flow for the open folder. */
+  onCleanupUnusedAssets: () => void;
 }
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]);
@@ -100,6 +118,10 @@ export function Sidebar({
   onRenamePath,
   onTrashPath,
   onCreateEntry,
+  pinnedPaths,
+  onTogglePinned,
+  onMovePath,
+  onCleanupUnusedAssets,
 }: SidebarProps) {
   const [filter, setFilter] = useState("");
   /**
@@ -115,6 +137,13 @@ export function Sidebar({
     kind: "file" | "folder";
   } | null>(null);
   const [createValue, setCreateValue] = useState("");
+  /** Name sort A→Z vs modified-time newest→oldest; folders stay first. */
+  const [sortMode, setSortMode] = useState<SidebarSortMode>("name");
+  /** Relative path of the file currently being dragged to a folder/root. */
+  const [dragRelPath, setDragRelPath] = useState<string | null>(null);
+  /** Relative path of the folder under the drag (" " for root); null = none. */
+  const [dropDirRel, setDropDirRel] = useState<string | null>(null);
+  const dragEndedAtRef = useRef(0);
 
   const trimmedFilter = filter.trim();
   const folderPath = folder?.path ?? null;
@@ -123,6 +152,10 @@ export function Sidebar({
     () => filterTree(tree, trimmedFilter),
     [tree, trimmedFilter],
   );
+  const sortedTree = useMemo(
+    () => sortFileTree(visibleTree, sortMode),
+    [visibleTree, sortMode],
+  );
 
   const normalizedActive = (activePath ?? "").replace(/\\/g, "/").toLowerCase();
   const isActive = (relPath: string) => {
@@ -130,6 +163,46 @@ export function Sidebar({
     return (
       joinFolderPath(folder.path, relPath).toLowerCase() === normalizedActive
     );
+  };
+
+  const absoluteOf = (relPath: string) => {
+    if (!folder) return "";
+    const base = folder.path.replace(/[\\/]+$/, "");
+    return `${base}/${relPath}`;
+  };
+
+  const pinnedKeySet = useMemo(
+    () => new Set(pinnedPaths.map(normalizeTreePath)),
+    [pinnedPaths],
+  );
+  const isPinned = (relPath: string) => {
+    if (!folder) return false;
+    return pinnedKeySet.has(
+      normalizeTreePath(`${folder.path.replace(/[\\/]+$/, "")}/${relPath}`),
+    );
+  };
+  const pinnedEntries = useMemo(() => {
+    if (!folder) return [];
+    const resolved = resolvePinnedEntries(tree, folder.path, pinnedPaths);
+    if (!trimmedFilter) return resolved;
+    const q = trimmedFilter.toLowerCase();
+    return resolved.filter((entry) =>
+      entry.node.name.toLowerCase().includes(q),
+    );
+  }, [folder, tree, pinnedPaths, trimmedFilter]);
+
+  const clearDragState = () => {
+    dragEndedAtRef.current = Date.now();
+    setDragRelPath(null);
+    setDropDirRel(null);
+  };
+
+  const finishDropOn = (destRelDir: string) => {
+    const source = dragRelPath;
+    clearDragState();
+    if (!source) return;
+    if (parentDirOf(source) === destRelDir) return;
+    onMovePath(source, destRelDir);
   };
 
   const toggleDir = (dirKey: string) => {
@@ -227,8 +300,31 @@ export function Sidebar({
         return (
           <div key={`d:${node.relPath}`} className="tree-branch">
             <div
-              className="tree-row-wrap dir-row"
+              className={`tree-row-wrap dir-row${
+                dropDirRel === node.relPath ? " drag-over" : ""
+              }`}
               style={{ paddingLeft: `${8 + depth * 14}px` }}
+              onDragOver={(e) => {
+                if (!dragRelPath) return;
+                if (parentDirOf(dragRelPath) === node.relPath) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "move";
+                if (dropDirRel !== node.relPath) setDropDirRel(node.relPath);
+              }}
+              onDragLeave={(e) => {
+                if (
+                  !e.currentTarget.contains(e.relatedTarget as Node | null)
+                ) {
+                  setDropDirRel((prev) =>
+                    prev === node.relPath ? null : prev,
+                  );
+                }
+              }}
+              onDrop={(e) => {
+                if (!dragRelPath) return;
+                e.preventDefault();
+                finishDropOn(node.relPath);
+              }}
             >
               {isRenaming ? (
                 <input
@@ -321,8 +417,19 @@ export function Sidebar({
       return (
         <div
           key={`f:${node.relPath}`}
-          className={`tree-row-wrap file-row ${active ? "active" : ""}`}
+          className={`tree-row-wrap file-row ${active ? "active" : ""}${
+            isPinned(node.relPath) ? " is-pinned" : ""
+          }${dragRelPath === node.relPath ? " dragging" : ""}`}
           style={{ paddingLeft: `${22 + depth * 14}px` }}
+          draggable={!isRenaming}
+          onDragStart={(e) => {
+            if (isRenaming) return;
+            setDragRelPath(node.relPath);
+            setDropDirRel(null);
+            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData("text/plain", node.relPath);
+          }}
+          onDragEnd={clearDragState}
         >
           {isRenaming ? (
             <input
@@ -345,6 +452,7 @@ export function Sidebar({
                 type="button"
                 className={`tree-row file ${active ? "active" : ""}`}
                 onClick={(e) => {
+                  if (Date.now() - dragEndedAtRef.current < 250) return;
                   if (!isRenaming) {
                     onSelectFile(node.relPath, e.ctrlKey || e.metaKey);
                   }
@@ -355,6 +463,23 @@ export function Sidebar({
                 <span className="tree-label">{node.name}</span>
               </button>
               <div className="tree-row-actions">
+                <button
+                  type="button"
+                  title={isPinned(node.relPath) ? "取消置顶" : "置顶文档"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onTogglePinned(
+                      absoluteOf(node.relPath),
+                      !isPinned(node.relPath),
+                    );
+                  }}
+                >
+                  {isPinned(node.relPath) ? (
+                    <PinOff size={12} />
+                  ) : (
+                    <Pin size={12} />
+                  )}
+                </button>
                 <button
                   type="button"
                   title="重命名"
@@ -476,6 +601,39 @@ export function Sidebar({
               </button>
             )}
           </div>
+          <button
+            type="button"
+            className="sidebar-tool-btn sidebar-sort-btn"
+            title={
+              sortMode === "name"
+                ? "排序：名称 A→Z（点击切换为修改时间）"
+                : "排序：修改时间 新→旧（点击切换为名称）"
+            }
+            aria-label={
+              sortMode === "name"
+                ? "按名称排序，点击切换为按修改时间排序"
+                : "按修改时间排序，点击切换为按名称排序"
+            }
+            onClick={() =>
+              setSortMode((prev) => (prev === "name" ? "modified" : "name"))
+            }
+          >
+            {sortMode === "name" ? (
+              <ArrowDownAZ size={14} />
+            ) : (
+              <Clock3 size={14} />
+            )}
+            <span>{sortMode === "name" ? "名称" : "最近"}</span>
+          </button>
+          <button
+            type="button"
+            className="sidebar-tool-btn"
+            title="清理未使用图片（移入系统回收站）"
+            aria-label="清理未使用图片"
+            onClick={onCleanupUnusedAssets}
+          >
+            <ImageOff size={14} />
+          </button>
         </div>
       )}
 
@@ -488,8 +646,80 @@ export function Sidebar({
           ) : (
             <>
               {creating?.parent === "" && renderCreateRow(0)}
-              {visibleTree.length > 0 ? (
-                renderNodes(visibleTree)
+              {dragRelPath && parentDirOf(dragRelPath) !== "" && (
+                <div
+                  className={`tree-root-drop${
+                    dropDirRel === "" ? " drag-over" : ""
+                  }`}
+                  onDragOver={(e) => {
+                    if (!dragRelPath) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    if (dropDirRel !== "") setDropDirRel("");
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDropDirRel((prev) => (prev === "" ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!dragRelPath) return;
+                    e.preventDefault();
+                    finishDropOn("");
+                  }}
+                >
+                  拖到此处移到文件夹根目录
+                </div>
+              )}
+              {pinnedEntries.length > 0 && (
+                <div className="tree-pinned-section">
+                  <div className="tree-pinned-heading">
+                    <Pin size={11} />
+                    <span>置顶</span>
+                  </div>
+                  {pinnedEntries.map(({ node, absolutePath }) => {
+                    const active = isActive(node.relPath);
+                    return (
+                      <div
+                        key={`p:${node.relPath}`}
+                        className={`tree-row-wrap file-row pinned-row${
+                          active ? " active" : ""
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          className={`tree-row file ${active ? "active" : ""}`}
+                          onClick={(e) =>
+                            onSelectFile(
+                              node.relPath,
+                              e.ctrlKey || e.metaKey,
+                            )
+                          }
+                          title={`${node.relPath}（置顶 · Ctrl+点击在右侧分屏打开）`}
+                        >
+                          <Pin size={11} className="pin-mark" />
+                          <FileBadge ext={node.fileType} />
+                          <span className="tree-label">{node.name}</span>
+                        </button>
+                        <div className="tree-row-actions">
+                          <button
+                            type="button"
+                            title="取消置顶"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onTogglePinned(absolutePath, false);
+                            }}
+                          >
+                            <PinOff size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {sortedTree.length > 0 ? (
+                renderNodes(sortedTree)
               ) : (
                 <div className="tree-empty">
                   <p>

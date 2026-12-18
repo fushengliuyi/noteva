@@ -4,7 +4,16 @@ export interface FileNode {
   isDir: boolean;
   /** Lowercase extension ("md", "py", "png"…); null for folders or extension-less files. */
   fileType: string | null;
+  /** Last-modified time (Unix ms); folders report the newest child file. */
+  modifiedMs: number;
   children?: FileNode[] | null;
+}
+
+/** An image under an `assets/` folder with no Markdown reference. */
+export interface UnusedAsset {
+  name: string;
+  relPath: string;
+  sizeBytes: number;
 }
 
 export interface AuthorizedPath {
@@ -17,4 +26,12 @@ export interface RecentFile {
   path: string;
   fileName: string;
   lastOpenedAt: number;
+}
+/** Markdown note in the opened folder, used for [[wiki-link]] completion. */
+export interface WorkspaceNote {
+  relPath: string;
+  fileName: string;
+  /** File name without the `.md` / `.markdown` extension. */
+  title: string;
+  absolutePath: string;
 }

@@ -14,6 +14,7 @@ import type {
   AuthorizedPath,
   FileNode,
   RecentFile,
+  UnusedAsset,
 } from "../types/workspace";
 import type { NotevaIpcClient } from "./commands";
 
@@ -133,6 +134,26 @@ const tauriClient: NotevaIpcClient = {
     return invoke<void>("trash_path", { path });
   },
 
+  movePathEntry(sourcePath, destDir) {
+    return invoke<string>("move_path_entry", { sourcePath, destDir });
+  },
+
+  listPinnedFiles() {
+    return invoke<string[]>("list_pinned_files");
+  },
+
+  setFilePinned(path, pinned) {
+    return invoke<void>("set_file_pinned", { path, pinned });
+  },
+
+  findUnusedAssets(rootPath) {
+    return invoke<UnusedAsset[]>("find_unused_assets", { rootPath });
+  },
+
+  trashUnusedAssets(rootPath, relPaths) {
+    return invoke<string[]>("trash_unused_assets", { rootPath, relPaths });
+  },
+
   writeCrashDraft(params) {
     return invoke<void>("write_path_crash_draft", params);
   },
@@ -216,11 +237,22 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     ].join("\n"),
   );
   files.set(`${DEMO_FOLDER}/notes.txt`, "随手记：任何文本文件都可以打开编辑。\n");
+  files.set(`${DEMO_FOLDER}/assets/old-diagram.png`, "not-a-real-png");
+  files.set(`${DEMO_FOLDER}/sub/assets/old-sketch.jpg`, "not-a-real-jpg");
 
   const recents: RecentFile[] = [];
+  const pinnedPaths: string[] = [];
   const drafts = new Map<string, CrashDraftRecord>();
   // In-memory stand-in for file mtimes so the mock payloads stay complete.
   const mtimes = new Map<string, number>();
+  {
+    const base = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    let seq = 1;
+    for (const path of files.keys()) {
+      mtimes.set(path, base + seq * 60 * 60 * 1000);
+      seq += 1;
+    }
+  }
   let mockSession: SessionSnapshot | null = null;
 
   const remember = (path: string): AuthorizedPath => {
@@ -250,6 +282,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
             relPath: prefix,
             isDir: false,
             fileType: extensionOf(part),
+            modifiedMs: mtimes.get(path) ?? 0,
             children: null,
           });
         } else {
@@ -260,6 +293,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
               relPath: prefix,
               isDir: true,
               fileType: null,
+              modifiedMs: 0,
               children: [],
             };
             dirs.set(prefix, dir);
@@ -269,6 +303,17 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         }
       });
     }
+    const finish = (nodes: FileNode[]): number => {
+      let newest = 0;
+      for (const node of nodes) {
+        if (node.children) {
+          node.modifiedMs = finish(node.children);
+        }
+        newest = Math.max(newest, node.modifiedMs);
+      }
+      return newest;
+    };
+    finish(out);
     const sort = (nodes: FileNode[]) => {
       nodes.sort((a, b) =>
         a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name),
@@ -278,6 +323,11 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     sort(out);
     return out;
   };
+
+  const normalizeMockPath = (path: string) =>
+    path.replace(/\\/g, "/").toLowerCase();
+  const sameMockPath = (a: string, b: string) =>
+    normalizeMockPath(a) === normalizeMockPath(b);
 
   return {
     isDesktopRuntime: false,
@@ -400,6 +450,9 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       mtimes.set(newPath, mtime);
       const idx = recents.findIndex((r) => r.path === oldPath);
       if (idx >= 0) recents.splice(idx, 1);
+      for (let i = 0; i < pinnedPaths.length; i += 1) {
+        if (sameMockPath(pinnedPaths[i], oldPath)) pinnedPaths[i] = newPath;
+      }
       remember(newPath);
       return newPath;
     },
@@ -409,6 +462,103 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       mtimes.delete(path);
       const idx = recents.findIndex((r) => r.path === path);
       if (idx >= 0) recents.splice(idx, 1);
+      for (let i = pinnedPaths.length - 1; i >= 0; i -= 1) {
+        if (sameMockPath(pinnedPaths[i], path)) pinnedPaths.splice(i, 1);
+      }
+    },
+
+    async movePathEntry(sourcePath, destDir) {
+      if (!files.has(sourcePath)) throw new Error("文件不存在");
+      const name = sourcePath.split("/").pop() ?? sourcePath;
+      const normalizedDest = destDir.replace(/[\\/]+$/, "");
+      const srcParent = sourcePath.slice(0, sourcePath.lastIndexOf("/"));
+      if (sameMockPath(srcParent, normalizedDest)) {
+        throw new Error("源文件已位于目标文件夹");
+      }
+      const target = `${normalizedDest}/${name}`;
+      if (files.has(target)) throw new Error("目标文件夹中已存在同名文件");
+      const content = files.get(sourcePath)!;
+      const mtime = mtimes.get(sourcePath) ?? Date.now();
+      files.delete(sourcePath);
+      mtimes.delete(sourcePath);
+      files.set(target, content);
+      mtimes.set(target, mtime);
+      for (let i = 0; i < pinnedPaths.length; i += 1) {
+        if (sameMockPath(pinnedPaths[i], sourcePath)) pinnedPaths[i] = target;
+      }
+      const idx = recents.findIndex((r) => r.path === sourcePath);
+      if (idx >= 0) recents.splice(idx, 1);
+      remember(target);
+      return target;
+    },
+
+    async listPinnedFiles() {
+      return [...pinnedPaths];
+    },
+
+    async setFilePinned(path, pinned) {
+      const existing = pinnedPaths.findIndex((p) => sameMockPath(p, path));
+      if (existing >= 0) pinnedPaths.splice(existing, 1);
+      if (pinned) pinnedPaths.unshift(path);
+    },
+
+    async findUnusedAssets(rootPath) {
+      const root = rootPath.replace(/[\\/]+$/, "");
+      const imageRe = /\.(png|jpe?g|webp|gif|svg)$/i;
+      const markdown = Array.from(files.entries())
+        .filter(
+          ([path]) =>
+            path.startsWith(`${root}/`) && /\.(md|markdown)$/i.test(path),
+        )
+        .map(([, content]) => content.toLowerCase());
+      const assets: UnusedAsset[] = [];
+      for (const [path, content] of files) {
+        if (!path.startsWith(`${root}/`) || !imageRe.test(path)) continue;
+        const relPath = path.slice(root.length + 1);
+        const parts = relPath.split("/");
+        if (!parts.some((part) => part.toLowerCase() === "assets")) continue;
+        const name = parts[parts.length - 1];
+        const relLower = relPath.toLowerCase();
+        const nameLower = name.toLowerCase();
+        const encodedLower = relLower.replace(/ /g, "%20");
+        const referenced = markdown.some(
+          (body) =>
+            body.includes(relLower) ||
+            body.includes(nameLower) ||
+            body.includes(encodedLower),
+        );
+        if (referenced) continue;
+        assets.push({
+          name,
+          relPath,
+          sizeBytes: new TextEncoder().encode(content).length,
+        });
+      }
+      assets.sort((a, b) => a.relPath.localeCompare(b.relPath));
+      return assets;
+    },
+
+    async trashUnusedAssets(rootPath, relPaths) {
+      const root = rootPath.replace(/[\\/]+$/, "");
+      const imageRe = /\.(png|jpe?g|webp|gif|svg)$/i;
+      const trashed: string[] = [];
+      for (const rel of relPaths) {
+        const normalized = rel.replace(/\\/g, "/");
+        if (normalized.includes("..") || !imageRe.test(normalized)) continue;
+        const parts = normalized.split("/");
+        if (!parts.some((part) => part.toLowerCase() === "assets")) continue;
+        const abs = `${root}/${normalized}`;
+        if (!files.has(abs)) continue;
+        files.delete(abs);
+        mtimes.delete(abs);
+        for (let i = pinnedPaths.length - 1; i >= 0; i -= 1) {
+          if (sameMockPath(pinnedPaths[i], abs)) pinnedPaths.splice(i, 1);
+        }
+        const idx = recents.findIndex((r) => sameMockPath(r.path, abs));
+        if (idx >= 0) recents.splice(idx, 1);
+        trashed.push(rel);
+      }
+      return trashed;
     },
 
     async saveImageAssetForPath({ originalName, base64Data }) {

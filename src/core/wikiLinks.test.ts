@@ -1,0 +1,80 @@
+import { describe, expect, it } from "vitest";
+import type { WorkspaceNote } from "../types/workspace";
+import {
+  findWikiLinkAtOffset,
+  formatWikiLink,
+  matchWikiTrigger,
+  parseWikiLinkInner,
+  resolveWikiNote,
+} from "./wikiLinks";
+
+const notes: WorkspaceNote[] = [
+  {
+    relPath: "架构设计.md",
+    fileName: "架构设计.md",
+    title: "架构设计",
+    absolutePath: "F:/Notes/架构设计.md",
+  },
+  {
+    relPath: "docs/spec.md",
+    fileName: "spec.md",
+    title: "spec",
+    absolutePath: "F:/Notes/docs/spec.md",
+  },
+];
+
+describe("wiki link parsing", () => {
+  it("parses plain, aliased, and heading links", () => {
+    expect(parseWikiLinkInner("架构设计")).toEqual({
+      target: "架构设计",
+      label: null,
+    });
+    expect(parseWikiLinkInner("架构设计|显示名")).toEqual({
+      target: "架构设计",
+      label: "显示名",
+    });
+    expect(parseWikiLinkInner("架构设计#概览|别名")).toEqual({
+      target: "架构设计",
+      label: "别名",
+    });
+    expect(parseWikiLinkInner("|alias")).toBeNull();
+    expect(parseWikiLinkInner("  ")).toBeNull();
+  });
+
+  it("finds the link covering a click position", () => {
+    const text = "见 [[架构设计|设计稿]] 的说明";
+    const from = text.indexOf("[[");
+    expect(findWikiLinkAtOffset(text, from)?.target).toBe("架构设计");
+    expect(findWikiLinkAtOffset(text, from + 3)?.label).toBe("设计稿");
+    expect(findWikiLinkAtOffset(text, from + "[[架构设计|设计稿]]".length)?.target).toBe(
+      "架构设计",
+    );
+    expect(findWikiLinkAtOffset(text, 0)).toBeNull();
+    expect(findWikiLinkAtOffset(text, text.length)).toBeNull();
+    // Incomplete or nested brackets do not form a link.
+    expect(findWikiLinkAtOffset("[[未闭合", 2)).toBeNull();
+    expect(findWikiLinkAtOffset("[[]]", 1)).toBeNull();
+  });
+
+  it("detects the typed trigger before the caret", () => {
+    expect(matchWikiTrigger("see [[架")).toEqual({ query: "架", length: 3 });
+    expect(matchWikiTrigger("[[")).toEqual({ query: "", length: 2 });
+    expect(matchWikiTrigger("[[done]]")).toBeNull();
+    expect(matchWikiTrigger("[[note|alias")).toBeNull();
+    expect(matchWikiTrigger("plain")).toBeNull();
+  });
+
+  it("resolves targets by title, file name, and relative sub-path", () => {
+    expect(resolveWikiNote(notes, "架构设计")?.relPath).toBe("架构设计.md");
+    expect(resolveWikiNote(notes, "架构设计.md")?.relPath).toBe("架构设计.md");
+    expect(resolveWikiNote(notes, "SPEC")?.relPath).toBe("docs/spec.md");
+    expect(resolveWikiNote(notes, "docs/spec")?.relPath).toBe("docs/spec.md");
+    expect(resolveWikiNote(notes, "missing")).toBeNull();
+    expect(resolveWikiNote(notes, "")).toBeNull();
+  });
+
+  it("formats the inserted link without duplicating extensions", () => {
+    expect(formatWikiLink(notes[0])).toBe("[[架构设计]]");
+    expect(formatWikiLink(notes[1])).toBe("[[spec]]");
+  });
+});

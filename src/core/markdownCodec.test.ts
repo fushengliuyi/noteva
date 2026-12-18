@@ -350,6 +350,19 @@ describe("markdownCodec callouts", () => {
 
     expect(md).toBe("> 普通引用\n");
   });
+
+  it("preserves Obsidian wiki-link brackets as literal markdown text", () => {
+    const md = "参见 [[架构设计|设计稿]] 与 [[会议纪要]]。";
+    const html = markdownToHtml(md);
+    expect(html).toContain("[[架构设计|设计稿]]");
+    expect(html).toContain("[[会议纪要]]");
+    expect(
+      tiptapJsonToMarkdown({
+        type: "doc",
+        content: [{ type: "paragraph", content: [{ type: "text", text: md }] }],
+      }),
+    ).toBe(`${md}\n`);
+  });
 });
 
 describe("markdownCodec highlight parsing and inline code spans", () => {

@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::AppError;
+use crate::fs::atomic::modified_ms;
 
-const IGNORED_DIRS: &[&str] = &[
+pub(crate) const IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
     ".venv",
@@ -28,6 +29,8 @@ pub struct FileNode {
     pub rel_path: String,
     pub is_dir: bool,
     pub file_type: Option<String>,
+    /// Last-modified timestamp (Unix ms); 0 when the platform reports none.
+    pub modified_ms: u64,
     pub children: Option<Vec<FileNode>>,
 }
 
@@ -67,6 +70,7 @@ fn scan_any_dir(
         }
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
+        let modified_ms = modified_ms(&meta);
         let rel_path = path
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -87,6 +91,7 @@ fn scan_any_dir(
                 rel_path,
                 is_dir: true,
                 file_type: None,
+                modified_ms,
                 children: Some(children),
             });
         } else if meta.is_file() {
@@ -95,6 +100,7 @@ fn scan_any_dir(
                 rel_path,
                 is_dir: false,
                 file_type: file_kind(&path),
+                modified_ms,
                 children: None,
             });
         }
