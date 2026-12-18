@@ -3,6 +3,7 @@ import {
   AlignCenter,
   ArrowLeftRight,
   ArrowUpCircle,
+  BookOpen,
   Code2,
   Copy,
   FileDown,
@@ -17,6 +18,7 @@ import {
   Save,
   Type,
 } from "lucide-react";
+import { countWords } from "../core/wordCount";
 import type {
   DocumentSession,
   FileEncoding,
@@ -27,6 +29,8 @@ import type {
 
 interface StatusBarProps {
   session: DocumentSession | null;
+  /** Selected text in the active editor, empty when the caret is collapsed. */
+  selectedText?: string;
   markdownSourceMode: boolean;
   theme: ThemeMode;
   focusMode: boolean;
@@ -34,13 +38,13 @@ interface StatusBarProps {
   typewriterMode: boolean;
   pageWidth: PageWidthMode;
   editorZoom: number;
-  toast: string | null;
-  toastAction?: { label: string; onClick: () => void } | null;
+  readingMode: boolean;
   rootLabel: string;
   checkingUpdates: boolean;
   autoCheckUpdates: boolean;
   availableUpdateVersion: string | null;
   onToggleMarkdownSourceMode: () => void;
+  onToggleReadingMode: () => void;
   onSaveAs: () => void;
   onCycleEncoding: (next: FileEncoding) => void;
   onToggleEol: (next: FileEol) => void;
@@ -108,6 +112,7 @@ function formatSaveStatus(session: DocumentSession): string {
 
 export function StatusBar({
   session,
+  selectedText = "",
   markdownSourceMode,
   theme,
   focusMode,
@@ -115,13 +120,13 @@ export function StatusBar({
   typewriterMode,
   pageWidth,
   editorZoom,
-  toast,
-  toastAction,
+  readingMode,
   rootLabel,
   checkingUpdates,
   autoCheckUpdates,
   availableUpdateVersion,
   onToggleMarkdownSourceMode,
+  onToggleReadingMode,
   onSaveAs,
   onCycleEncoding,
   onToggleEol,
@@ -146,11 +151,18 @@ export function StatusBar({
 
   // Recompute only when the text changes, not on every save-state update.
   const sessionContent = session?.content;
-  const charCount = useMemo(
-    () => (sessionContent ? sessionContent.replace(/\s+/g, "").length : 0),
+  const stats = useMemo(
+    () => countWords(sessionContent ?? ""),
     [sessionContent],
   );
-  const readMins = Math.max(1, Math.ceil(charCount / 400));
+  const selectedCount = useMemo(
+    () => (selectedText ? countWords(selectedText).words : 0),
+    [selectedText],
+  );
+  const countLabel =
+    selectedCount > 0
+      ? `已选 ${selectedCount} 字 · 共 ${stats.words} 字`
+      : `${stats.words} 字 · 约 ${stats.readingMinutes} 分钟`;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -196,28 +208,11 @@ export function StatusBar({
             </span>
           </>
         )}
-        {toast && (
-          <>
-            <span className="status-divider" aria-hidden="true" />
-            <span className="status-toast">{toast}</span>
-            {toastAction && (
-              <button
-                type="button"
-                className="status-toast-action"
-                onClick={toastAction.onClick}
-              >
-                {toastAction.label}
-              </button>
-            )}
-          </>
-        )}
       </div>
 
       <div className="status-group">
         {session && (
-          <span className="status-item tabular">
-            {`${charCount} 字 · 约 ${readMins} 分钟`}
-          </span>
+          <span className="status-item tabular">{countLabel}</span>
         )}
         <button
           type="button"
@@ -338,6 +333,15 @@ export function StatusBar({
               </button>
               <div className="status-menu-divider" />
               <div className="status-menu-section">写作模式</div>
+              <button type="button" onClick={runAndClose(onToggleReadingMode)}>
+                <BookOpen size={13} />
+                <span>阅读模式</span>
+                {readingMode ? (
+                  <span className="status-menu-value">开</span>
+                ) : (
+                  <span className="status-menu-value">Ctrl+Shift+R</span>
+                )}
+              </button>
               <button
                 type="button"
                 onClick={runAndClose(onToggleParagraphFocus)}

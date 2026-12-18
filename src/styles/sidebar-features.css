@@ -1,0 +1,317 @@
+/* ---- Issue #24: sidebar tools, pins, drag-move, wiki links, cleanup modal ---- */
+.sidebar-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 6px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.sidebar-tool-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.sidebar-sort-btn {
+  padding: 0 7px;
+}
+
+.tree-root-drop {
+  margin: 2px 2px 6px;
+  padding: 6px 8px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 7px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  text-align: center;
+  user-select: none;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.tree-root-drop.drag-over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tree-row-wrap.dir-row.drag-over {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.tree-row-wrap.dir-row.drag-over .tree-row {
+  color: var(--accent);
+}
+
+.tree-row-wrap.file-row.dragging {
+  opacity: 0.45;
+}
+
+.tree-pinned-section {
+  margin: 0 0 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.tree-pinned-heading {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px 3px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.tree-row-wrap.pinned-row {
+  padding-left: 10px;
+}
+
+.pinned-row .pin-mark {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.tree-row-wrap.file-row.is-pinned .tree-row-actions {
+  /* Pinned rows always expose the unpin action on hover; the icon state
+     already distinguishes pinned files in the tree. */
+  color: var(--accent);
+}
+
+.status-toast-action {
+  flex-shrink: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--accent);
+  padding: 2px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.status-toast-action:hover {
+  background: var(--accent-soft);
+  text-decoration: none;
+}
+
+/* Wiki-link suggestion menu (portal to body, never a ProseMirror child). */
+.wiki-menu {
+  position: fixed;
+  z-index: 60;
+  width: 300px;
+  background: var(--bg-elevated);
+  border: 0.5px solid var(--ring-hairline);
+  border-radius: 10px;
+  box-shadow: var(--shadow-modal);
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.wiki-menu-title {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 4px 8px 6px;
+}
+
+.wiki-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.wiki-menu-item.selected,
+.wiki-menu-item:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.wiki-menu-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wiki-menu-hint {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 55%;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wiki-menu-empty {
+  padding: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Unused-image cleanup confirmation modal. */
+.cleanup-modal {
+  width: 520px;
+  padding: 16px 18px;
+}
+
+.cleanup-desc {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+.cleanup-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: 7px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.cleanup-check-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.cleanup-summary {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.cleanup-list {
+  max-height: min(320px, 46vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+
+.cleanup-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+
+.cleanup-row + .cleanup-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.cleanup-row:hover {
+  background: var(--bg-hover);
+}
+
+.cleanup-modal input[type="checkbox"] {
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.cleanup-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cleanup-row-name {
+  font-size: 12.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cleanup-row-path {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cleanup-row-size {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.danger-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 12px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.danger-btn:hover {
+  filter: brightness(1.06);
+}
+
+.danger-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.cleanup-modal .modal-actions .danger-btn {
+  border-color: transparent;
+  background: var(--danger);
+  color: #fff;
+}
+
+[data-theme="night"] .danger-btn {
+  color: #18181b;
+  font-weight: 600;
+}

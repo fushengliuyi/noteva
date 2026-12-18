@@ -52,6 +52,16 @@ const tauriClient: NotevaIpcClient = {
     return invoke<AuthorizedPath | null>("pick_save_location", { defaultName });
   },
 
+  pickExportHtmlLocation(defaultName) {
+    return invoke<AuthorizedPath | null>("pick_export_html_location", {
+      defaultName,
+    });
+  },
+
+  writeExportFile(path, content) {
+    return invoke<string>("write_export_file", { path, content });
+  },
+
   authorizePath(path) {
     return invoke<AuthorizedPath>("authorize_path", { path });
   },
@@ -347,6 +357,20 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       const path = input.replace(/\\/g, "/").replace(/\/+$/, "");
       const name = path.split("/").pop() ?? path;
       return { path, isDir: false, name };
+    },
+
+    async pickExportHtmlLocation(defaultName) {
+      const suggested = `${DEMO_FOLDER}/${defaultName.replace(/\.[^.]+$/, "")}.html`;
+      const input = window.prompt("导出到（浏览器预览请输入完整路径）", suggested);
+      if (!input) return null;
+      const path = input.replace(/\\/g, "/").replace(/\/+$/, "");
+      const name = path.split("/").pop() ?? path;
+      return { path, isDir: false, name };
+    },
+
+    async writeExportFile(path, content) {
+      files.set(path, content);
+      return path;
     },
 
     async authorizePath(path) {

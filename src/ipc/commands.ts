@@ -23,6 +23,10 @@ export interface NotevaIpcClient {
   pickOpenFile(): Promise<AuthorizedPath | null>;
   pickOpenFolder(): Promise<AuthorizedPath | null>;
   pickSaveLocation(defaultName: string): Promise<AuthorizedPath | null>;
+  /** Native save dialog for standalone HTML export (defaults to `.html`). */
+  pickExportHtmlLocation(defaultName: string): Promise<AuthorizedPath | null>;
+  /** Atomically write an exported file to a dialog-authorized path. */
+  writeExportFile(path: string, content: string): Promise<string>;
   authorizePath(path: string): Promise<AuthorizedPath>;
   /** Files/folders passed when the app was launched ("Open with Noteva"). */
   takePendingOpenPaths(): Promise<string[]>;

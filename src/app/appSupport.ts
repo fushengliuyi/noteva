@@ -1,0 +1,118 @@
+import type { DocumentSession, PageWidthMode, ThemeMode } from "../types/document";
+
+export const CRASH_WAL_DEBOUNCE_MS = 400;
+export const AUTO_SAVE_DEBOUNCE_MS = 1500;
+export const SESSION_SAVE_DEBOUNCE_MS = 800;
+export const CLOSED_TAB_STACK_LIMIT = 20;
+export const THEME_CYCLE: ThemeMode[] = ["paper", "mist", "night"];
+
+export const PANEL_WIDTH_KEY = "noteva-panel-widths";
+export const AUTO_CHECK_UPDATES_KEY = "noteva-auto-check-updates";
+export const PAGE_WIDTH_KEY = "noteva-page-width";
+export const EDITOR_ZOOM_KEY = "noteva-editor-zoom";
+export const UPDATE_CHECK_DELAY_MS = 4000;
+export const PANEL_DEFAULTS = { sidebar: 258, right: 276 };
+export const PANEL_MIN = { sidebar: 200, right: 220 };
+export const PANEL_MAX = { sidebar: 460, right: 520 };
+export const PAGE_WIDTH_ORDER: PageWidthMode[] = ["standard", "wide", "full"];
+export const PAGE_WIDTH_LABELS: Record<PageWidthMode, string> = {
+  standard: "标准",
+  wide: "宽幅",
+  full: "全宽",
+};
+export const PAGE_WIDTH_CSS: Record<PageWidthMode, string> = {
+  standard: "780px",
+  wide: "980px",
+  full: "100%",
+};
+export const EDITOR_ZOOM_MIN = 0.8;
+export const EDITOR_ZOOM_MAX = 1.6;
+export const EDITOR_ZOOM_STEP = 0.05;
+
+export function loadPageWidth(): PageWidthMode {
+  try {
+    const raw = localStorage.getItem(PAGE_WIDTH_KEY);
+    return raw === "wide" || raw === "full" ? raw : "standard";
+  } catch {
+    return "standard";
+  }
+}
+
+export function loadEditorZoom(): number {
+  try {
+    const stored = localStorage.getItem(EDITOR_ZOOM_KEY);
+    // Number(null) is 0, so guard the missing key before clamping.
+    if (stored === null) return 1;
+    const raw = Number(stored);
+    if (!Number.isFinite(raw)) return 1;
+    return clampWidth(raw, EDITOR_ZOOM_MIN, EDITOR_ZOOM_MAX);
+  } catch {
+    return 1;
+  }
+}
+
+export function clampWidth(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
+export function loadPanelWidth(key: "sidebar" | "right"): number {
+  try {
+    const raw = localStorage.getItem(PANEL_WIDTH_KEY);
+    if (!raw) return PANEL_DEFAULTS[key];
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return PANEL_DEFAULTS[key];
+    const value = (parsed as Record<string, unknown>)[key];
+    if (typeof value !== "number" || Number.isNaN(value)) {
+      return PANEL_DEFAULTS[key];
+    }
+    return clampWidth(value, PANEL_MIN[key], PANEL_MAX[key]);
+  } catch {
+    return PANEL_DEFAULTS[key];
+  }
+}
+
+export function normalizePath(path: string): string {
+  return path.replace(/\\/g, "/").toLowerCase();
+}
+
+export function pathIsUnder(target: string, base: string): boolean {
+  const t = normalizePath(target);
+  const b = normalizePath(base);
+  return t === b || t.startsWith(`${b}/`);
+}
+
+/** Image formats that can be archived into `assets/` when dropped. */
+export const DROPPABLE_IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg"]);
+
+export function replacePathPrefix(target: string, oldBase: string, newBase: string): string {
+  if (!pathIsUnder(target, oldBase)) return target;
+  return `${newBase}${target.replace(/\\/g, "/").slice(oldBase.replace(/\\/g, "/").length)}`;
+}
+
+export function untitledSeqOf(key: string): number | null {
+  const match = /^untitled:(\d+)$/.exec(key);
+  return match ? Number(match[1]) : null;
+}
+
+export function createUntitledSession(seq: number): DocumentSession {
+  return {
+    key: `untitled:${seq}`,
+    path: null,
+    fileName: `未命名-${seq}.md`,
+    extension: "md",
+    editorKind: "md",
+    content: "",
+    diskSha256: "",
+    encoding: "utf-8",
+    eol: "lf",
+    sizeBytes: 0,
+    isLargeFile: false,
+    isDirty: false,
+    pinned: false,
+    reloadVersion: 0,
+    saveState: "clean",
+    lastSavedAt: null,
+  };
+}
+
+export type RightPanelTab = "none" | "outline";

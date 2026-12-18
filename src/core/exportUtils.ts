@@ -319,31 +319,51 @@ export function buildStandaloneHtml(session: DocumentSession): string {
   );
 }
 
+export function htmlExportFileName(fileName: string): string {
+  const base = fileName.replace(/\.[^.]+$/, "") || fileName;
+  return `${base}.html`;
+}
+
 function downloadHtml(fileName: string, html: string): void {
   const blob = new Blob([html], { type: "text/html;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${fileName.replace(/\.[^.]+$/, "")}.html`;
+  a.download = htmlExportFileName(fileName);
   document.body.appendChild(a);
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
 }
 
+export type HtmlExportResult = "saved" | "cancelled";
+
 /**
  * Export the document as one self-contained .html file. On the desktop, local
- * images beside the document are inlined as data URIs via `readImageData`.
+ * images beside the document are inlined as data URIs via `readImageData`,
+ * then the user picks a destination through the native save dialog and the
+ * file is written atomically by Rust. Browser preview keeps `<a download>`.
  */
 export async function exportStandaloneHtml(
   session: DocumentSession,
   readImageData?: (docPath: string, relPath: string) => Promise<string>,
-): Promise<void> {
+): Promise<HtmlExportResult> {
   let bodyHtml = await renderMathInHtml(buildRenderedBodyHtml(session));
   if (session.path && session.editorKind === "md" && readImageData) {
     bodyHtml = await inlineLocalImages(bodyHtml, session.path, readImageData);
   }
-  downloadHtml(session.fileName, composeStandaloneHtml(escapeHtml(session.fileName), bodyHtml));
+  const html = composeStandaloneHtml(escapeHtml(session.fileName), bodyHtml);
+  const desktop =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  if (desktop) {
+    const { ipc } = await import("../ipc/bridge");
+    const target = await ipc.pickExportHtmlLocation(htmlExportFileName(session.fileName));
+    if (!target) return "cancelled";
+    await ipc.writeExportFile(target.path, html);
+    return "saved";
+  }
+  downloadHtml(session.fileName, html);
+  return "saved";
 }
 
 /**

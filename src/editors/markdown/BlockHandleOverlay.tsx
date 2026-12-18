@@ -1,0 +1,244 @@
+import type { DragEvent, MouseEvent } from "react";
+import { createPortal } from "react-dom";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  CheckSquare,
+  Code2,
+  Copy,
+  GripVertical,
+  Heading1,
+  Heading2,
+  Heading3,
+  Info,
+  Lightbulb,
+  List,
+  ListOrdered,
+  Minus,
+  OctagonAlert,
+  Plus,
+  Quote,
+  Table as TableIcon,
+  Trash2,
+} from "lucide-react";
+import type { BlockAnchor, BlockDropLine } from "./types";
+
+interface BlockHandleOverlayProps {
+  blockHandle: BlockAnchor | null;
+  blockMenu: BlockAnchor | null;
+  blockDropLine: BlockDropLine | null;
+  readOnly: boolean;
+  immersiveFocus: boolean;
+  menuBlockIndex: number;
+  menuBlockCount: number;
+  menuBlockIsTextblock: boolean;
+  onBlockHandleLeave: (e: MouseEvent<HTMLDivElement>) => void;
+  onPlusClick: () => void;
+  onOpenBlockMenu: () => void;
+  onStartBlockDrag: (e: DragEvent<HTMLButtonElement>) => void;
+  onEndBlockDrag: () => void;
+  convertBlock: (kind: string) => void;
+  insertBlockFromMenu: (kind: "table" | "divider") => void;
+  duplicateBlock: () => void;
+  moveBlockByMenu: (delta: -1 | 1) => void;
+  insertParagraphBelow: () => void;
+  copyBlockMarkdown: () => Promise<void>;
+  deleteBlock: () => void;
+}
+
+export function BlockHandleOverlay({
+  blockHandle,
+  blockMenu,
+  blockDropLine,
+  readOnly,
+  immersiveFocus,
+  menuBlockIndex,
+  menuBlockCount,
+  menuBlockIsTextblock,
+  onBlockHandleLeave,
+  onPlusClick,
+  onOpenBlockMenu,
+  onStartBlockDrag,
+  onEndBlockDrag,
+  convertBlock,
+  insertBlockFromMenu,
+  duplicateBlock,
+  moveBlockByMenu,
+  insertParagraphBelow,
+  copyBlockMarkdown,
+  deleteBlock,
+}: BlockHandleOverlayProps) {
+  return (
+    <>
+      {createPortal(
+        blockHandle && !readOnly && !immersiveFocus ? (
+          <div
+            className="block-handle"
+            style={{ top: blockHandle.top, left: blockHandle.left }}
+            onMouseLeave={onBlockHandleLeave}
+          >
+            <button
+              type="button"
+              className="block-handle-btn"
+              title="插入内容块"
+              onClick={onPlusClick}
+            >
+              <Plus size={13} />
+            </button>
+            <button
+              type="button"
+              className="block-handle-btn grip"
+              title="拖动排序，或打开块菜单"
+              onClick={onOpenBlockMenu}
+              draggable
+              onDragStart={onStartBlockDrag}
+              onDragEnd={onEndBlockDrag}
+            >
+              <GripVertical size={13} />
+            </button>
+          </div>
+        ) : null,
+        document.body,
+      )}
+
+      {createPortal(
+        blockMenu && !readOnly && !immersiveFocus ? (
+          <div
+            className="block-menu"
+            style={{ top: blockMenu.top, left: blockMenu.left }}
+            role="menu"
+          >
+            <div className="block-menu-title">转换为</div>
+            <button
+              type="button"
+              onClick={() => convertBlock("paragraph")}
+            >
+              正文
+            </button>
+            <button type="button" onClick={() => convertBlock("h1")}>
+              <Heading1 size={13} /> 标题 1
+            </button>
+            <button type="button" onClick={() => convertBlock("h2")}>
+              <Heading2 size={13} /> 标题 2
+            </button>
+            <button type="button" onClick={() => convertBlock("h3")}>
+              <Heading3 size={13} /> 标题 3
+            </button>
+            <button
+              type="button"
+              disabled={!menuBlockIsTextblock}
+              onClick={() => convertBlock("bullet")}
+            >
+              <List size={13} /> 无序列表
+            </button>
+            <button
+              type="button"
+              disabled={!menuBlockIsTextblock}
+              onClick={() => convertBlock("ordered")}
+            >
+              <ListOrdered size={13} /> 有序列表
+            </button>
+            <button
+              type="button"
+              disabled={!menuBlockIsTextblock}
+              onClick={() => convertBlock("task")}
+            >
+              <CheckSquare size={13} /> 任务列表
+            </button>
+            <button type="button" onClick={() => convertBlock("quote")}>
+              <Quote size={13} /> 引用
+            </button>
+            <button type="button" onClick={() => convertBlock("code")}>
+              <Code2 size={13} /> 代码块
+            </button>
+            <div className="block-menu-divider" />
+            <div className="block-menu-title">高亮块</div>
+            <button type="button" onClick={() => convertBlock("callout-info")}>
+              <Info size={13} /> 提示块
+            </button>
+            <button type="button" onClick={() => convertBlock("callout-tip")}>
+              <Lightbulb size={13} /> 想法块
+            </button>
+            <button
+              type="button"
+              onClick={() => convertBlock("callout-success")}
+            >
+              <CheckCircle2 size={13} /> 成功块
+            </button>
+            <button
+              type="button"
+              onClick={() => convertBlock("callout-warning")}
+            >
+              <AlertTriangle size={13} /> 注意块
+            </button>
+            <button
+              type="button"
+              onClick={() => convertBlock("callout-danger")}
+            >
+              <OctagonAlert size={13} /> 危险块
+            </button>
+            <div className="block-menu-divider" />
+            <button type="button" onClick={() => insertBlockFromMenu("table")}>
+              <TableIcon size={13} /> 表格
+            </button>
+            <button
+              type="button"
+              onClick={() => insertBlockFromMenu("divider")}
+            >
+              <Minus size={13} /> 分割线
+            </button>
+            <div className="block-menu-divider" />
+            <button type="button" onClick={duplicateBlock}>
+              <Copy size={13} /> 复制一份
+            </button>
+            <button
+              type="button"
+              onClick={() => moveBlockByMenu(-1)}
+              disabled={menuBlockIndex <= 0}
+            >
+              <ArrowUp size={13} /> 上移
+            </button>
+            <button
+              type="button"
+              onClick={() => moveBlockByMenu(1)}
+              disabled={menuBlockIndex < 0 || menuBlockIndex >= menuBlockCount - 1}
+            >
+              <ArrowDown size={13} /> 下移
+            </button>
+            <div className="block-menu-divider" />
+            <button type="button" onClick={insertParagraphBelow}>
+              <Plus size={13} /> 在下方插入段落
+            </button>
+            <button type="button" onClick={() => void copyBlockMarkdown()}>
+              复制 Markdown
+            </button>
+            <button
+              type="button"
+              className="danger"
+              onClick={deleteBlock}
+            >
+              <Trash2 size={13} /> 删除块
+            </button>
+          </div>
+        ) : null,
+        document.body,
+      )}
+
+      {createPortal(
+        blockDropLine ? (
+          <div
+            className="block-drop-indicator"
+            style={{
+              top: blockDropLine.top - 1,
+              left: blockDropLine.left,
+              width: blockDropLine.width,
+            }}
+          />
+        ) : null,
+        document.body,
+      )}
+    </>
+  );
+}

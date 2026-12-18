@@ -36,7 +36,21 @@ export interface CodeTextEditorProps {
   /** Reading scroll position (px) to restore after mounting this document. */
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
+  /** Live selected text, used by the status-bar word count. */
+  onSelectionTextChange?: (text: string) => void;
+  /** Index of the Markdown heading at the caret / viewport top. */
+  onActiveHeadingChange?: (index: number) => void;
   onChange: (value: string) => void;
+}
+
+const MD_HEADING_RE = /^[ \t]{0,3}#{1,6}[ \t]+/;
+
+function headingIndexAtLine(state: EditorState, lineNumber: number): number {
+  let count = 0;
+  for (let line = 1; line <= lineNumber; line += 1) {
+    if (MD_HEADING_RE.test(state.doc.line(line).text)) count += 1;
+  }
+  return count - 1;
 }
 
 const notevaHighlightStyle = HighlightStyle.define([
@@ -161,6 +175,8 @@ export function CodeTextEditor({
   jumpToLine,
   initialScrollTop = 0,
   onScrollTopChange,
+  onSelectionTextChange,
+  onActiveHeadingChange,
   onChange,
 }: CodeTextEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -171,6 +187,10 @@ export function CodeTextEditor({
   onChangeRef.current = onChange;
   const onScrollTopChangeRef = useRef(onScrollTopChange);
   onScrollTopChangeRef.current = onScrollTopChange;
+  const onSelectionTextChangeRef = useRef(onSelectionTextChange);
+  onSelectionTextChangeRef.current = onSelectionTextChange;
+  const onActiveHeadingChangeRef = useRef(onActiveHeadingChange);
+  onActiveHeadingChangeRef.current = onActiveHeadingChange;
   const initialScrollTopRef = useRef(initialScrollTop);
   const initialContentRef = useRef(initialContent);
   initialContentRef.current = initialContent;
@@ -189,10 +209,31 @@ export function CodeTextEditor({
     let releaseTimer: number | undefined;
     let fallbackTimer: number | undefined;
 
+    let headingFrame = 0;
+    const reportScrollHeading = () => {
+      const current = viewRef.current;
+      if (!current) return;
+      const rect = current.scrollDOM.getBoundingClientRect();
+      const pos = current.posAtCoords({
+        x: rect.left + 40,
+        y: Math.min(rect.bottom - 2, rect.top + 60),
+      });
+      if (pos === null) return;
+      const line = current.state.doc.lineAt(pos).number;
+      onActiveHeadingChangeRef.current?.(
+        headingIndexAtLine(current.state, line),
+      );
+    };
     const onScroll = () => {
       if (!scrollDom) return;
       if (!restoringScrollRef.current) {
         onScrollTopChangeRef.current?.(scrollDom.scrollTop);
+      }
+      if (!headingFrame) {
+        headingFrame = window.requestAnimationFrame(() => {
+          headingFrame = 0;
+          reportScrollHeading();
+        });
       }
     };
 
@@ -217,6 +258,18 @@ export function CodeTextEditor({
         ]),
         EditorState.readOnly.of(readOnly),
         EditorView.updateListener.of((update) => {
+          if (update.selectionSet || update.docChanged) {
+            const { from, to } = update.state.selection.main;
+            onSelectionTextChangeRef.current?.(
+              from === to ? "" : update.state.sliceDoc(from, to),
+            );
+            if (update.selectionSet) {
+              const line = update.state.doc.lineAt(from).number;
+              onActiveHeadingChangeRef.current?.(
+                headingIndexAtLine(update.state, line),
+              );
+            }
+          }
           if (!update.docChanged) return;
           const next = update.state.doc.toString();
           if (applyingExternalRef.current) return;
@@ -292,6 +345,7 @@ export function CodeTextEditor({
 
     return () => {
       disposed = true;
+      if (headingFrame) window.cancelAnimationFrame(headingFrame);
       if (releaseTimer !== undefined) window.clearTimeout(releaseTimer);
       if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
       if (scrollDom) scrollDom.removeEventListener("scroll", onScroll);

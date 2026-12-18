@@ -1,24 +1,60 @@
-import { useEffect, useMemo, useState } from "react";
-import { FileSearch, FileText, Search, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { FileSearch, FileText, Hash, Search, X } from "lucide-react";
+import { joinFolderPath } from "../core/paths";
+import { splitHighlightSegments } from "../core/searchHighlight";
+import {
+  extractTags,
+  parseTagFilter,
+  tagMatchesQuery,
+  tagsMatchQuery,
+} from "../core/tags";
 import { ipc } from "../ipc/bridge";
 import type { SearchMatch } from "../types/document";
-import type { AuthorizedPath, FileNode } from "../types/workspace";
+import type {
+  AuthorizedPath,
+  FileNode,
+  RecentFile,
+} from "../types/workspace";
 
 interface SearchModalProps {
   mode: "files" | "content";
   folder: AuthorizedPath | null;
   tree: FileNode[];
+  /** Open tabs, searched even when no folder is open. */
+  tabs: Array<{
+    key: string;
+    path: string | null;
+    fileName: string;
+    content?: string;
+  }>;
+  recentFiles: RecentFile[];
+  /** Pre-filled query (e.g. `#tag` after clicking a tag pill). */
+  initialQuery?: string;
   onClose: () => void;
   onSwitchMode: (mode: "files" | "content") => void;
-  onSelectFile: (relPath: string, jumpLine?: number) => void;
+  onSelectFile: (relPath: string, jumpLine?: number, keyword?: string) => void;
+  onSelectAbsolutePath: (path: string) => void;
+  /** Switch to an already-open tab (including untitled buffers). */
+  onSelectTabKey: (key: string) => void;
 }
 
 interface FlatFileItem {
+  /** Relative path inside the open folder, or the absolute path for tabs/recent. */
   relPath: string;
   name: string;
+  absPath?: string;
+  /** Present for already-open tabs; untitled buffers have no absPath. */
+  tabKey?: string;
+  contentKey?: string;
+  badge?: "已打开" | "最近";
+  /** Ranking bonus so open tabs and recents win over unrelated folder files. */
+  boost?: number;
+  /** Tags indexed from frontmatter and body `#tag` mentions. */
+  tags?: string[];
 }
 
 type PinyinModule = typeof import("../core/pinyin");
+type TagCount = { tag: string; count: number };
 
 // The pinyin table is ~43 KB; load it as a separate chunk the first time quick
 // open is used, and share the promise across modal opens.
@@ -43,19 +79,31 @@ function flattenTree(nodes: FileNode[]): FlatFileItem[] {
   return out;
 }
 
+const normalizeKey = (path: string) => path.replace(/\\/g, "/").toLowerCase();
+const tabContentKey = (tab: { key: string; path: string | null }) =>
+  tab.path ? normalizeKey(tab.path) : `untitled:${tab.key}`;
+const isMarkdownName = (name: string) => /\.(?:md|markdown)$/i.test(name);
+
 export function SearchModal({
   mode,
   folder,
   tree,
+  tabs,
+  recentFiles,
+  initialQuery = "",
   onClose,
   onSwitchMode,
   onSelectFile,
+  onSelectAbsolutePath,
+  onSelectTabKey,
 }: SearchModalProps) {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [textMatches, setTextMatches] = useState<SearchMatch[]>([]);
   const [searching, setSearching] = useState(false);
   const [pinyin, setPinyin] = useState<PinyinModule | null>(null);
+  const [diskTags, setDiskTags] = useState<Record<string, string[]>>({});
+  const resultsRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -71,10 +119,166 @@ export function SearchModal({
     };
   }, []);
 
-  const allFiles = useMemo(() => flattenTree(tree), [tree]);
+  // Live contents of open tabs, used for instant tag indexing/updates.
+  const tabContents = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const tab of tabs) {
+      map.set(tabContentKey(tab), tab.content ?? "");
+    }
+    return map;
+  }, [tabs]);
+
+  // Open tabs and recently opened files stay reachable in single-file mode.
+  const baseFiles = useMemo(() => {
+    const out: FlatFileItem[] = [];
+    const seen = new Set<string>();
+    for (const tab of tabs) {
+      const key = tabContentKey(tab);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        relPath: tab.path ?? tab.fileName,
+        name: tab.fileName,
+        absPath: tab.path ?? undefined,
+        tabKey: tab.key,
+        contentKey: key,
+        badge: "已打开",
+        boost: 20,
+      });
+    }
+    for (const recent of recentFiles) {
+      const key = normalizeKey(recent.path);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        relPath: recent.path,
+        name: recent.fileName,
+        absPath: recent.path,
+        badge: "最近",
+        boost: 10,
+      });
+    }
+    if (folder) {
+      for (const item of flattenTree(tree)) {
+        const abs = joinFolderPath(folder.path, item.relPath);
+        if (seen.has(normalizeKey(abs))) continue;
+        out.push(item);
+      }
+    }
+    return out;
+  }, [tabs, recentFiles, tree, folder]);
+
+  const absPathOf = (item: FlatFileItem): string | null => {
+    if (item.absPath) return item.absPath;
+    if (folder) return joinFolderPath(folder.path, item.relPath);
+    return null;
+  };
+
+  // Index frontmatter + body tags for the open folder's Markdown files. Open
+  // tabs use their live buffer; everything else is read lazily in parallel.
+  useEffect(() => {
+    let cancelled = false;
+    const missing: Array<{ key: string; abs: string }> = [];
+    for (const item of baseFiles) {
+      if (item.tabKey || !isMarkdownName(item.name)) continue;
+      const abs = absPathOf(item);
+      if (!abs) continue;
+      const key = normalizeKey(abs);
+      if (tabContents.has(key)) continue;
+      if (key in diskTags) continue;
+      missing.push({ key, abs });
+    }
+    if (missing.length === 0) return;
+    let cursor = 0;
+    const found: Record<string, string[]> = {};
+    const worker = async () => {
+      for (;;) {
+        if (cancelled) return;
+        const index = cursor;
+        cursor += 1;
+        if (index >= missing.length) return;
+        const { key, abs } = missing[index];
+        try {
+          const doc = await ipc.readDocument(abs);
+          if (cancelled) return;
+          found[key] = extractTags(doc.content ?? "");
+        } catch {
+          found[key] = [];
+        }
+        if (Object.keys(found).length % 12 === 0) {
+          setDiskTags((prev) => ({ ...prev, ...found }));
+        }
+      }
+    };
+    const concurrency = Math.min(6, missing.length);
+    void Promise.all(Array.from({ length: concurrency }, () => worker())).then(
+      () => {
+        if (!cancelled) setDiskTags((prev) => ({ ...prev, ...found }));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [baseFiles, folder, tabContents, diskTags]);
+
+  const allFiles = useMemo(() => {
+    const readTags = (item: FlatFileItem): string[] => {
+      if (item.contentKey && tabContents.has(item.contentKey)) {
+        return extractTags(tabContents.get(item.contentKey) ?? "");
+      }
+      const abs = absPathOf(item);
+      if (!abs) return [];
+      const key = normalizeKey(abs);
+      const live = tabContents.get(key);
+      if (live !== undefined) return extractTags(live);
+      return diskTags[key] ?? [];
+    };
+    return baseFiles.map((item) => ({
+      ...item,
+      tags: isMarkdownName(item.name) ? readTags(item) : [],
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [baseFiles, tabContents, diskTags, folder]);
+
+  const allTags = useMemo<TagCount[]>(() => {
+    const counts = new Map<string, { tag: string; count: number }>();
+    for (const item of allFiles) {
+      for (const tag of item.tags ?? []) {
+        const key = tag.toLowerCase();
+        const existing = counts.get(key);
+        if (existing) existing.count += 1;
+        else counts.set(key, { tag, count: 1 });
+      }
+    }
+    return Array.from(counts.values()).sort(
+      (a, b) => b.count - a.count || a.tag.localeCompare(b.tag),
+    );
+  }, [allFiles]);
+
+  const tagFilter = parseTagFilter(query);
+  const tagQuery = tagFilter?.query ?? "";
+  const tagFiltering = tagFilter !== null && tagQuery.length > 0;
+  const showTagSuggestions =
+    mode === "files" &&
+    (query.trim() === "" ||
+      query.trim().startsWith("#") ||
+      /^tag:/i.test(query.trim()));
+  const suggestedTags = useMemo(() => {
+    if (!showTagSuggestions) return [];
+    if (!tagQuery) return allTags.slice(0, 12);
+    return allTags
+      .filter((entry) => tagMatchesQuery(entry.tag, tagQuery))
+      .slice(0, 12);
+  }, [showTagSuggestions, tagQuery, allTags]);
 
   const matchedFiles = useMemo(() => {
     const q = query.trim();
+    if (tagFiltering) {
+      return allFiles
+        .filter((item) => tagsMatchQuery(item.tags ?? [], tagQuery))
+        .slice(0, 60);
+    }
     if (!q) return allFiles.slice(0, 40);
     if (!pinyin) {
       const lower = q.toLowerCase();
@@ -91,12 +295,12 @@ export function SearchModal({
       const nameScore = pinyin.pinyinMatchScore(q, item.name);
       // Matches on the path (folders included) rank slightly below name hits.
       const pathScore = pinyin.pinyinMatchScore(q, item.relPath) * 0.8;
-      const score = Math.max(nameScore, pathScore);
-      if (score > 0) scored.push({ item, score });
+      const score = Math.max(nameScore, pathScore) + (item.boost ?? 0);
+      if (score > (item.boost ?? 0)) scored.push({ item, score });
     }
     scored.sort((a, b) => b.score - a.score);
     return scored.slice(0, 40).map((entry) => entry.item);
-  }, [allFiles, query, pinyin]);
+  }, [allFiles, query, pinyin, tagFiltering, tagQuery]);
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -143,20 +347,37 @@ export function SearchModal({
     if (mode === "files") {
       const target = matchedFiles[idx];
       if (target) {
-        onSelectFile(target.relPath);
+        if (target.tabKey) {
+          onSelectTabKey(target.tabKey);
+        } else if (target.absPath) {
+          onSelectAbsolutePath(target.absPath);
+        } else {
+          onSelectFile(target.relPath);
+        }
         onClose();
       }
     } else {
       const hit = textMatches[idx];
       if (hit) {
-        onSelectFile(hit.relPath, hit.line);
+        onSelectFile(hit.relPath, hit.line, query.trim());
         onClose();
       }
     }
   };
 
   useEffect(() => {
+    const selected = resultsRef.current?.querySelector(
+      ".search-result-row.selected",
+    );
+    if (selected && typeof selected.scrollIntoView === "function") {
+      selected.scrollIntoView({ block: "nearest" });
+    }
+  }, [selectedIdx, itemCount, mode]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Let the IME own Enter/arrows while composing Chinese input.
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
@@ -214,29 +435,75 @@ export function SearchModal({
             onChange={(e) => setQuery(e.target.value)}
             placeholder={
               mode === "files"
-                ? "输入文件名、路径或拼音（hyjy / huiyijiyao）跳转..."
+                ? "输入文件名、拼音，或 #标签 / tag:标签 筛选..."
                 : "在已打开的文件夹内搜索文件内容..."
             }
           />
         </div>
 
-        <div className="search-modal-results">
+        {mode === "files" && showTagSuggestions && (
+          <div className="tag-suggest-row">
+            <span className="tag-suggest-label">
+              <Hash size={12} />
+              标签
+            </span>
+            {suggestedTags.length === 0 ? (
+              <span className="tag-suggest-empty">文档中暂无标签</span>
+            ) : (
+              suggestedTags.map(({ tag, count }) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`tag-suggest-chip${
+                    tagQuery && tag.toLowerCase() === tagQuery.toLowerCase()
+                      ? " active"
+                      : ""
+                  }`}
+                  onClick={() => setQuery(`#${tag}`)}
+                >
+                  #{tag}
+                  <em>{count}</em>
+                </button>
+              ))
+            )}
+          </div>
+        )}
+
+        <div className="search-modal-results" ref={resultsRef}>
           {mode === "files" ? (
-            !folder ? (
-              noFolderHint
-            ) : matchedFiles.length === 0 ? (
-              <div className="panel-empty">没有匹配的文件</div>
+            matchedFiles.length === 0 ? (
+              <div className="panel-empty">
+                {tagFiltering
+                  ? "没有带该标签的文档"
+                  : query.trim()
+                    ? "没有匹配的文件"
+                    : "没有已打开或最近的文件"}
+              </div>
             ) : (
               matchedFiles.map((item, idx) => (
                 <button
-                  key={item.relPath}
+                  key={item.contentKey ?? item.relPath}
                   type="button"
                   className={`search-result-row ${
                     idx === selectedIdx ? "selected" : ""
                   }`}
                   onClick={() => commitIndex(idx)}
                 >
-                  <span className="result-title">{item.name}</span>
+                  <span className="result-title">
+                    {item.name}
+                    {item.badge && (
+                      <em className="result-badge">{item.badge}</em>
+                    )}
+                    {item.tags && item.tags.length > 0 && (
+                      <span className="result-tags">
+                        {item.tags.slice(0, 3).map((tag) => (
+                          <span key={tag} className="result-tag">
+                            #{tag}
+                          </span>
+                        ))}
+                      </span>
+                    )}
+                  </span>
                   <span className="result-sub">{item.relPath}</span>
                 </button>
               ))
@@ -263,7 +530,17 @@ export function SearchModal({
                   <span className="result-title">{hit.relPath}</span>
                   <span className="outline-line">第 {hit.line} 行</span>
                 </div>
-                <div className="result-preview">{hit.preview}</div>
+                <div className="result-preview">
+                  {splitHighlightSegments(hit.preview, query).map((seg, segIdx) =>
+                    seg.match ? (
+                      <mark key={segIdx} className="search-hit">
+                        {seg.text}
+                      </mark>
+                    ) : (
+                      <span key={segIdx}>{seg.text}</span>
+                    ),
+                  )}
+                </div>
               </button>
             ))
           )}

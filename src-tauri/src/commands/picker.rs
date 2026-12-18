@@ -158,6 +158,58 @@ pub async fn pick_save_location(
     grant_chosen(&state, chosen)
 }
 
+/// Save dialog for HTML export. Like the document save dialog the chosen path
+/// is granted server-side, but exports are not recorded as recent notes.
+#[tauri::command]
+pub async fn pick_export_html_location(
+    app: AppHandle,
+    default_name: String,
+    state: State<'_, AppState>,
+) -> Result<Option<AuthorizedPath>, AppError> {
+    let suggested = if Path::new(&default_name).extension().is_some() {
+        default_name
+    } else {
+        format!("{default_name}.html")
+    };
+    let suggested_path = Path::new(&suggested);
+    let file_name = suggested_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| suggested.clone());
+    let directory = suggested_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_path_buf());
+
+    let dialog_app = app.clone();
+    let chosen = run_dialog(move || {
+        let mut dialog = dialog_app
+            .dialog()
+            .file()
+            .set_title("导出 HTML")
+            .add_filter("HTML", &["html", "htm"])
+            .add_filter("所有文件", &["*"])
+            .set_file_name(file_name);
+        if let Some(directory) = directory {
+            dialog = dialog.set_directory(directory);
+        }
+        dialog
+            .blocking_save_file()
+            .and_then(|picked| picked.into_path().ok())
+    })
+    .await?;
+
+    let Some(mut path) = chosen else { return Ok(None) };
+    if path.extension().is_none() {
+        path.set_extension("html");
+    }
+    let canon = {
+        let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.grant(&path)?
+    };
+    Ok(Some(authorized_from(&canon)))
+}
+
 /// Re-authorize a path the frontend already knows about (folder-tree click,
 /// recent entry, search result). Trust is NOT granted on request: the path
 /// must either already be covered by this session's allow-list or appear in

@@ -7,7 +7,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
-use crate::fs::atomic::sha256_hex;
+use crate::fs::atomic::{sha256_hex, write_binary_atomic};
 
 /// The state Noteva persists in AppData: the recent-files list, per-file crash
 /// drafts, and one Hot Exit session snapshot (open folder/tabs). User
@@ -295,11 +295,15 @@ impl AppDb {
             "baseDiskSha256": base_disk_sha256,
             "updatedAt": now_ms(),
         });
-        fs::write(
-            self.path_crash_draft_path(path),
-            serde_json::to_string(&draft)
-                .map_err(|e| AppError::InvalidPath(format!("Serialize draft: {e}")))?,
-        )?;
+        let file = self.path_crash_draft_path(path);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let serialized = serde_json::to_string(&draft)
+            .map_err(|e| AppError::InvalidPath(format!("Serialize draft: {e}")))?;
+        // Crash drafts must survive a power loss: write a temp file, fsync it,
+        // then atomically rename over the previous draft.
+        write_binary_atomic(&file, serialized.as_bytes())?;
         Ok(())
     }
 
@@ -387,4 +391,31 @@ mod tests {
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn crash_draft_is_written_atomically_and_readable() {
+        let (dir, db) = temp_db();
+        db.write_path_crash_draft(r"F:\Notes\a.md", "draft body", "abc123")
+            .unwrap();
+        let drafts = db.list_path_crash_drafts().unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0]["content"], "draft body");
+        // Replacing an existing draft leaves exactly one file and no temp files.
+        db.write_path_crash_draft(r"F:\Notes\a.md", "new body", "abc123")
+            .unwrap();
+        let drafts = db.list_path_crash_drafts().unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0]["content"], "new body");
+        let entries: Vec<_> = fs::read_dir(dir.join("crash-recovery"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].file_name().to_string_lossy().starts_with(".noteva-tmp-"));
+        db.clear_path_crash_draft(r"F:\Notes\a.md").unwrap();
+        assert!(db.list_path_crash_drafts().unwrap().is_empty());
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
 }

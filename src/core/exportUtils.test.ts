@@ -3,6 +3,7 @@ import type { DocumentSession } from "../types/document";
 import {
   buildStandaloneHtml,
   expandTocHtml,
+  htmlExportFileName,
   inlineLocalImages,
   renderMathInHtml,
 } from "./exportUtils";
@@ -118,6 +119,28 @@ describe("expandTocHtml", () => {
     expect(out).toContain('<nav class="toc">');
     expect(out).toContain('href="#noteva-sec-1"');
     expect(out).toContain("nav.toc");
+  });
+});
+
+describe("buildStandaloneHtml callouts", () => {
+  it("renders NOTE and CAUTION aliases with canonical palettes and titles", () => {
+    const out = buildStandaloneHtml(
+      session("> [!NOTE]\n> 一条提示\n\n> [!CAUTION]\n> 小心操作\n"),
+    );
+    expect(out).toContain('data-callout="info"');
+    expect(out).toContain('data-callout="warning"');
+    expect(out).not.toContain('data-callout="note"');
+    expect(out).not.toContain('data-callout="caution"');
+    expect(out).toContain('blockquote[data-callout="info"]::before');
+    expect(out).toContain('blockquote[data-callout="warning"]::before');
+  });
+});
+
+describe("htmlExportFileName", () => {
+  it("swaps the source extension for .html", () => {
+    expect(htmlExportFileName("周报.md")).toBe("周报.html");
+    expect(htmlExportFileName("notes.markdown")).toBe("notes.html");
+    expect(htmlExportFileName("README")).toBe("README.html");
   });
 });
 

@@ -1,0 +1,216 @@
+import type { MutableRefObject } from "react";
+import { createPortal } from "react-dom";
+import {
+  Bold,
+  CheckSquare,
+  Code,
+  Highlighter,
+  Italic,
+  Link2,
+  List,
+  Quote,
+  RemoveFormatting,
+  Strikethrough,
+} from "lucide-react";
+import type { EditorInstance } from "./helpers";
+import type { BubbleState } from "./types";
+
+interface FloatingToolbarProps {
+  editor: EditorInstance;
+  readOnly: boolean;
+  bubbleState: BubbleState;
+  bubbleLeft: number;
+  toolbarRef: MutableRefObject<HTMLDivElement | null>;
+  linkInputOpen: boolean;
+  linkUrl: string;
+  setLinkUrl: (value: string) => void;
+  applyLink: () => void;
+  closeLinkPopover: () => void;
+  openLinkPopover: () => void;
+  applyBubbleBlock: (
+    kind: "paragraph" | "h1" | "h2" | "h3" | "bullet" | "task" | "quote",
+  ) => void;
+  clearFormatting: () => void;
+}
+
+export function FloatingToolbar({
+  editor,
+  readOnly,
+  bubbleState,
+  bubbleLeft,
+  toolbarRef,
+  linkInputOpen,
+  linkUrl,
+  setLinkUrl,
+  applyLink,
+  closeLinkPopover,
+  openLinkPopover,
+  applyBubbleBlock,
+  clearFormatting,
+}: FloatingToolbarProps) {
+  return createPortal(
+    bubbleState.visible && !readOnly ? (
+      <div
+        className="floating-toolbar"
+        ref={toolbarRef}
+        style={{ top: bubbleState.top, left: bubbleLeft }}
+        onMouseDown={(e) => e.preventDefault()}
+      >
+        {linkInputOpen ? (
+          <div className="link-popover">
+            <input
+              type="text"
+              placeholder="输入链接地址 https://..."
+              value={linkUrl}
+              autoFocus
+              onChange={(e) => setLinkUrl(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") applyLink();
+                if (e.key === "Escape") closeLinkPopover();
+              }}
+              onBlur={() => {
+                // Clicking outside the popover closes it. The toolbar's own
+                // mousedown is prevented, so its buttons never trigger this.
+                closeLinkPopover();
+              }}
+            />
+            <button type="button" onClick={applyLink}>
+              确定
+            </button>
+          </div>
+        ) : (
+          <>
+            <button
+              type="button"
+              className={`tb-text ${
+                editor.isActive("paragraph") &&
+                !editor.isActive("bulletList") &&
+                !editor.isActive("orderedList") &&
+                !editor.isActive("taskList") &&
+                !editor.isActive("blockquote")
+                  ? "active"
+                  : ""
+              }`}
+              onClick={() => applyBubbleBlock("paragraph")}
+              title="正文"
+            >
+              正文
+            </button>
+            <button
+              type="button"
+              className={`tb-text ${
+                editor.isActive("heading", { level: 1 }) ? "active" : ""
+              }`}
+              onClick={() => applyBubbleBlock("h1")}
+              title="一级标题"
+            >
+              H1
+            </button>
+            <button
+              type="button"
+              className={`tb-text ${
+                editor.isActive("heading", { level: 2 }) ? "active" : ""
+              }`}
+              onClick={() => applyBubbleBlock("h2")}
+              title="二级标题"
+            >
+              H2
+            </button>
+            <button
+              type="button"
+              className={`tb-text ${
+                editor.isActive("heading", { level: 3 }) ? "active" : ""
+              }`}
+              onClick={() => applyBubbleBlock("h3")}
+              title="三级标题"
+            >
+              H3
+            </button>
+            <button
+              type="button"
+              className={editor.isActive("bulletList") ? "active" : ""}
+              onClick={() => applyBubbleBlock("bullet")}
+              title="无序列表"
+            >
+              <List size={15} />
+            </button>
+            <button
+              type="button"
+              className={editor.isActive("taskList") ? "active" : ""}
+              onClick={() => applyBubbleBlock("task")}
+              title="待办列表"
+            >
+              <CheckSquare size={15} />
+            </button>
+            <button
+              type="button"
+              className={editor.isActive("blockquote") ? "active" : ""}
+              onClick={() => applyBubbleBlock("quote")}
+              title="引用"
+            >
+              <Quote size={15} />
+            </button>
+            <span className="floating-toolbar-divider" />
+            <button
+              type="button"
+              className={editor.isActive("bold") ? "active" : ""}
+              onClick={() => editor.chain().focus().toggleBold().run()}
+              title="加粗"
+            >
+              <Bold size={15} />
+            </button>
+            <button
+              type="button"
+              className={editor.isActive("italic") ? "active" : ""}
+              onClick={() => editor.chain().focus().toggleItalic().run()}
+              title="斜体"
+            >
+              <Italic size={15} />
+            </button>
+            <button
+              type="button"
+              className={editor.isActive("strike") ? "active" : ""}
+              onClick={() => editor.chain().focus().toggleStrike().run()}
+              title="删除线"
+            >
+              <Strikethrough size={15} />
+            </button>
+            <button
+              type="button"
+              className={editor.isActive("highlight") ? "active" : ""}
+              onClick={() => editor.chain().focus().toggleHighlight().run()}
+              title="文本高亮"
+            >
+              <Highlighter size={15} />
+            </button>
+            <button
+              type="button"
+              className={editor.isActive("code") ? "active" : ""}
+              onClick={() => editor.chain().focus().toggleCode().run()}
+              title="行内代码"
+            >
+              <Code size={15} />
+            </button>
+            <button
+              type="button"
+              className={editor.isActive("link") ? "active" : ""}
+              onClick={() => openLinkPopover()}
+              title="插入或编辑超链接"
+            >
+              <Link2 size={15} />
+            </button>
+            <span className="floating-toolbar-divider" />
+            <button
+              type="button"
+              onClick={clearFormatting}
+              title="清除格式"
+            >
+              <RemoveFormatting size={15} />
+            </button>
+          </>
+        )}
+      </div>
+    ) : null,
+    document.body,
+  );
+}

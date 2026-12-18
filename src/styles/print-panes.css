@@ -1,0 +1,22 @@
+@media print {
+  .pane-tab-bar,
+  .split-divider,
+  .tab-menu,
+  .pane-empty {
+    display: none !important;
+  }
+
+  .split-panes,
+  .workspace-pane {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  .split-pane.focus-hidden {
+    display: none !important;
+  }
+}
+
+

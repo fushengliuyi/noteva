@@ -141,22 +141,23 @@ marked.use({
 });
 
 const CALLOUT_MARKER_RE = /^\s*\[!([A-Za-z]+)\]([+-])?/;
-const CALLOUT_MARKER_TYPES = new Set([
-  "info",
-  "note",
-  "tip",
-  "hint",
-  "success",
-  "check",
-  "done",
-  "warning",
-  "caution",
-  "attention",
-  "danger",
-  "error",
-  "bug",
-  "failure",
-]);
+/** Canonical callout types plus Obsidian/GitHub aliases → the five base palettes. */
+const CALLOUT_CANONICAL_TYPES: Record<string, string> = {
+  info: "info",
+  note: "info",
+  tip: "tip",
+  hint: "tip",
+  success: "success",
+  check: "success",
+  done: "success",
+  warning: "warning",
+  caution: "warning",
+  attention: "warning",
+  danger: "danger",
+  error: "danger",
+  bug: "danger",
+  failure: "danger",
+};
 
 /** Remove the first `length` characters of text content from an element's text nodes. */
 function stripTextPrefix(root: Element, length: number): void {
@@ -256,8 +257,11 @@ export function markdownToHtml(
     if (!first) return;
     const match = (first.textContent ?? "").match(CALLOUT_MARKER_RE);
     if (!match) return;
-    const type = match[1].toLowerCase();
-    if (!CALLOUT_MARKER_TYPES.has(type)) return;
+    const rawType = match[1].toLowerCase();
+    const type = CALLOUT_CANONICAL_TYPES[rawType];
+    if (!type) return;
+    // Store the canonical palette name so the editor and HTML export share
+    // one set of `data-callout` styles for aliases like NOTE/CAUTION.
     bq.setAttribute("data-callout", type);
     if (match[2] === "-") {
       bq.setAttribute("data-callout-collapsed", "true");
@@ -492,7 +496,13 @@ function serializeBlock(node: JSONContent, listDepth = 0): string {
       // file doesn't gain a blank line on every round trip, while intentional
       // trailing blank lines still survive.
       const code = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
-      const fence = code.includes("```") ? "````" : "```";
+      // Pick a fence longer than any backtick run inside the code so blocks
+      // containing ``` or ```` round-trip without closing early.
+      const longestRun = (code.match(/`+/g) ?? []).reduce(
+        (max, run) => Math.max(max, run.length),
+        0,
+      );
+      const fence = "`".repeat(Math.max(3, longestRun + 1));
       return `${fence}${lang}\n${code}\n${fence}`;
     }
     case "blockquote": {

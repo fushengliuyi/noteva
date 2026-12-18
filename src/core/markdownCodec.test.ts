@@ -342,6 +342,21 @@ describe("markdownCodec callouts", () => {
     expect(md).toContain("> 折叠内容");
   });
 
+  it("normalizes callout aliases to canonical palette names", () => {
+    const cases: Array<[string, string]> = [
+      ["NOTE", "info"],
+      ["HINT", "tip"],
+      ["DONE", "success"],
+      ["CAUTION", "warning"],
+      ["ERROR", "danger"],
+    ];
+    for (const [marker, canonical] of cases) {
+      const html = markdownToHtml(`> [!${marker}]\n> 内容`);
+      expect(html).toContain(`data-callout="${canonical}"`);
+      expect(html).not.toContain(`data-callout="${marker.toLowerCase()}"`);
+    }
+  });
+
   it("keeps plain blockquotes free of callout markers", () => {
     const md = tiptapJsonToMarkdown({
       type: "doc",
@@ -692,5 +707,26 @@ describe("markdownCodec images", () => {
         ],
       }),
     ).toBe("```sql\nSELECT 1;\n\n```\n");
+  });
+
+  it("uses a longer fence when the code block holds 4+ backticks", () => {
+    const inner = "````md\ninner fence\n````";
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "codeBlock",
+          attrs: { language: "markdown" },
+          content: [{ type: "text", text: `${inner}\n` }],
+        },
+      ],
+    });
+    expect(md).toBe("`````markdown\n" + inner + "\n`````\n");
+
+    // Re-parsing yields a single code block that still contains the inner fence.
+    const html = markdownToHtml(md);
+    expect((html.match(/<pre>/g) ?? []).length).toBe(1);
+    expect(html).toContain("````md");
+    expect(html).toContain("inner fence");
   });
 });

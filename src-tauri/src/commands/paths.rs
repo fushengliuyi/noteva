@@ -5,7 +5,8 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::error::AppError;
 use crate::fs::atomic::{
-    modified_ms, read_text_document, write_file_atomic, ReadDocumentPayload, WriteDocumentPayload,
+    modified_ms, read_text_document, write_binary_atomic, write_file_atomic, ReadDocumentPayload,
+    WriteDocumentPayload,
 };
 use crate::fs::search::{search_workspace, SearchMatch};
 use crate::fs::tree::{scan_any_tree, FileNode};
@@ -148,6 +149,38 @@ pub async fn write_path_document(
         let _ = db.record_recent_file(&display, &name);
     }
     Ok(result)
+}
+
+/// Write an exported artifact (HTML, etc.) to a user-picked path. The target
+/// must already be authorized by a save dialog; it is replaced atomically.
+#[tauri::command]
+pub async fn write_export_file(
+    path: String,
+    content: String,
+    state: State<'_, AppState>,
+) -> Result<String, AppError> {
+    let target = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.ensure(Path::new(&path))?
+    };
+    if let Some(parent) = target.parent() {
+        if !parent.exists() {
+            return Err(AppError::InvalidPath(format!(
+                "Folder does not exist: {}",
+                parent.display()
+            )));
+        }
+    }
+    if target.is_dir() {
+        return Err(AppError::InvalidPath(format!(
+            "Target is a folder: {}",
+            target.display()
+        )));
+    }
+    let display = display_root_path(&target);
+    let target_for_write = target.clone();
+    run_blocking(move || write_binary_atomic(&target_for_write, content.as_bytes())).await?;
+    Ok(display)
 }
 
 #[tauri::command]

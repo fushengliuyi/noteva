@@ -1,0 +1,702 @@
+import type { MutableRefObject } from "react";
+import type { UseEditorOptions } from "@tiptap/react";
+import { NodeSelection, TextSelection } from "@tiptap/pm/state";
+import StarterKit from "@tiptap/starter-kit";
+import Placeholder from "@tiptap/extension-placeholder";
+import TaskList from "@tiptap/extension-task-list";
+import TaskItem from "@tiptap/extension-task-item";
+import Link from "@tiptap/extension-link";
+import Highlight from "@tiptap/extension-highlight";
+import Table from "@tiptap/extension-table";
+import TableRow from "@tiptap/extension-table-row";
+import { shouldExitTrailingCodeBlock } from "../../core/editorKeys";
+import { isRelativeMarkdownLink } from "../../core/paths";
+import { looksLikeMarkdown } from "../../core/markdownPaste";
+import { markdownToHtml } from "../../core/markdownCodec";
+import { findWikiLinkAtOffset } from "../../core/wikiLinks";
+import { ipc, resolveLocalImageUrl } from "../../ipc/bridge";
+import { CalloutBlockquote } from "../extensions/Callout";
+import { NotevaCodeBlock } from "../extensions/CodeBlockView";
+import { mdLowlight } from "../extensions/lowlight";
+import { NotevaListItem } from "../extensions/NotevaListItem";
+import { ParagraphFocus } from "../extensions/ParagraphFocus";
+import { EmptyLineHint } from "../extensions/EmptyLineHint";
+import { MathBlock, MathInline } from "../extensions/MathNode";
+import { TocBlock } from "../extensions/TocBlock";
+import {
+  BUBBLE_TOP_SAFE,
+  SLASH_TRIGGER_RE,
+  domTopLevelBlocks,
+  fileToBase64,
+  handleCodeBlockTab,
+  imageOptionsForPath,
+  insertParagraphAfterBlock,
+  isNonTextBlock,
+  moveBlockSelection,
+  type EditorInstance,
+} from "./helpers";
+import {
+  FindHighlightExtension,
+  MarkdownImage,
+  NotevaTableCell,
+  NotevaTableHeader,
+} from "./extensions";
+import type { FindReplaceApi } from "./useFindReplace";
+import type { SlashMenuStateApi } from "./useSlashMenu";
+import type { SelectionBubbleApi } from "./useSelectionBubble";
+import type { ImageViewerState } from "./types";
+
+export interface EditorConfigContext {
+  initialSplit: { body: string; frontmatter: string | null };
+  docPath?: string | null;
+  readOnly: boolean;
+  readingModeRef: MutableRefObject<boolean>;
+  editorRef: MutableRefObject<EditorInstance | null>;
+  docPathRef: MutableRefObject<string | null>;
+  onOpenLocalLinkRef: MutableRefObject<((href: string) => void) | undefined>;
+  onOpenWikiLinkRef: MutableRefObject<((target: string) => void) | undefined>;
+  isComposingRef: MutableRefObject<boolean>;
+  plainPasteRef: MutableRefObject<boolean>;
+  lastInputRef: MutableRefObject<"keyboard" | "mouse" | null>;
+  typewriterPausedRef: MutableRefObject<boolean>;
+  setBlockHandle: (value: null) => void;
+  syncBlockContext: (instance: EditorInstance) => void;
+  syncImageBar: (instance: EditorInstance) => void;
+  centerTypewriterCaret: (instance: EditorInstance) => void;
+  focusDocEnd: () => void;
+  flushPendingEmit: () => void;
+  emitRef: MutableRefObject<(instance: EditorInstance) => void>;
+  find: Pick<FindReplaceApi, "findUiRef" | "openFind" | "refreshFind">;
+  bubble: Pick<
+    SelectionBubbleApi,
+    "linkInputOpenRef" | "setLinkInputOpen" | "setBubbleState" | "openLinkPopover"
+  >;
+  image: {
+    syncImageBar: (instance: EditorInstance) => void;
+    setImageViewer: (value: ImageViewerState) => void;
+  };
+  slash: Pick<
+    SlashMenuStateApi,
+    "setSlashState" | "closeSlash" | "openSlashFromTrigger"
+  >;
+  wiki: {
+    closeWiki: () => void;
+    syncWikiTrigger: (
+      instance: EditorInstance,
+      $from: { pos: number },
+      textBefore: string,
+    ) => boolean;
+  };
+}
+
+export function buildEditorConfig(
+  ctx: EditorConfigContext,
+): UseEditorOptions {
+  const {
+    initialSplit,
+    docPath,
+    readOnly,
+    readingModeRef,
+    editorRef,
+    docPathRef,
+    onOpenLocalLinkRef,
+    onOpenWikiLinkRef,
+    isComposingRef,
+    plainPasteRef,
+    lastInputRef,
+    typewriterPausedRef,
+    setBlockHandle,
+    syncBlockContext,
+    syncImageBar,
+    centerTypewriterCaret,
+    focusDocEnd,
+    flushPendingEmit,
+    emitRef,
+    find,
+    bubble,
+    image,
+    slash,
+    wiki,
+  } = ctx;
+
+  return {
+    extensions: [
+      StarterKit.configure({
+        heading: { levels: [1, 2, 3, 4, 5, 6] },
+        // Callout-aware blockquote replaces the default starter-kit blockquote.
+        blockquote: false,
+        // Syntax-highlighted code blocks replace the plain starter-kit code block.
+        codeBlock: false,
+        // Markdown permits headings as the first block of a list item.
+        listItem: false,
+      }),
+      NotevaListItem,
+      NotevaCodeBlock.configure({
+        lowlight: mdLowlight,
+        defaultLanguage: null,
+        HTMLAttributes: { class: "noteva-code-block" },
+      }),
+      CalloutBlockquote,
+      FindHighlightExtension,
+      ParagraphFocus,
+      EmptyLineHint,
+      MathInline,
+      MathBlock,
+      TocBlock,
+      Placeholder.configure({
+        placeholder:
+          "开始输入，或按 Ctrl+O / 拖入 .md 文件打开预览；键入 / 插入标题、表格、代码块...",
+      }),
+      TaskList,
+      TaskItem.configure({ nested: true }),
+      Highlight,
+      MarkdownImage.configure({
+        allowBase64: true,
+        HTMLAttributes: { class: "noteva-inline-img" },
+      }),
+      Table.configure({ resizable: true }),
+      TableRow,
+      NotevaTableHeader,
+      NotevaTableCell,
+      Link.configure({
+        openOnClick: false,
+        autolink: true,
+        HTMLAttributes: { rel: "noopener noreferrer nofollow" },
+      }),
+    ],
+    content: markdownToHtml(initialSplit.body, imageOptionsForPath(docPath)),
+    editable: !readOnly && !readingModeRef.current,
+    editorProps: {
+      attributes: {
+        class: "noteva-prose",
+        spellcheck: "false",
+      },
+      handleDOMEvents: {
+        // Double-clicking an image opens the lightbox.
+        dblclick: (view, event) => {
+          const target =
+            event.target instanceof HTMLElement ? event.target : null;
+          const img = target?.closest("img");
+          if (!img || !view.dom.contains(img)) return false;
+          const src = img.getAttribute("src") ?? "";
+          if (!src) return false;
+          event.preventDefault();
+          image.setImageViewer({
+            src,
+            alt: img.getAttribute("alt") ?? "",
+            zoom: 1,
+          });
+          return true;
+        },
+        compositionstart: () => {
+          isComposingRef.current = true;
+          return false;
+        },
+        compositionend: () => {
+          isComposingRef.current = false;
+          queueMicrotask(flushPendingEmit);
+          return false;
+        },
+        // Blank-canvas click and gap insertion: clicking the prose tail focuses
+        // the document end; clicking the narrow gap between two adjacent
+        // non-text blocks (or just above a leading one) inserts a paragraph.
+        mousedown: (view, event) => {
+          if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) {
+            return false;
+          }
+          lastInputRef.current = "mouse";
+          if (!view.editable) return false;
+          const target = event.target instanceof HTMLElement ? event.target : null;
+          if (!target) return false;
+          if (
+            target.closest(
+              "button, a, input, textarea, select, .callout-header, .noteva-codeblock-header, .noteva-codeblock-lang, .noteva-codeblock-copy",
+            )
+          ) {
+            return false;
+          }
+          const blocks = domTopLevelBlocks(editorRef.current);
+          if (blocks.length === 0) return false;
+          const rects = blocks.map((block) => block.el.getBoundingClientRect());
+          const y = event.clientY;
+          const x = event.clientX;
+          const withinBand = (left: number, right: number) =>
+            x >= left - 8 && x <= right + 8;
+          const insertParagraphAt = (pos: number) => {
+            const { state } = view;
+            const tr = state.tr.insert(
+              pos,
+              state.schema.nodes.paragraph.create(),
+            );
+            tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1)));
+            view.dispatch(tr.scrollIntoView());
+            editorRef.current?.commands.focus();
+            event.preventDefault();
+            return true;
+          };
+          const doc = view.state.doc;
+
+          // Gap between two adjacent non-text blocks (code block/table/image/…).
+          for (let i = 0; i < blocks.length - 1; i++) {
+            if (
+              !isNonTextBlock(doc.nodeAt(blocks[i].pos)) ||
+              !isNonTextBlock(doc.nodeAt(blocks[i + 1].pos))
+            ) {
+              continue;
+            }
+            const a = rects[i];
+            const b = rects[i + 1];
+            const gap = b.top - a.bottom;
+            const pad = gap < 10 ? 8 : 2;
+            if (
+              y >= a.bottom - pad &&
+              y <= b.top + pad &&
+              withinBand(Math.min(a.left, b.left), Math.max(a.right, b.right))
+            ) {
+              return insertParagraphAt(blocks[i + 1].pos);
+            }
+          }
+
+          // Narrow band just above a leading non-text block.
+          const firstRect = rects[0];
+          if (
+            isNonTextBlock(doc.nodeAt(blocks[0].pos)) &&
+            y >= firstRect.top - 14 &&
+            y <= firstRect.top + 2 &&
+            withinBand(firstRect.left, firstRect.right)
+          ) {
+            return insertParagraphAt(0);
+          }
+
+          // Blank area below the last block: focus the end of the document.
+          const lastRect = rects[rects.length - 1];
+          if (target === view.dom && y > lastRect.bottom) {
+            focusDocEnd();
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        },
+        // Ctrl/Cmd+click on a relative `.md` link asks the app to open the
+        // target in a tab. Plain clicks keep the caret-editing behavior.
+        click: (view, event) => {
+          const reading = readingModeRef.current;
+          if (event.altKey) return false;
+          if (!reading && !(event.ctrlKey || event.metaKey)) return false;
+          const target =
+            event.target instanceof HTMLElement ? event.target : null;
+          const anchor = target?.closest<HTMLAnchorElement>("a[href]");
+          if (anchor && view.dom.contains(anchor)) {
+            const href = anchor.getAttribute("href") ?? "";
+            if (!isRelativeMarkdownLink(href)) return false;
+            event.preventDefault();
+            event.stopPropagation();
+            onOpenLocalLinkRef.current?.(href);
+            return true;
+          }
+          // `[[wiki-link]]` is plain text in the document; resolve the text
+          // block under the pointer and check whether the click lands inside
+          // one of its `[[target]]` / `[[target|alias]]` spans.
+          const posInfo = view.posAtCoords({
+            left: event.clientX,
+            top: event.clientY,
+          });
+          if (!posInfo) return false;
+          const $pos = view.state.doc.resolve(posInfo.pos);
+          let blockDepth = $pos.depth;
+          while (blockDepth > 0 && !$pos.node(blockDepth).isTextblock) {
+            blockDepth--;
+          }
+          const block = $pos.node(blockDepth);
+          if (!block.isTextblock) return false;
+          const offset = posInfo.pos - $pos.start(blockDepth);
+          const wikiLink = findWikiLinkAtOffset(block.textContent, offset);
+          if (!wikiLink) return false;
+          event.preventDefault();
+          event.stopPropagation();
+          onOpenWikiLinkRef.current?.(wikiLink.target);
+          return true;
+        },
+      },
+      handleKeyDown: (view, event) => {
+        // Let the IME own Enter/arrow keys while composing; never intercept them.
+        if (event.isComposing || event.keyCode === 229) return false;
+
+        // A real keystroke re-enables typewriter centring after a wheel scroll.
+        lastInputRef.current = "keyboard";
+        typewriterPausedRef.current = false;
+
+        // Any real keystroke means the pointer is no longer choosing a block.
+        setBlockHandle(null);
+
+        // Ctrl/Cmd+Shift+V is the explicit plain-text paste escape hatch: flag
+        // it so the paste handler inserts the clipboard verbatim even when it
+        // looks like Markdown. Any other shortcut path clears the flag first.
+        if (event.ctrlKey || event.metaKey) {
+          if (event.shiftKey && event.key.toLowerCase() === "v") {
+            plainPasteRef.current = true;
+            // A paste event should follow immediately; don't let a cancelled
+            // paste poison the next ordinary Ctrl+V.
+            window.setTimeout(() => {
+              plainPasteRef.current = false;
+            }, 1000);
+          }
+        }
+
+        // Document find/replace. Handled before the empty-selection guard so
+        // Ctrl+F also works with text selected.
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+          const key = event.key.toLowerCase();
+          if (key === "f") {
+            event.preventDefault();
+            find.openFind(false);
+            return true;
+          }
+          if (key === "h") {
+            event.preventDefault();
+            find.openFind(true);
+            return true;
+          }
+        }
+
+        const isMod = event.ctrlKey || event.metaKey;
+        const { state } = view;
+        const { $from } = state.selection;
+        const inCodeBlock = $from.parent.type.name === "codeBlock";
+        const parentAbove =
+          $from.depth >= 1 ? $from.node($from.depth - 1).type.name : "";
+        const inTable =
+          $from.parent.type.name === "paragraph" &&
+          (parentAbove === "tableCell" || parentAbove === "tableHeader");
+
+        // Typora/Feishu writing shortcuts. Handled before the empty-selection
+        // guard so they also apply to a selected phrase; IME composition was
+        // filtered at the top. Code blocks ignore marks and headings (nothing
+        // there can carry them), and headings are skipped inside table cells.
+        if (isMod && !event.altKey) {
+          const key = event.key.toLowerCase();
+          if (event.shiftKey) {
+            if (key === "k") {
+              event.preventDefault();
+              editorRef.current?.chain().focus().toggleCodeBlock().run();
+              return true;
+            }
+            if (inCodeBlock) return false;
+            if (key === "q") {
+              event.preventDefault();
+              editorRef.current?.chain().focus().toggleBlockquote().run();
+              return true;
+            }
+            if (key === "x") {
+              event.preventDefault();
+              editorRef.current?.chain().focus().toggleStrike().run();
+              return true;
+            }
+            if (key === "h") {
+              event.preventDefault();
+              editorRef.current?.chain().focus().toggleHighlight().run();
+              return true;
+            }
+          } else if (/^[0-6]$/.test(event.key) && !inCodeBlock && !inTable) {
+            event.preventDefault();
+            const level = Number(event.key);
+            if (level === 0) {
+              editorRef.current?.chain().focus().setParagraph().run();
+            } else {
+              editorRef.current
+                ?.chain()
+                .focus()
+                .toggleHeading({ level: level as 1 | 2 | 3 | 4 | 5 | 6 })
+                .run();
+            }
+            return true;
+          } else if (key === "k" && !inCodeBlock) {
+            event.preventDefault();
+            bubble.openLinkPopover();
+            return true;
+          }
+        }
+
+        // Alt+↑/↓ swaps the current list item or top-level block with its
+        // neighbour; the caret keeps its offset and one undo reverts the move.
+        if (
+          event.altKey &&
+          !isMod &&
+          !event.shiftKey &&
+          (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+          !readOnly
+        ) {
+          if (moveBlockSelection(view, event.key === "ArrowUp" ? -1 : 1)) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        }
+
+        // Tab indents code (two spaces); outside code it keeps its default
+        // focus-movement behavior.
+        if (
+          event.key === "Tab" &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey
+        ) {
+          if (handleCodeBlockTab(view, event.shiftKey)) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        }
+
+        const { empty } = state.selection;
+        if (!empty) return false;
+
+        // Locate the nearest enclosing table so we can insert after the whole table,
+        // not after the paragraph inside the cell.
+        let tableDepth = -1;
+        let quoteDepth = -1;
+        for (let d = $from.depth; d >= 0; d--) {
+          const name = $from.node(d).type.name;
+          if (name === "table" && tableDepth < 0) tableDepth = d;
+          if (name === "blockquote" && quoteDepth < 0) quoteDepth = d;
+        }
+
+        // Ctrl/Cmd+Enter inside a code block, table or callout always escapes to a paragraph below.
+        if (
+          isMod &&
+          event.key === "Enter" &&
+          (inCodeBlock || tableDepth >= 0 || quoteDepth >= 0)
+        ) {
+          const depth = inCodeBlock
+            ? $from.depth
+            : tableDepth >= 0
+              ? tableDepth
+              : quoteDepth;
+          if (insertParagraphAfterBlock(view, depth)) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        }
+
+        if (event.key !== "Enter" || event.shiftKey || isMod) return false;
+
+        // Plain Enter inside a code block always inserts a newline so trailing
+        // multi-line code can be typed normally. Only on the trailing top-level
+        // code block, when the caret sits on a trailing empty line (content
+        // ends with "\n" and the caret is at the very end), pressing Enter
+        // again exits: drop that empty line and insert a paragraph below.
+        // Ctrl/Cmd+Enter (handled above) always escapes immediately.
+        if (inCodeBlock) {
+          const exit = shouldExitTrailingCodeBlock({
+            depth: $from.depth,
+            index: $from.index(0),
+            docChildCount: state.doc.childCount,
+            parentOffset: $from.parentOffset,
+            contentSize: $from.parent.content.size,
+            text: $from.parent.textContent,
+          });
+          if (exit) {
+            const nodeEnd = $from.after($from.depth);
+            const tr = state.tr.delete(nodeEnd - 2, nodeEnd - 1);
+            const insertPos = nodeEnd - 1;
+            tr.insert(insertPos, state.schema.nodes.paragraph.create());
+            tr.setSelection(TextSelection.near(tr.doc.resolve(insertPos + 1)));
+            view.dispatch(tr.scrollIntoView());
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        }
+
+        // Plain Enter in a table cell (last cell included) stays inside the cell;
+        // Ctrl/Cmd+Enter is the explicit escape.
+        return false;
+      },
+      handlePaste: (_view, event) => {
+        const inst = editorRef.current;
+        if (!inst || readOnly) return false;
+
+        // 1. Archive pasted screenshot / image to local assets/ folder.
+        const files = Array.from(event.clipboardData?.files ?? []);
+        const imageFile = files.find((f) => f.type.startsWith("image/"));
+        if (imageFile) {
+          event.preventDefault();
+          void (async () => {
+            const b64 = await fileToBase64(imageFile);
+            let src: string;
+            let mdSrc: string | undefined;
+            const targetPath = docPathRef.current;
+            if (targetPath) {
+              const saved = await ipc.saveImageAssetForPath({
+                docPath: targetPath,
+                originalName: imageFile.name || "clipboard.png",
+                base64Data: b64,
+              });
+              // Keep the relative path in the document; only the DOM `src` uses
+              // the asset:// display URL.
+              mdSrc = saved.markdownPath;
+              src = ipc.isDesktopRuntime
+                ? resolveLocalImageUrl(saved.absolutePath)
+                : saved.markdownPath;
+            } else {
+              // Unsaved buffer: keep the image inline until the document gets a location.
+              src = `data:${imageFile.type || "image/png"};base64,${b64}`;
+            }
+            inst
+              .chain()
+              .focus()
+              .insertContent({
+                type: "image",
+                attrs: { src, alt: imageFile.name || "image", mdSrc: mdSrc ?? null },
+              })
+              .run();
+          })();
+          return true;
+        }
+
+        // 2. Smart URL paste: wrap selected text as hyperlink.
+        const plain = event.clipboardData?.getData("text/plain")?.trim() ?? "";
+        const plainPaste = plainPasteRef.current;
+        plainPasteRef.current = false;
+        const { from, to, $from } = inst.state.selection;
+        if (!plainPaste && from !== to && /^https?:\/\/\S+$/i.test(plain)) {
+          event.preventDefault();
+          inst.chain().focus().setLink({ href: plain }).run();
+          return true;
+        }
+
+        // 3. Smart Markdown paste: plain-text Markdown from AI chats, READMEs
+        // or terminal notes renders as real blocks instead of raw `#` / `**`
+        // syntax. Skipped when the clipboard also carries rich HTML (web pages
+        // paste natively), when the caret sits inside a code block (edit raw
+        // text there), and when the user asked for plain text (Ctrl+Shift+V).
+        const clipboardTypes = Array.from(event.clipboardData?.types ?? []);
+        if (
+          !plainPaste &&
+          !clipboardTypes.includes("text/html") &&
+          plain.length > 0 &&
+          looksLikeMarkdown(plain)
+        ) {
+          let inCodeBlock = false;
+          for (let depth = $from.depth; depth >= 0; depth--) {
+            if ($from.node(depth).type.name === "codeBlock") {
+              inCodeBlock = true;
+              break;
+            }
+          }
+          if (!inCodeBlock) {
+            event.preventDefault();
+            inst
+              .chain()
+              .focus()
+              .insertContent(
+                markdownToHtml(plain, imageOptionsForPath(docPathRef.current)),
+              )
+              .run();
+            return true;
+          }
+        }
+
+        return false;
+      },
+    },
+    onSelectionUpdate: ({ editor: instance }) => {
+      syncBlockContext(instance);
+      syncImageBar(instance);
+      centerTypewriterCaret(instance);
+      bubble.setLinkInputOpen(false);
+
+      const { selection } = instance.state;
+      if (selection.empty || !instance.isEditable) {
+        bubble.setBubbleState((prev) =>
+          prev.visible ? { ...prev, visible: false } : prev,
+        );
+        return;
+      }
+      // A selected image gets its own width bar instead of the text toolbar.
+      if (
+        selection instanceof NodeSelection &&
+        selection.node.type.name === "image"
+      ) {
+        bubble.setBubbleState((prev) =>
+          prev.visible ? { ...prev, visible: false } : prev,
+        );
+        return;
+      }
+
+      try {
+        const start = instance.view.coordsAtPos(selection.from);
+        const end = instance.view.coordsAtPos(selection.to);
+        const top = Math.max(
+          BUBBLE_TOP_SAFE,
+          Math.min(start.top, end.top) - 46,
+        );
+        const center = (start.left + end.right) / 2;
+        bubble.setBubbleState({ visible: true, top, center });
+      } catch {
+        bubble.setBubbleState((prev) =>
+          prev.visible ? { ...prev, visible: false } : prev,
+        );
+      }
+    },
+    onBlur: () => {
+      // A lost focus can leave an IME composition flag stuck; recover so typing
+      // continues to propagate to autosave.
+      if (isComposingRef.current) {
+        isComposingRef.current = false;
+        queueMicrotask(flushPendingEmit);
+      }
+      slash.closeSlash();
+      wiki.closeWiki();
+      // Focus moved into the link URL input — that popover lives inside the
+      // floating toolbar, so keep it mounted while the user types a URL.
+      if (bubble.linkInputOpenRef.current) return;
+      bubble.setBubbleState((prev) =>
+        prev.visible ? { ...prev, visible: false } : prev,
+      );
+    },
+    onUpdate: ({ editor: instance }) => {
+      syncBlockContext(instance);
+      syncImageBar(instance);
+      if (isComposingRef.current) return;
+      centerTypewriterCaret(instance);
+      // Keep find highlights aligned with edits while the find bar is open.
+      if (find.findUiRef.current.open) {
+        queueMicrotask(() => {
+          const inst = editorRef.current;
+          if (inst && find.findUiRef.current.open) find.refreshFind(inst, false);
+        });
+      }
+      // Defer to the next microtask so React never flushes inside ProseMirror's update.
+      queueMicrotask(() => emitRef.current(instance));
+
+      const { selection } = instance.state;
+      const { $from, empty } = selection;
+      // Headings open the slash menu too: Feishu-style numbered headings need
+      // to apply an ordered list after the line has become a heading.
+      const textblock = $from.parent.type.name;
+      if (!empty || (textblock !== "paragraph" && textblock !== "heading")) {
+        slash.closeSlash();
+        wiki.closeWiki();
+        return;
+      }
+
+      const textBefore = $from.parent.textBetween(
+        0,
+        $from.parentOffset,
+        undefined,
+        "￼",
+      );
+      // `[[query` opens the wiki-link picker for notes in the open folder.
+      if (wiki.syncWikiTrigger(instance, $from, textBefore)) return;
+      // Narrow trigger: `/` + letters/digits/CJK, optional table size token only.
+      const match = textBefore.match(SLASH_TRIGGER_RE);
+      if (match) {
+        slash.openSlashFromTrigger(instance, $from.pos, match[1]);
+      } else {
+        slash.closeSlash();
+      }
+    },
+  };
+}

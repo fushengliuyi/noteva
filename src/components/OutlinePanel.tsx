@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { ListTree, X } from "lucide-react";
 import type { OutlineItem } from "../types/document";
 
@@ -5,6 +6,8 @@ interface OutlinePanelProps {
   /** Lowercase file extension ("md", "py", "sql"…). */
   fileType: string;
   items: OutlineItem[];
+  /** Index of the heading containing the caret / at the top of the viewport. */
+  activeIndex?: number;
   onSelectItem: (item: OutlineItem) => void;
   onClose?: () => void;
 }
@@ -12,9 +15,21 @@ interface OutlinePanelProps {
 export function OutlinePanel({
   fileType,
   items,
+  activeIndex = -1,
   onSelectItem,
   onClose,
 }: OutlinePanelProps) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const active = listRef.current?.querySelector(
+      ".outline-item.active",
+    ) as HTMLElement | null;
+    if (active && typeof active.scrollIntoView === "function") {
+      active.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeIndex]);
+
   const title =
     fileType === "py"
       ? "Python 符号大纲"
@@ -56,12 +71,15 @@ export function OutlinePanel({
                   : "当前纯文本文档暂无分节条目。"}
           </div>
         ) : (
-          <div className="outline-list">
-            {items.map((item) => (
+          <div className="outline-list" ref={listRef}>
+            {items.map((item, index) => (
               <button
                 key={item.id}
                 type="button"
-                className={`outline-item level-${Math.min(item.level, 4)}`}
+                aria-current={index === activeIndex ? "location" : undefined}
+                className={`outline-item level-${Math.min(item.level, 4)}${
+                  index === activeIndex ? " active" : ""
+                }`}
                 style={{ paddingLeft: `${10 + (item.level - 1) * 13}px` }}
                 onClick={() => onSelectItem(item)}
                 title={item.label}

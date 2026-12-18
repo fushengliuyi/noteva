@@ -95,6 +95,9 @@ fn walk_and_search(
             for (idx, line) in content.lines().enumerate() {
                 let lower = line.to_lowercase();
                 if let Some(byte_col) = lower.find(needle) {
+                    // `find` returns a UTF-8 byte offset; report a 1-based
+                    // character column so CJK lines don't overshoot 3x.
+                    let column = lower[..byte_col].chars().count() + 1;
                     let preview: String = line.trim().chars().take(160).collect();
                     results.push(SearchMatch {
                         root_path: String::new(),
@@ -102,7 +105,7 @@ fn walk_and_search(
                         file_name: file_name.clone(),
                         file_type: file_type.clone(),
                         line: idx + 1,
-                        column: byte_col + 1,
+                        column,
                         preview,
                     });
                     if results.len() >= MAX_MATCHES {
@@ -113,4 +116,30 @@ fn walk_and_search(
         }
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_character_column_for_cjk_lines() {
+        let dir = std::env::temp_dir().join(format!("noteva-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("note.md"),
+            "第一行\n你好世界 hello 你好世界\n",
+        )
+        .unwrap();
+        let matches = search_workspace(&dir, "世界").unwrap();
+        assert_eq!(matches.len(), 1);
+        // Two CJK characters precede the hit in the lowercased line.
+        assert_eq!(matches[0].line, 2);
+        assert_eq!(matches[0].column, 3);
+        let hello = search_workspace(&dir, "HELLO").unwrap();
+        assert_eq!(hello.len(), 1);
+        assert_eq!(hello[0].column, 6);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

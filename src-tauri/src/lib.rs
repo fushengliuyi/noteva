@@ -4,6 +4,7 @@ mod error;
 mod fs;
 mod security;
 mod storage;
+mod window_state;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -103,26 +104,34 @@ pub fn run() {
                 allowed: Mutex::new(allowed),
                 pending_open_paths: Mutex::new(pending),
             });
+            window_state::restore(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Dropping files/folders onto the window is an explicit user action:
-            // grant those exact paths here, in Rust, before the webview's JS drop
-            // handler runs and asks to open them.
-            if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-                let state = window.state::<AppState>();
-                let granted = state.allowed.lock();
-                if let Ok(mut allowed) = granted {
-                    for path in paths {
-                        let _ = allowed.grant(path);
-                    }
-                };
+            match event {
+                // Dropping files/folders onto the window is an explicit user action:
+                // grant those exact paths here, in Rust, before the webview's JS drop
+                // handler runs and asks to open them.
+                WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                    let state = window.state::<AppState>();
+                    let granted = state.allowed.lock();
+                    if let Ok(mut allowed) = granted {
+                        for path in paths {
+                            let _ = allowed.grant(path);
+                        }
+                    };
+                }
+                WindowEvent::CloseRequested { .. } => {
+                    window_state::save(window, window.app_handle());
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
             commands::picker::pick_open_file,
             commands::picker::pick_open_folder,
             commands::picker::pick_save_location,
+            commands::picker::pick_export_html_location,
             commands::picker::authorize_path,
             commands::window::open_new_window,
             commands::paths::take_pending_open_paths,
@@ -131,6 +140,7 @@ pub fn run() {
             commands::paths::path_disk_fingerprint,
             commands::paths::read_path_document,
             commands::paths::write_path_document,
+            commands::paths::write_export_file,
             commands::paths::scan_folder_tree,
             commands::paths::search_folder_text,
             commands::paths::list_recent_files,

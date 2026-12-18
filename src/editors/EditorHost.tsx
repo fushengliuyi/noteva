@@ -33,14 +33,26 @@ interface EditorHostProps {
   typewriterMode: boolean;
   paragraphFocus?: boolean;
   immersiveFocus?: boolean;
+  /** Reading mode: read-only rendering with no editing chrome. */
+  readingMode?: boolean;
+  /** Incrementing token from the "添加文档属性" command. */
+  addFrontmatterSeq?: number;
+  onAddFrontmatterConsumed?: () => void;
+  /** Clicking a tag in the property card or editor body. */
+  onOpenTag?: (tag: string) => void;
+  onReadingEditAttempt?: () => void;
   pendingCrashDraft: CrashDraftRecord | null;
-  jumpToLine: { line: number; seq: number } | null;
+  jumpToLine: { line: number; seq: number; keyword?: string } | null;
   jumpToHeadingText: {
     text: string;
     occurrence: number;
     seq: number;
   } | null;
   onContentChange: (content: string) => void;
+  /** Selected text of the active editor (status-bar selection count). */
+  onSelectionTextChange?: (text: string) => void;
+  /** Outline scroll-spy index for the active editor. */
+  onActiveHeadingChange?: (index: number) => void;
   /** Ctrl+click on a relative `.md` link inside the rich editor. */
   onOpenLocalLink?: (href: string) => void;
   /** Markdown notes in the open folder, offered by `[[` completion. */
@@ -85,10 +97,17 @@ export function EditorHost({
   typewriterMode,
   paragraphFocus = false,
   immersiveFocus = false,
+  readingMode = false,
+  addFrontmatterSeq = 0,
+  onAddFrontmatterConsumed,
+  onOpenTag,
+  onReadingEditAttempt,
   pendingCrashDraft,
   jumpToLine,
   jumpToHeadingText,
   onContentChange,
+  onSelectionTextChange,
+  onActiveHeadingChange,
   onOpenLocalLink,
   workspaceNotes,
   onOpenWikiLink,
@@ -164,7 +183,14 @@ export function EditorHost({
                 typewriterMode={typewriterMode}
                 paragraphFocus={paragraphFocus}
                 immersiveFocus={immersiveFocus}
+                readingMode={readingMode}
+                addFrontmatterSeq={addFrontmatterSeq}
+                onAddFrontmatterConsumed={onAddFrontmatterConsumed}
+                docTitle={session.fileName.replace(/\.(?:md|markdown)$/i, "")}
+                onOpenTag={onOpenTag}
+                onReadingEditAttempt={onReadingEditAttempt}
                 jumpToHeadingText={jumpToHeadingText}
+                jumpToLine={jumpToLine}
                 onOpenLocalLink={onOpenLocalLink}
                 workspaceNotes={workspaceNotes}
                 onOpenWikiLink={onOpenWikiLink}
@@ -173,6 +199,8 @@ export function EditorHost({
                 initialScrollTop={initialScrollTop}
                 onScrollTopChange={onScrollTopChange}
                 exposeDevHook={isActivePane}
+                onSelectionTextChange={onSelectionTextChange}
+                onActiveHeadingChange={onActiveHeadingChange}
                 onChange={onContentChange}
               />
             ) : (
@@ -186,6 +214,10 @@ export function EditorHost({
                 jumpToLine={jumpToLine}
                 initialScrollTop={initialScrollTop}
                 onScrollTopChange={onScrollTopChange}
+                onSelectionTextChange={onSelectionTextChange}
+                onActiveHeadingChange={
+                  session.editorKind === "md" ? onActiveHeadingChange : undefined
+                }
                 onChange={onContentChange}
               />
             )}
