@@ -291,7 +291,18 @@ export function TabBar({
         >
           <TabIcon session={only} />
           {only.pinned && (
-            <Pin size={11} className="tab-pin-mark" aria-label="已固定" />
+            <button
+              type="button"
+              className="tab-pin-mark"
+              aria-label="取消固定"
+              title="取消固定"
+              onClick={(event) => {
+                event.stopPropagation();
+                onTogglePin?.(only.key);
+              }}
+            >
+              <Pin size={11} />
+            </button>
           )}
           <span className="tab-title">{only.fileName}</span>
           {only.isDirty && <span className="dirty-dot" title="未保存更改" />}
@@ -339,7 +350,7 @@ export function TabBar({
               onDragStart={(event) => {
                 if (
                   event.target instanceof Element &&
-                  event.target.closest(".tab-close-btn")
+                  event.target.closest(".tab-close-btn, .tab-pin-mark")
                 ) {
                   event.preventDefault();
                   return;
@@ -390,9 +401,6 @@ export function TabBar({
                   : (tab.path ?? `${tab.fileName}（未保存）`)
               }
             >
-              {tab.pinned && (
-                <Pin size={11} className="tab-pin-mark" aria-label="已固定" />
-              )}
               <TabIcon session={tab} />
               <span className="tab-title">{tab.fileName}</span>
               {showDisambiguator && (
@@ -401,7 +409,20 @@ export function TabBar({
                 </span>
               )}
               {tab.isDirty && <span className="dirty-dot" title="未保存更改" />}
-              {!tab.pinned && (
+              {tab.pinned ? (
+                <button
+                  type="button"
+                  className="tab-pin-mark"
+                  aria-label="取消固定"
+                  title="取消固定"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onTogglePin?.(tab.key);
+                  }}
+                >
+                  <Pin size={11} />
+                </button>
+              ) : (
                 <button
                   type="button"
                   className="tab-close-btn"

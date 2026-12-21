@@ -24,12 +24,14 @@ import { TabBar } from "./components/TabBar";
 import { ToastHost } from "./components/ToastHost";
 import { UpdateModal } from "./components/UpdateModal";
 import {
+  addTabToPaneBackground,
   focusPane,
   scrollPositionKey,
   selectPaneTabs,
   setSplitRatio,
   type PaneId,
 } from "./core/paneLayout";
+import { toOpenPathIntent } from "./core/linkOpenAction";
 import { joinFolderPath } from "./core/paths";
 import { EditorHost, editorDocKey } from "./editors/EditorHost";
 import { ipc } from "./ipc/bridge";
@@ -996,18 +998,29 @@ export function App() {
             setSearchModal("closed");
           }}
           onSwitchMode={(m) => setSearchModal(m)}
-          onSelectAbsolutePath={(path) => void openPath(path)}
-          onSelectTabKey={(key) => {
-            const pane: PaneId = paneLayout.left.keys.includes(key)
-              ? "left"
-              : "right";
-            handleSelectPaneTab(pane, key);
+          onSelectAbsolutePath={(path, options) =>
+            void openPath(path, toOpenPathIntent(options))
+          }
+          onSelectTabKey={(key, options) => {
+            if (options?.split) {
+              handleOpenInSplit(key);
+            } else if (options?.background) {
+              applyPaneLayout((layout) =>
+                addTabToPaneBackground(layout, layout.activePane, key),
+              );
+            } else {
+              const pane: PaneId = paneLayout.left.keys.includes(key)
+                ? "left"
+                : "right";
+              handleSelectPaneTab(pane, key);
+            }
           }}
-          onSelectFile={(relPath, line, keyword) => {
+          onSelectFile={(relPath, line, keyword, options) => {
             if (!folder) return;
             void openPath(joinFolderPath(folder.path, relPath), {
               jumpLine: line,
               jumpKeyword: keyword,
+              ...toOpenPathIntent(options),
             });
           }}
         />

@@ -1,5 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { FileSearch, FileText, Hash, Search, X } from "lucide-react";
+import {
+  resolveSearchResultOpenIntent,
+  searchResultOpenOptions,
+  type SearchResultOpenOptions,
+} from "../core/linkOpenAction";
 import { joinFolderPath } from "../core/paths";
 import { splitHighlightSegments } from "../core/searchHighlight";
 import {
@@ -32,10 +43,21 @@ interface SearchModalProps {
   initialQuery?: string;
   onClose: () => void;
   onSwitchMode: (mode: "files" | "content") => void;
-  onSelectFile: (relPath: string, jumpLine?: number, keyword?: string) => void;
-  onSelectAbsolutePath: (path: string) => void;
+  onSelectFile: (
+    relPath: string,
+    jumpLine?: number,
+    keyword?: string,
+    options?: SearchResultOpenOptions,
+  ) => void;
+  onSelectAbsolutePath: (
+    path: string,
+    options?: SearchResultOpenOptions,
+  ) => void;
   /** Switch to an already-open tab (including untitled buffers). */
-  onSelectTabKey: (key: string) => void;
+  onSelectTabKey: (
+    key: string,
+    options?: SearchResultOpenOptions,
+  ) => void;
 }
 
 interface FlatFileItem {
@@ -343,26 +365,49 @@ export function SearchModal({
   const itemCount =
     mode === "files" ? matchedFiles.length : textMatches.length;
 
-  const commitIndex = (idx: number) => {
+  const commitIndex = (idx: number, options?: SearchResultOpenOptions) => {
     if (mode === "files") {
       const target = matchedFiles[idx];
       if (target) {
         if (target.tabKey) {
-          onSelectTabKey(target.tabKey);
+          onSelectTabKey(target.tabKey, options);
         } else if (target.absPath) {
-          onSelectAbsolutePath(target.absPath);
+          onSelectAbsolutePath(target.absPath, options);
         } else {
-          onSelectFile(target.relPath);
+          onSelectFile(target.relPath, undefined, undefined, options);
         }
         onClose();
       }
     } else {
       const hit = textMatches[idx];
       if (hit) {
-        onSelectFile(hit.relPath, hit.line, query.trim());
+        onSelectFile(hit.relPath, hit.line, query.trim(), options);
         onClose();
       }
     }
+  };
+
+  /** Left click (optionally Ctrl/Cmd split) or middle click (background tab). */
+  const openResultFromPointer = (idx: number, event: ReactMouseEvent) => {
+    const options = searchResultOpenOptions(
+      resolveSearchResultOpenIntent({
+        button: event.button,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+      }),
+    );
+    commitIndex(idx, options);
+  };
+
+  const openResultFromMiddleButton = (idx: number, event: ReactMouseEvent) => {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    commitIndex(idx, searchResultOpenOptions("background"));
+  };
+
+  // Suppress the browser's middle-click autoscroll before auxclick fires.
+  const guardMiddleMouseDown = (event: ReactMouseEvent) => {
+    if (event.button === 1) event.preventDefault();
   };
 
   useEffect(() => {
@@ -389,7 +434,15 @@ export function SearchModal({
         setSelectedIdx((prev) => (prev - 1 + itemCount) % itemCount);
       } else if (e.key === "Enter" && itemCount > 0) {
         e.preventDefault();
-        commitIndex(selectedIdx);
+        commitIndex(
+          selectedIdx,
+          searchResultOpenOptions(
+            resolveSearchResultOpenIntent({
+              ctrlKey: e.ctrlKey,
+              metaKey: e.metaKey,
+            }),
+          ),
+        );
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -487,7 +540,11 @@ export function SearchModal({
                   className={`search-result-row ${
                     idx === selectedIdx ? "selected" : ""
                   }`}
-                  onClick={() => commitIndex(idx)}
+                  onMouseDown={guardMiddleMouseDown}
+                  onClick={(event) => openResultFromPointer(idx, event)}
+                  onAuxClick={(event) =>
+                    openResultFromMiddleButton(idx, event)
+                  }
                 >
                   <span className="result-title">
                     {item.name}
@@ -524,7 +581,11 @@ export function SearchModal({
                 className={`search-result-row column ${
                   idx === selectedIdx ? "selected" : ""
                 }`}
-                onClick={() => commitIndex(idx)}
+                onMouseDown={guardMiddleMouseDown}
+                onClick={(event) => openResultFromPointer(idx, event)}
+                onAuxClick={(event) =>
+                  openResultFromMiddleButton(idx, event)
+                }
               >
                 <div className="result-meta-line">
                   <span className="result-title">{hit.relPath}</span>

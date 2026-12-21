@@ -22,6 +22,7 @@ import {
 import {
   activePaneKey,
   addTabToPane,
+  addTabToPaneBackground,
   createDefaultPaneLayout,
   cyclePaneTab,
   isSplitOpen,
@@ -691,8 +692,11 @@ export function useNotevaApp() {
         jumpHeading?: string;
         pane?: PaneId;
         split?: boolean;
+        /** `false` opens a background tab without stealing focus. */
+        activate?: boolean;
       },
     ) => {
+      const activate = opts?.activate !== false;
       const normalized = normalizePath(rawPath);
       const targetPane: PaneId = opts?.split
         ? "right"
@@ -701,6 +705,12 @@ export function useNotevaApp() {
         (t) => t.path !== null && normalizePath(t.path) === normalized,
       );
       if (existing) {
+        if (!activate) {
+          applyPaneLayout((layout) =>
+            addTabToPaneBackground(layout, targetPane, existing.key),
+          );
+          return;
+        }
         applyPaneLayout((layout) => addTabToPane(layout, targetPane, existing.key));
         if (opts?.jumpLine) {
           setJumpToLine({
@@ -751,32 +761,36 @@ export function useNotevaApp() {
           saveState: "clean",
           lastSavedAt: null,
         };
-        setMarkdownSourceMode(false);
+        if (activate) setMarkdownSourceMode(false);
         setTabs((prev) => {
           if (prev.some((t) => t.key === session.key)) return prev;
           return [...prev, session];
         });
         applyPaneLayout((layout) =>
-          addTabToPane(layout, targetPane, session.key),
+          activate
+            ? addTabToPane(layout, targetPane, session.key)
+            : addTabToPaneBackground(layout, targetPane, session.key),
         );
-        setJumpToLine(
-          opts?.jumpLine
-            ? {
-                line: opts.jumpLine,
-                seq: Date.now(),
-                keyword: opts.jumpKeyword,
-              }
-            : null,
-        );
-        setJumpToHeadingText(
-          opts?.jumpHeading
-            ? {
-                text: opts.jumpHeading,
-                occurrence: 0,
-                seq: Date.now(),
-              }
-            : null,
-        );
+        if (activate) {
+          setJumpToLine(
+            opts?.jumpLine
+              ? {
+                  line: opts.jumpLine,
+                  seq: Date.now(),
+                  keyword: opts.jumpKeyword,
+                }
+              : null,
+          );
+          setJumpToHeadingText(
+            opts?.jumpHeading
+              ? {
+                  text: opts.jumpHeading,
+                  occurrence: 0,
+                  seq: Date.now(),
+                }
+              : null,
+          );
+        }
         void refreshRecents();
       } catch (err) {
         showToast(`无法打开文件：${(err as Error)?.message ?? err}`);

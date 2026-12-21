@@ -3,6 +3,7 @@ import type { DocumentSession } from "../types/document";
 import {
   activePaneKey,
   addTabToPane,
+  addTabToPaneBackground,
   createDefaultPaneLayout,
   cyclePaneTab,
   focusPane,
@@ -59,6 +60,26 @@ describe("paneLayout", () => {
     layout = selectPaneTab(layout, "left", "b");
     layout = removeKeyFromPane(layout, "left", "b");
     expect(layout.left).toEqual({ keys: ["a", "c"], active: "c" });
+  });
+
+  it("adds a background tab without changing the active tab or pane", () => {
+    let layout = addTabToPane(createDefaultPaneLayout(), "left", "a");
+    layout = addTabToPane(layout, "left", "b");
+    const next = addTabToPaneBackground(layout, "left", "c");
+    expect(next.left).toEqual({ keys: ["a", "b", "c"], active: "b" });
+    expect(next.activePane).toBe("left");
+    expect(activePaneKey(next)).toBe("b");
+
+    // Already in the pane: the same layout reference is returned (no-op).
+    expect(addTabToPaneBackground(next, "left", "c")).toBe(next);
+
+    // Background add into a non-active split pane keeps focus on the active one.
+    const split = openInSplit(layout, "a");
+    const added = addTabToPaneBackground(split, "left", "c");
+    expect(added.left).toEqual({ keys: ["a", "b", "c"], active: "b" });
+    expect(added.right).toEqual({ keys: ["a"], active: "a" });
+    expect(added.activePane).toBe("right");
+    expect(activePaneKey(added)).toBe("a");
   });
 
   it("opens a second pane and exits split when the right pane empties", () => {

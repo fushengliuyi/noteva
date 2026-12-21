@@ -131,6 +131,59 @@ export function buildEditorConfig(
     wiki,
   } = ctx;
 
+  /**
+   * Resolve the relative `.md` link or `[[wiki-link]]` under the pointer and
+   * return the action that opens it, or `null` when the pointer is not on a
+   * link. Shared by Ctrl/Cmd+click and middle-click so both resolve targets
+   * identically.
+   */
+  const resolveLinkActivation = (
+    view: EditorInstance["view"],
+    event: MouseEvent,
+  ): (() => void) | null => {
+    const target =
+      event.target instanceof HTMLElement ? event.target : null;
+    const anchor = target?.closest<HTMLAnchorElement>("a[href]");
+    if (anchor && view.dom.contains(anchor)) {
+      const href = anchor.getAttribute("href") ?? "";
+      if (!isRelativeMarkdownLink(href)) return null;
+      return () => onOpenLocalLinkRef.current?.(href);
+    }
+    // `[[wiki-link]]` is plain text in the document; resolve the text block
+    // under the pointer and check whether the click lands inside one of its
+    // `[[target]]` / `[[target|alias]]` spans.
+    const posInfo = view.posAtCoords({
+      left: event.clientX,
+      top: event.clientY,
+    });
+    if (!posInfo) return null;
+    const $pos = view.state.doc.resolve(posInfo.pos);
+    let blockDepth = $pos.depth;
+    while (blockDepth > 0 && !$pos.node(blockDepth).isTextblock) {
+      blockDepth--;
+    }
+    const block = $pos.node(blockDepth);
+    if (!block.isTextblock) return null;
+    const offset = posInfo.pos - $pos.start(blockDepth);
+    const wikiLink = findWikiLinkAtOffset(block.textContent, offset);
+    if (!wikiLink) return null;
+    return () =>
+      onOpenWikiLinkRef.current?.(wikiLink.target, wikiLink.heading);
+  };
+
+  const activateLink = (
+    view: EditorInstance["view"],
+    event: MouseEvent,
+  ): boolean => {
+    if (event.altKey) return false;
+    const activate = resolveLinkActivation(view, event);
+    if (!activate) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    activate();
+    return true;
+  };
+
   return {
     extensions: [
       StarterKit.configure({
@@ -241,6 +294,13 @@ export function buildEditorConfig(
         // the document end; clicking the narrow gap between two adjacent
         // non-text blocks (or just above a leading one) inserts a paragraph.
         mousedown: (view, event) => {
+          // Middle-click on a relative `.md` link or `[[wiki-link]]` is handled
+          // by `auxclick`; suppress WebView2's middle-click autoscroll before
+          // it starts. Plain text keeps the default behaviour.
+          if (event.button === 1) {
+            if (resolveLinkActivation(view, event)) event.preventDefault();
+            return false;
+          }
           if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) {
             return false;
           }
@@ -321,41 +381,14 @@ export function buildEditorConfig(
         // target in a tab. Plain clicks keep the caret-editing behavior.
         click: (view, event) => {
           const reading = readingModeRef.current;
-          if (event.altKey) return false;
           if (!reading && !(event.ctrlKey || event.metaKey)) return false;
-          const target =
-            event.target instanceof HTMLElement ? event.target : null;
-          const anchor = target?.closest<HTMLAnchorElement>("a[href]");
-          if (anchor && view.dom.contains(anchor)) {
-            const href = anchor.getAttribute("href") ?? "";
-            if (!isRelativeMarkdownLink(href)) return false;
-            event.preventDefault();
-            event.stopPropagation();
-            onOpenLocalLinkRef.current?.(href);
-            return true;
-          }
-          // `[[wiki-link]]` is plain text in the document; resolve the text
-          // block under the pointer and check whether the click lands inside
-          // one of its `[[target]]` / `[[target|alias]]` spans.
-          const posInfo = view.posAtCoords({
-            left: event.clientX,
-            top: event.clientY,
-          });
-          if (!posInfo) return false;
-          const $pos = view.state.doc.resolve(posInfo.pos);
-          let blockDepth = $pos.depth;
-          while (blockDepth > 0 && !$pos.node(blockDepth).isTextblock) {
-            blockDepth--;
-          }
-          const block = $pos.node(blockDepth);
-          if (!block.isTextblock) return false;
-          const offset = posInfo.pos - $pos.start(blockDepth);
-          const wikiLink = findWikiLinkAtOffset(block.textContent, offset);
-          if (!wikiLink) return false;
-          event.preventDefault();
-          event.stopPropagation();
-          onOpenWikiLinkRef.current?.(wikiLink.target, wikiLink.heading);
-          return true;
+          return activateLink(view, event);
+        },
+        // Middle-click opens the same link/wiki-link target; on ordinary text
+        // it returns false and keeps the default behaviour.
+        auxclick: (view, event) => {
+          if (event.button !== 1) return false;
+          return activateLink(view, event);
         },
       },
       handleKeyDown: (view, event) => {

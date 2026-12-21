@@ -108,6 +108,32 @@ export function addTabToPane(
   });
 }
 
+/**
+ * Add `key` to a pane without stealing focus: the pane's active tab and the
+ * active pane stay unchanged (middle-click "open in background"). When the
+ * tab already sits in that pane the same layout reference is returned.
+ */
+export function addTabToPaneBackground(
+  layout: PaneLayout,
+  paneId: PaneId,
+  key: string,
+): PaneLayout {
+  const pane = layout[paneId];
+  if (pane.keys.includes(key)) return layout;
+  const next = normalizePaneLayout({
+    ...layout,
+    [paneId]: { keys: [...pane.keys, key], active: pane.active },
+  });
+  if (
+    next.left === layout.left &&
+    next.right === layout.right &&
+    next.activePane === layout.activePane
+  ) {
+    return layout;
+  }
+  return next;
+}
+
 /** Open a copy of `key` in the right pane and focus that pane. */
 export function openInSplit(layout: PaneLayout, key: string): PaneLayout {
   const keys = layout.right.keys.includes(key)

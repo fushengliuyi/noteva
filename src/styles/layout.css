@@ -466,6 +466,25 @@
   color: var(--text-primary);
 }
 
+/* Pinned tab: the close slot holds a pin button that unpins on click. */
+button.tab-pin-mark {
+  border: none;
+  background: transparent;
+  border-radius: 4px;
+  padding: 2px;
+  cursor: pointer;
+  color: var(--accent);
+}
+
+button.tab-pin-mark:hover {
+  background: var(--accent-soft);
+}
+
+button.tab-pin-mark:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .top-bar-actions {
   display: flex;
   align-items: center;
