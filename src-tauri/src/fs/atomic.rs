@@ -154,6 +154,10 @@ pub fn write_file_atomic(
     encoding: &str,
     expected_disk_sha256: Option<&str>,
 ) -> Result<WriteDocumentPayload, AppError> {
+    // Read and hash the current file once: the expected-hash conflict check
+    // must run first, and the bytes we already hold can prove the incoming
+    // write is a no-op below.
+    let mut current: Option<(String, Vec<u8>)> = None;
     if let Some(expected) = expected_disk_sha256 {
         if target.exists() {
             let current_bytes = fs::read(target)?;
@@ -163,6 +167,7 @@ pub fn write_file_atomic(
                     disk_sha256: current_sha,
                 });
             }
+            current = Some((current_sha, current_bytes));
         }
     }
 
@@ -202,6 +207,36 @@ pub fn write_file_atomic(
     };
 
     let new_sha = sha256_hex(&out_bytes);
+
+    // Identical rewrite: leave the file untouched. Skipping the temp-file +
+    // rename cycle keeps the mtime stable and avoids needless antivirus churn.
+    let unchanged = match &current {
+        Some((current_sha, current_bytes)) => {
+            *current_sha == new_sha && current_bytes.as_slice() == out_bytes.as_slice()
+        }
+        // Without an expected hash we only probe small files (<= 5 MB). If the
+        // conflict check ran and found no file, fall through to a real write.
+        None if expected_disk_sha256.is_none() => {
+            out_bytes.len() as u64 <= MAX_RICH_EDIT_BYTES
+                && fs::metadata(target)
+                    .map(|meta| meta.is_file() && meta.len() == out_bytes.len() as u64)
+                    .unwrap_or(false)
+                && fs::read(target)
+                    .map(|disk| disk == out_bytes)
+                    .unwrap_or(false)
+        }
+        None => false,
+    };
+
+    if unchanged {
+        let metadata = fs::metadata(target)?;
+        return Ok(WriteDocumentPayload {
+            sha256: new_sha,
+            size_bytes: out_bytes.len() as u64,
+            modified_ms: modified_ms(&metadata),
+        });
+    }
+
     write_bytes_atomic(target, &out_bytes)?;
     let metadata = fs::metadata(target)?;
 
@@ -214,6 +249,8 @@ pub fn write_file_atomic(
 
 /// Write raw bytes atomically: temp file in the same directory -> fsync -> rename.
 fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    #[cfg(test)]
+    ATOMIC_WRITE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let parent = target
         .parent()
         .ok_or_else(|| AppError::InvalidPath(target.display().to_string()))?;
@@ -258,9 +295,20 @@ pub fn write_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> 
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Per-test-thread count of real temp-file writes, so tests can prove the
+    /// identical-content fast path never touches disk.
+    static ATOMIC_WRITE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn atomic_write_count() -> usize {
+        ATOMIC_WRITE_CALLS.with(|calls| calls.get())
+    }
 
     fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("noteva-test-{}", Uuid::new_v4()));
@@ -355,6 +403,123 @@ mod tests {
         let doc = read_text_document(&path).unwrap();
         assert_eq!(doc.encoding, "utf-16le");
         assert_eq!(doc.content, "第一行\n第二行");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn identical_rewrite_skips_atomic_write() {
+        let path = temp_file("same.txt", b"");
+        let first = write_file_atomic(&path, "hello\nworld", "lf", "utf-8", None).unwrap();
+        let writes_after_first = atomic_write_count();
+
+        // Same content + encoding + EOL with no expected hash: skip.
+        let second = write_file_atomic(&path, "hello\nworld", "lf", "utf-8", None).unwrap();
+        assert_eq!(atomic_write_count(), writes_after_first);
+        assert_eq!(second.sha256, first.sha256);
+        assert_eq!(second.size_bytes, first.size_bytes);
+        assert_eq!(second.modified_ms, first.modified_ms);
+        assert_eq!(fs::read(&path).unwrap(), b"hello\nworld");
+
+        // Same content with a matching expected hash: skip via preloaded bytes.
+        let third =
+            write_file_atomic(&path, "hello\nworld", "lf", "utf-8", Some(&first.sha256)).unwrap();
+        assert_eq!(atomic_write_count(), writes_after_first);
+        assert_eq!(third.sha256, first.sha256);
+        assert_eq!(third.modified_ms, first.modified_ms);
+
+        // Skipping creates no temp files and renames nothing.
+        assert!(!fs::read_dir(path.parent().unwrap()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".noteva-tmp-")
+        }));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn changed_content_encoding_or_eol_still_writes() {
+        let path = temp_file("changes.txt", b"");
+        write_file_atomic(&path, "line one\nline two", "lf", "utf-8", None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"line one\nline two");
+
+        // Content change.
+        let mut expected_writes = atomic_write_count();
+        let payload =
+            write_file_atomic(&path, "line one\nline two!", "lf", "utf-8", None).unwrap();
+        expected_writes += 1;
+        assert_eq!(atomic_write_count(), expected_writes);
+        assert_eq!(fs::read(&path).unwrap(), b"line one\nline two!");
+        assert_eq!(payload.sha256, sha256_hex(&fs::read(&path).unwrap()));
+
+        // EOL change (lf -> crlf) with the same logical content.
+        write_file_atomic(&path, "line one\nline two!", "crlf", "utf-8", None).unwrap();
+        expected_writes += 1;
+        assert_eq!(atomic_write_count(), expected_writes);
+        assert_eq!(fs::read(&path).unwrap(), b"line one\r\nline two!");
+
+        // Encoding changes.
+        let cases: [(&str, &str, &[u8]); 4] = [
+            ("utf-8-bom", "a\nb", &[0xEF, 0xBB, 0xBF, b'a', b'\n', b'b']),
+            ("gb18030", "中文", &[0xD6, 0xD0, 0xCE, 0xC4]),
+            (
+                "utf-16le",
+                "a\nb",
+                &[0xFF, 0xFE, b'a', 0, b'\n', 0, b'b', 0],
+            ),
+            (
+                "utf-16be",
+                "a\nb",
+                &[0xFE, 0xFF, 0, b'a', 0, b'\n', 0, b'b'],
+            ),
+        ];
+        for (encoding, content, expected) in cases {
+            write_file_atomic(&path, content, "lf", encoding, None).unwrap();
+            expected_writes += 1;
+            assert_eq!(atomic_write_count(), expected_writes, "encoding {encoding}");
+            assert_eq!(fs::read(&path).unwrap(), expected, "encoding {encoding}");
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn conflict_check_runs_before_identical_skip() {
+        let path = temp_file("conflict.txt", b"");
+        let written = write_file_atomic(&path, "same bytes", "lf", "utf-8", None).unwrap();
+        let writes_before = atomic_write_count();
+
+        // Incoming bytes identical to disk must not bypass a stale expected hash.
+        let err = write_file_atomic(&path, "same bytes", "lf", "utf-8", Some("deadbeef"))
+            .unwrap_err();
+        match err {
+            AppError::ExternalConflict { disk_sha256 } => {
+                assert_eq!(disk_sha256, written.sha256)
+            }
+            other => panic!("expected ExternalConflict, got {other:?}"),
+        }
+        assert_eq!(atomic_write_count(), writes_before);
+        assert_eq!(fs::read(&path).unwrap(), b"same bytes");
+
+        // A matching expected hash with changed content still writes.
+        let updated =
+            write_file_atomic(&path, "changed", "lf", "utf-8", Some(&written.sha256)).unwrap();
+        assert_eq!(atomic_write_count(), writes_before + 1);
+        assert_eq!(fs::read(&path).unwrap(), b"changed");
+        assert_ne!(updated.sha256, written.sha256);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn identical_files_above_probe_cap_still_rewrite() {
+        let path = temp_file("big.txt", b"");
+        let big = "a".repeat(MAX_RICH_EDIT_BYTES as usize + 1);
+        write_file_atomic(&path, &big, "lf", "utf-8", None).unwrap();
+        let writes_before = atomic_write_count();
+
+        write_file_atomic(&path, &big, "lf", "utf-8", None).unwrap();
+        assert_eq!(atomic_write_count(), writes_before + 1);
+        assert_eq!(fs::read(&path).unwrap().len() as u64, MAX_RICH_EDIT_BYTES + 1);
         cleanup(&path);
     }
 }
