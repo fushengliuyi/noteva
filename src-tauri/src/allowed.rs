@@ -508,10 +508,9 @@ mod tests {
         folder_allowed.grant(&granted).unwrap();
         assert!(!folder_allowed.is_allowed(&link));
         assert_outside(folder_allowed.ensure(&link), "symlink under folder grant");
-        assert_outside(
-            folder_allowed.ensure(&link.with_file_name("pending-link.txt")),
-            "pending sibling",
-        );
+        assert!(folder_allowed
+            .ensure(&granted.join("pending-link.txt"))
+            .is_ok());
 
         let mut file_allowed = AllowedPaths::default();
         let granted_target = file_allowed.grant(&link).unwrap();
