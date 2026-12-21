@@ -15,12 +15,14 @@ import {
   Image as ImageIcon,
   ImageOff,
   ArrowDownAZ,
+  Link2,
   Pencil,
   Pin,
   PinOff,
   RefreshCw,
   Search,
   Trash2,
+  Unlink,
   X,
 } from "lucide-react";
 import { baseNameOf, extensionOf } from "../core/fileKind";
@@ -31,6 +33,13 @@ import {
   type SidebarSortMode,
 } from "../core/fileTreeSort";
 import { compactPath, joinFolderPath, parentDirOf } from "../core/paths";
+import {
+  decideFileRowClick,
+  fileLinkBadge,
+  fileLinkState,
+  fileRowTitle,
+} from "../core/symlinkPresentation";
+import { pushToast } from "../core/toastStore";
 import type { AuthorizedPath, FileNode, RecentFile } from "../types/workspace";
 
 interface SidebarProps {
@@ -82,6 +91,22 @@ function FileBadge({ ext }: { ext: string | null }) {
     return <FileCode2 size={14} className="icon-code" />;
   }
   return <File size={14} className="icon-txt" />;
+}
+
+/** Quiet symlink / broken-link marker beside the file name (#68). */
+function FileLinkBadge({ node }: { node: FileNode }) {
+  const badge = fileLinkBadge(node);
+  if (!badge) return null;
+  return (
+    <span
+      className={`tree-link-badge ${badge.state}`}
+      role="img"
+      aria-label={badge.label}
+      title={badge.label}
+    >
+      {badge.state === "broken" ? <Unlink size={11} /> : <Link2 size={11} />}
+    </span>
+  );
 }
 
 function filterTree(nodes: FileNode[], keyword: string): FileNode[] {
@@ -414,11 +439,14 @@ export function Sidebar({
       }
 
       const active = isActive(node.relPath);
+      const linkState = fileLinkState(node);
       return (
         <div
           key={`f:${node.relPath}`}
           className={`tree-row-wrap file-row ${active ? "active" : ""}${
             isPinned(node.relPath) ? " is-pinned" : ""
+          }${linkState === "symlink" ? " is-symlink" : ""}${
+            linkState === "broken" ? " is-broken-link" : ""
           }${dragRelPath === node.relPath ? " dragging" : ""}`}
           style={{ paddingLeft: `${22 + depth * 14}px` }}
           draggable={!isRenaming}
@@ -453,14 +481,21 @@ export function Sidebar({
                 className={`tree-row file ${active ? "active" : ""}`}
                 onClick={(e) => {
                   if (Date.now() - dragEndedAtRef.current < 250) return;
-                  if (!isRenaming) {
-                    onSelectFile(node.relPath, e.ctrlKey || e.metaKey);
+                  if (isRenaming) return;
+                  const decision = decideFileRowClick(node, {
+                    split: e.ctrlKey || e.metaKey,
+                  });
+                  if (decision.kind === "blocked") {
+                    pushToast({ message: decision.message, type: "warning" });
+                    return;
                   }
+                  onSelectFile(node.relPath, decision.split);
                 }}
-                title={`${node.relPath}（Ctrl+点击在右侧分屏打开）`}
+                title={fileRowTitle(node)}
               >
                 <FileBadge ext={node.fileType} />
                 <span className="tree-label">{node.name}</span>
+                <FileLinkBadge node={node} />
               </button>
               <div className="tree-row-actions">
                 <button
@@ -679,27 +714,38 @@ export function Sidebar({
                   </div>
                   {pinnedEntries.map(({ node, absolutePath }) => {
                     const active = isActive(node.relPath);
+                    const linkState = fileLinkState(node);
                     return (
                       <div
                         key={`p:${node.relPath}`}
                         className={`tree-row-wrap file-row pinned-row${
                           active ? " active" : ""
+                        }${linkState === "symlink" ? " is-symlink" : ""}${
+                          linkState === "broken" ? " is-broken-link" : ""
                         }`}
                       >
                         <button
                           type="button"
                           className={`tree-row file ${active ? "active" : ""}`}
-                          onClick={(e) =>
-                            onSelectFile(
-                              node.relPath,
-                              e.ctrlKey || e.metaKey,
-                            )
-                          }
-                          title={`${node.relPath}（置顶 · Ctrl+点击在右侧分屏打开）`}
+                          onClick={(e) => {
+                            const decision = decideFileRowClick(node, {
+                              split: e.ctrlKey || e.metaKey,
+                            });
+                            if (decision.kind === "blocked") {
+                              pushToast({
+                                message: decision.message,
+                                type: "warning",
+                              });
+                              return;
+                            }
+                            onSelectFile(node.relPath, decision.split);
+                          }}
+                          title={fileRowTitle(node, { pinned: true })}
                         >
                           <Pin size={11} className="pin-mark" />
                           <FileBadge ext={node.fileType} />
                           <span className="tree-label">{node.name}</span>
+                          <FileLinkBadge node={node} />
                         </button>
                         <div className="tree-row-actions">
                           <button

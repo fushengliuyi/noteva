@@ -42,6 +42,7 @@ import {
 } from "../core/paneLayout";
 import { joinFolderPath, parentDirOf, resolveDocumentLink } from "../core/paths";
 import { resolveWikiNote } from "../core/wikiLinks";
+import { formatFileActionError } from "../core/symlinkPresentation";
 import { editorDocKey } from "../editors/EditorHost";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
 import { attachmentArchiveMessage } from "../core/attachmentPath";
@@ -652,7 +653,7 @@ export function useNotevaApp() {
         showToast(`已保存为 ${updated.fileName}`);
         return updated;
       } catch (err) {
-        showToast(`保存失败：${(err as Error)?.message ?? err}`);
+        showToast(formatFileActionError("保存失败", err));
         return null;
       }
     },
@@ -793,7 +794,7 @@ export function useNotevaApp() {
         }
         void refreshRecents();
       } catch (err) {
-        showToast(`无法打开文件：${(err as Error)?.message ?? err}`);
+        showToast(formatFileActionError("无法打开文件", err));
       }
     },
     [

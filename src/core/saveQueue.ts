@@ -1,4 +1,8 @@
 import type { DocumentSession } from "../types/document";
+import {
+  BROKEN_SYMLINK_MESSAGE,
+  isBrokenSymlinkError,
+} from "./symlinkPresentation";
 
 export interface SaveSnapshot {
   key: string;
@@ -70,8 +74,9 @@ export function snapshotForSave(session: DocumentSession): SaveSnapshot {
 
 export function classifySaveError(err: unknown): SaveFailure {
   const raw = err as { code?: string; message?: string } | null;
-  const message =
-    raw?.message ?? (err instanceof Error ? err.message : "保存失败") ?? "保存失败";
+  const message = isBrokenSymlinkError(err)
+    ? BROKEN_SYMLINK_MESSAGE
+    : raw?.message ?? (err instanceof Error ? err.message : "保存失败") ?? "保存失败";
   if (raw?.code === "EXTERNAL_CONFLICT") {
     return { status: "conflict", message };
   }

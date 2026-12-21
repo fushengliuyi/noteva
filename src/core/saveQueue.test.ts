@@ -248,4 +248,24 @@ describe("SaveCoordinator", () => {
     });
     expect(calls).toHaveLength(0);
   });
+
+  it("maps a BROKEN_SYMLINK rejection to the friendly Chinese message", async () => {
+    const { coordinator, calls, failed } = setup();
+    const pending = coordinator.save(session({ content: "A" }));
+    calls[0].deferred.reject({
+      code: "BROKEN_SYMLINK",
+      message: "Symlink target does not exist: C:/notes/a.md",
+      diskSha256: null,
+    });
+    const outcome = await pending;
+
+    expect(outcome.status).toBe("error");
+    if (outcome.status === "error") {
+      expect(outcome.message).toBe("链接目标已不存在");
+    }
+    expect(failed[0].failure).toEqual({
+      status: "error",
+      message: "链接目标已不存在",
+    });
+  });
 });

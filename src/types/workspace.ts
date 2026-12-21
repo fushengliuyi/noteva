@@ -6,6 +6,10 @@ export interface FileNode {
   fileType: string | null;
   /** Last-modified time (Unix ms); folders report the newest child file. */
   modifiedMs: number;
+  /** True when the entry itself is a symbolic link (target may be valid or not). */
+  isSymlink?: boolean;
+  /** True when a symbolic link's target is missing; such entries are never opened. */
+  linkBroken?: boolean;
   children?: FileNode[] | null;
 }
 

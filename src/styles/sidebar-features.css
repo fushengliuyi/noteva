@@ -336,3 +336,43 @@
   color: #18181b;
   font-weight: 600;
 }
+
+/* ---- Issue #68: symlink and broken-link sidebar presentation ---- */
+.tree-link-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+
+.tree-link-badge svg {
+  display: block;
+}
+
+.tree-link-badge.broken {
+  color: var(--danger);
+  background: var(--danger-soft);
+  opacity: 1;
+}
+
+.tree-row-wrap.file-row:hover .tree-link-badge {
+  opacity: 1;
+}
+
+.tree-row-wrap.file-row.is-broken-link .tree-row {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.tree-row-wrap.file-row.is-broken-link .tree-label {
+  opacity: 0.78;
+}
+
+.tree-row-wrap.file-row.is-broken-link .tree-row > svg:not(.pin-mark) {
+  opacity: 0.55;
+}
