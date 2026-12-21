@@ -10,6 +10,7 @@ import {
 } from "../../core/frontmatter";
 import { markdownToHtml, tiptapJsonToMarkdown } from "../../core/markdownCodec";
 import { imageOptionsForPath, type EditorInstance } from "./helpers";
+import { resolveTableWheelScroll } from "./tableScroll";
 import type {
   BubbleState,
   ImageBarState,
@@ -151,19 +152,47 @@ export function useEditorLifecycle({
   useEffect(() => {
     const wrap = scrollWrapRef.current;
     if (!wrap) return;
-    const onScroll = () => {
-      if (!restoringScrollRef.current) {
-        onScrollTopChangeRef.current?.(wrap.scrollTop);
-      }
+    const hideAnchoredOverlays = () => {
       setBlockHandle(null);
       setBubbleState((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       setImageBar((prev) => (prev ? null : prev));
     };
-    const onWheel = () => {
+    const onScroll = () => {
+      if (!restoringScrollRef.current) {
+        onScrollTopChangeRef.current?.(wrap.scrollTop);
+      }
+      hideAnchoredOverlays();
+    };
+    const onWheel = (event: WheelEvent) => {
       typewriterPausedRef.current = true;
+      // Ctrl/Meta/Alt combos belong to browser zoom or horizontal gestures.
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const wrapper = target?.closest(".tableWrapper");
+      if (!(wrapper instanceof HTMLElement) || !wrap.contains(wrapper)) return;
+      const decision = resolveTableWheelScroll({
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        deltaMode: event.deltaMode,
+        shiftKey: event.shiftKey,
+        scrollLeft: wrapper.scrollLeft,
+        scrollWidth: wrapper.scrollWidth,
+        clientWidth: wrapper.clientWidth,
+      });
+      if (!decision.consume) return;
+      // Shift+wheel over an overflowing table moves the table sideways instead
+      // of scrolling the document vertically.
+      event.preventDefault();
+      if (decision.nextScrollLeft !== wrapper.scrollLeft) {
+        wrapper.scrollLeft = decision.nextScrollLeft;
+        // The wrapper scroll event does not bubble to the document scroller,
+        // so hide viewport-anchored overlays here as well.
+        hideAnchoredOverlays();
+      }
     };
     wrap.addEventListener("scroll", onScroll, { passive: true });
-    wrap.addEventListener("wheel", onWheel, { passive: true });
+    // Non-passive so Shift+wheel can suppress the document's vertical scroll.
+    wrap.addEventListener("wheel", onWheel, { passive: false });
     return () => {
       wrap.removeEventListener("scroll", onScroll);
       wrap.removeEventListener("wheel", onWheel);

@@ -1726,6 +1726,37 @@ code.noteva-raw-html-fallback {
   }
 }
 
+/* ---- Wide tables scroll sideways inside their own wrapper ---- */
+.noteva-prose .tableWrapper {
+  position: relative;
+  /* Compensate for the 2px side gutters below so a table spans the full text
+     column width under the global border-box sizing. */
+  max-width: calc(100% + 4px);
+  margin: 18px -2px;
+  padding: 0 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
+.noteva-prose .tableWrapper > table {
+  margin: 0;
+}
+
+.noteva-prose .tableWrapper::-webkit-scrollbar {
+  height: 8px;
+}
+
+.noteva-prose .tableWrapper::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+}
+
+.noteva-prose .tableWrapper::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
 .noteva-prose table {
   border-collapse: collapse;
   width: 100%;
@@ -1736,11 +1767,47 @@ code.noteva-raw-html-fallback {
 
 .noteva-prose th,
 .noteva-prose td {
+  position: relative;
   border: 1px solid var(--border-subtle);
   padding: 10px 14px;
   text-align: left;
   vertical-align: top;
   min-width: 96px;
+}
+
+/* TipTap / prosemirror-tables column resizing + cell selection affordances. */
+.noteva-prose .column-resize-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: -2px;
+  z-index: 6;
+  width: 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.noteva-prose.resize-cursor {
+  cursor: col-resize;
+}
+
+.noteva-prose .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: var(--selection-bg);
+  pointer-events: none;
+}
+
+@media print {
+  .noteva-prose .tableWrapper {
+    margin: 18px 0;
+    padding: 0;
+    overflow: visible;
+  }
 }
 
 .noteva-prose th {
