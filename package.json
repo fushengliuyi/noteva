@@ -1,6 +1,6 @@
 {
   "name": "noteva",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "description": "Local-first Feishu-style WYSIWYG Markdown & lightweight SQL/Python document editor",
   "type": "module",
@@ -13,6 +13,7 @@
     "preview": "vite preview",
     "gen:icons": "tauri icon assets/logo.svg",
     "release:notes": "node scripts/release-notes.mjs",
+    "release:versions": "node scripts/check-versions.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"

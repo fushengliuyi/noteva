@@ -38,10 +38,11 @@ Get-Content "$env:USERPROFILE\.tauri\noteva.key" -Raw | gh secret set TAURI_SIGN
 3. 本地校验：
 
    ```powershell
+   pnpm release:versions
    pnpm release:notes check
    ```
 
-   脚本默认读取 `package.json` 的版本号，确认 `CHANGELOG.md` 中存在对应小节且至少有一条条目。
+   `release:versions` 核对四处版本号一致；`release:notes` 默认读取 `package.json` 的版本号，确认 `CHANGELOG.md` 中每个版本小节格式正确、没有重复、按版本号从新到旧排列，且当前版本小节至少有一条条目。发布工作流在构建前执行同样的检查。
 4. 提交并推送 `main`。
 5. 打 tag 并推送（tag 必须与版本号一致）：
 

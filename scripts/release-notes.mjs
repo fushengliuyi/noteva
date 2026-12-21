@@ -74,6 +74,60 @@ function readSection(version) {
   return body;
 }
 
+function compareVersions(left, right) {
+  const a = left.split(".").map(Number);
+  const b = right.split(".").map(Number);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** Every released heading must be well-formed, unique and newest-first. */
+function validateHistory() {
+  let text;
+  try {
+    text = readFileSync(changelogPath, "utf8");
+  } catch {
+    fail("找不到 CHANGELOG.md，请在仓库根目录记录本版本的更新说明。");
+  }
+  const versions = [];
+  const seen = new Set();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!/^##\s+/.test(line)) continue;
+    if (/^##\s+\[Unreleased\]\s*$/.test(line)) continue;
+    const match =
+      /^##\s+\[(\d+\.\d+\.\d+)\]\s+-\s+(\d{4}-\d{2}-\d{2})$/.exec(line);
+    if (!match) {
+      fail(
+        `CHANGELOG.md 的版本标题格式无效："${line}"（应为 "## [x.y.z] - YYYY-MM-DD"）。`,
+      );
+    }
+    const [, entryVersion, date] = match;
+    if (seen.has(entryVersion)) {
+      fail(`CHANGELOG.md 中 ${entryVersion} 的小节重复出现。`);
+    }
+    const parsed = new Date(`${date}T00:00:00Z`);
+    if (
+      Number.isNaN(parsed.getTime()) ||
+      parsed.toISOString().slice(0, 10) !== date
+    ) {
+      fail(`CHANGELOG.md 中 ${entryVersion} 的日期无效：${date}`);
+    }
+    seen.add(entryVersion);
+    versions.push(entryVersion);
+  }
+  for (let i = 1; i < versions.length; i += 1) {
+    if (compareVersions(versions[i - 1], versions[i]) <= 0) {
+      fail(
+        `CHANGELOG.md 的版本小节需按版本号从新到旧排列：${versions[i - 1]} 排在 ${versions[i]} 之前。`,
+      );
+    }
+  }
+}
+
 const [command, versionArg] = process.argv.slice(2);
 const version = (versionArg ?? packageVersion()).replace(/^v/, "");
 if (!/^\d+\.\d+\.\d+$/.test(version)) {
@@ -82,6 +136,7 @@ if (!/^\d+\.\d+\.\d+$/.test(version)) {
 
 switch (command) {
   case "check":
+    validateHistory();
     readSection(version);
     console.log(`✓ CHANGELOG.md 已包含 ${version} 的更新说明`);
     break;

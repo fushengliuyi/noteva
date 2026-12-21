@@ -32,6 +32,10 @@ jobs:
       # Release notes are mandatory: a version without an itemized
       # CHANGELOG.md section must never reach a published release. The same
       # body becomes the updater manifest's `notes` field.
+      - name: Verify version files
+        shell: bash
+        run: node scripts/check-versions.mjs
+
       - name: Verify release notes
         id: notes
         shell: bash
