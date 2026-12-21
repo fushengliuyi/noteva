@@ -15,38 +15,47 @@ import {
   footnoteNumberMap,
 } from "../../core/footnotes";
 
-function collectFootnoteNumbers(doc: PMNode): Map<string, number> {
-  const referenceIds: string[] = [];
-  const definitionIds: string[] = [];
-  doc.descendants((node) => {
-    if (node.type.name === "footnoteRef") {
-      referenceIds.push(String(node.attrs.id ?? ""));
-    } else if (node.type.name === "footnoteDef") {
-      definitionIds.push(String(node.attrs.id ?? ""));
-    }
-    return true;
-  });
-  return footnoteNumberMap(referenceIds, definitionIds);
+export interface FootnoteDocInfo {
+  numbers: Map<string, number>;
+  /** First reference position per id (for back-jump from a definition). */
+  firstRefPos: Map<string, number>;
+  /** First definition position per id (for jump from a reference). */
+  defPos: Map<string, number>;
 }
 
-function findNodePos(
-  doc: PMNode,
-  typeName: "footnoteRef" | "footnoteDef",
-  id: string,
-): number | null {
-  let result: number | null = null;
+const footnoteDocCache = new WeakMap<PMNode, FootnoteDocInfo>();
+
+function collectFootnoteInfo(doc: PMNode): FootnoteDocInfo {
+  const referenceIds: string[] = [];
+  const definitionIds: string[] = [];
+  const firstRefPos = new Map<string, number>();
+  const defPos = new Map<string, number>();
   doc.descendants((node, pos) => {
-    if (result !== null) return false;
-    if (
-      node.type.name === typeName &&
-      String(node.attrs.id ?? "") === id
-    ) {
-      result = pos;
-      return false;
+    if (node.type.name === "footnoteRef") {
+      const id = String(node.attrs.id ?? "");
+      referenceIds.push(id);
+      if (!firstRefPos.has(id)) firstRefPos.set(id, pos);
+    } else if (node.type.name === "footnoteDef") {
+      const id = String(node.attrs.id ?? "");
+      definitionIds.push(id);
+      if (!defPos.has(id)) defPos.set(id, pos);
     }
     return true;
   });
-  return result;
+  return {
+    numbers: footnoteNumberMap(referenceIds, definitionIds),
+    firstRefPos,
+    defPos,
+  };
+}
+
+export function footnoteInfoFor(doc: PMNode): FootnoteDocInfo {
+  let info = footnoteDocCache.get(doc);
+  if (!info) {
+    info = collectFootnoteInfo(doc);
+    footnoteDocCache.set(doc, info);
+  }
+  return info;
 }
 
 const flashTimers = new WeakMap<HTMLElement, number>();
@@ -65,14 +74,15 @@ function flashElement(el: HTMLElement): void {
   flashTimers.set(el, timer);
 }
 
-function scrollToNode(
+function scrollToFootnote(
   editor: NodeViewRendererProps["editor"],
   doc: PMNode,
-  typeName: "footnoteRef" | "footnoteDef",
+  target: "ref" | "def",
   id: string,
 ): boolean {
-  const pos = findNodePos(doc, typeName, id);
-  if (pos === null) return false;
+  const info = footnoteInfoFor(doc);
+  const pos = target === "ref" ? info.firstRefPos.get(id) : info.defPos.get(id);
+  if (pos === undefined) return false;
   const dom = editor.view.nodeDOM(pos);
   if (!(dom instanceof HTMLElement)) return false;
   dom.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -86,6 +96,9 @@ function createFootnoteRefNodeView({
 }: NodeViewRendererProps): NodeView {
   let current: PMNode = node;
   let destroyed = false;
+  let lastDoc: PMNode | null = null;
+  let lastId = "";
+  let lastNumber: number | undefined;
 
   const root = document.createElement("sup");
   root.className = "noteva-footnote-ref";
@@ -96,19 +109,40 @@ function createFootnoteRefNodeView({
 
   const render = () => {
     if (destroyed) return;
+    const doc = editor.state.doc;
     const footnoteId = id();
-    root.setAttribute("data-footnote-id", footnoteId);
-    const number = collectFootnoteNumbers(editor.state.doc).get(footnoteId);
-    root.textContent = number ? String(number) : "?";
-    if (number) root.setAttribute("data-footnote-number", String(number));
-    else root.removeAttribute("data-footnote-number");
-    root.title = number ? `查看脚注 ${number}` : "脚注未定义";
+    if (doc === lastDoc && footnoteId === lastId) return;
+    lastDoc = doc;
+    lastId = footnoteId;
+    const number = footnoteInfoFor(doc).numbers.get(footnoteId);
+    if (
+      footnoteId === root.getAttribute("data-footnote-id") &&
+      number === lastNumber
+    ) {
+      return;
+    }
+    lastNumber = number;
+    if (root.getAttribute("data-footnote-id") !== footnoteId) {
+      root.setAttribute("data-footnote-id", footnoteId);
+    }
+    const text = number ? String(number) : "?";
+    if (root.textContent !== text) root.textContent = text;
+    if (number) {
+      const value = String(number);
+      if (root.getAttribute("data-footnote-number") !== value) {
+        root.setAttribute("data-footnote-number", value);
+      }
+    } else if (root.hasAttribute("data-footnote-number")) {
+      root.removeAttribute("data-footnote-number");
+    }
+    const title = number ? `查看脚注 ${number}` : "脚注未定义";
+    if (root.title !== title) root.title = title;
   };
 
   const onClick = (event: MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
-    scrollToNode(editor, editor.state.doc, "footnoteDef", id());
+    scrollToFootnote(editor, editor.state.doc, "def", id());
   };
   root.addEventListener("click", onClick);
   editor.on("transaction", render);
@@ -143,6 +177,7 @@ function createFootnoteDefNodeView({
   let current: PMNode = node;
   let destroyed = false;
   let lastDoc: PMNode | null = null;
+  let lastId = "";
 
   const root = document.createElement("div");
   root.className = "noteva-footnote-def";
@@ -179,20 +214,25 @@ function createFootnoteDefNodeView({
   const renderNumber = () => {
     if (destroyed) return;
     const footnoteId = id();
-    root.setAttribute("data-footnote-id", footnoteId);
     const doc = editor.state.doc;
-    if (doc === lastDoc) return;
+    if (doc === lastDoc && footnoteId === lastId) return;
     lastDoc = doc;
-    const number = collectFootnoteNumbers(doc).get(footnoteId);
-    numberEl.textContent = number ? `${number}.` : "";
-    const hasReference = findNodePos(doc, "footnoteRef", footnoteId) !== null;
-    backref.hidden = !hasReference;
+    lastId = footnoteId;
+    const info = footnoteInfoFor(doc);
+    const number = info.numbers.get(footnoteId);
+    if (root.getAttribute("data-footnote-id") !== footnoteId) {
+      root.setAttribute("data-footnote-id", footnoteId);
+    }
+    const numberText = number ? `${number}.` : "";
+    if (numberEl.textContent !== numberText) numberEl.textContent = numberText;
+    const hideBackref = !info.firstRefPos.has(footnoteId);
+    if (backref.hidden !== hideBackref) backref.hidden = hideBackref;
   };
 
   const onBackrefClick = (event: MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
-    scrollToNode(editor, editor.state.doc, "footnoteRef", id());
+    scrollToFootnote(editor, editor.state.doc, "ref", id());
   };
   backref.addEventListener("click", onBackrefClick);
   editor.on("transaction", renderNumber);
