@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   baseNameOf,
@@ -6,7 +14,11 @@ import {
   extensionOf,
   isMarkdownPath,
 } from "../core/fileKind";
-import { extractOutline, outlineOccurrence } from "../core/outline";
+import {
+  extractOutline,
+  outlineOccurrence,
+  setOutlinePanelVisible,
+} from "../core/outline";
 import { chooseAction, confirmAction } from "../components/ConfirmDialog";
 import {
   prepareSessionForClose,
@@ -91,6 +103,28 @@ import { useExternalSync } from "./useExternalSync";
 import { useHotExit } from "./useHotExit";
 import { useGlobalShortcuts } from "./useGlobalShortcuts";
 
+/** Trailing debounce for refreshing the open outline while typing. */
+const OUTLINE_REFRESH_MS = 50;
+
+function sameOutlineItems(a: OutlineItem[], b: OutlineItem[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.label !== y.label ||
+      x.level !== y.level ||
+      x.line !== y.line ||
+      x.kind !== y.kind
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function chooseUnsavedCloseAction(
   session: DocumentSession,
   outcome: SaveOutcome,
@@ -148,6 +182,19 @@ async function confirmUntitledWindowClose(
     cancelLabel: "继续编辑",
     destructive: true,
   });
+}
+
+/**
+ * Resolve the active session from the freshest tabs snapshot. Export/copy
+ * actions run outside React render, so they must flush deferred editor
+ * markdown first and never read a stale `activeSession` closure.
+ */
+export function resolveActiveSessionLive(
+  flushPendingContent: () => DocumentSession[],
+  activeKey: string | null,
+): DocumentSession | null {
+  const latestTabs = flushPendingContent();
+  return latestTabs.find((tab) => tab.key === activeKey) ?? null;
 }
 
 export function useNotevaApp() {
@@ -495,14 +542,98 @@ export function useNotevaApp() {
       : "Noteva";
   }, [activeSession?.fileName, activeSession?.isDirty]);
 
-  // Depend on the document text, not the whole session: auto-save updates
-  // saveState/lastSavedAt constantly and must not rebuild the outline.
+  // Outline is derived only while its drawer is actually visible. Typing in a
+  // long document feeds a live overlay map instead of rebuilding the outline;
+  // when the drawer is open the overlay is refreshed on a short trailing timer,
+  // and identity changes (open, tab switch, extension, reload) recompute
+  // immediately from the latest content.
+  const outlineVisible = rightPanel === "outline" && !focusMode;
   const outlineContent = activeSession?.content;
   const outlineExtension = activeSession?.extension;
-  const outlineItems = useMemo(() => {
-    if (outlineContent === undefined) return [];
-    return extractOutline(outlineContent, outlineExtension || "txt");
-  }, [outlineContent, outlineExtension]);
+  const outlineActiveKey = activeSession?.key ?? null;
+  const outlineReloadVersion = activeSession?.reloadVersion ?? 0;
+  const [outlineItems, setOutlineItems] = useState<OutlineItem[]>([]);
+  const outlineItemsRef = useRef<OutlineItem[]>(outlineItems);
+  const outlineVisibleRef = useRef(outlineVisible);
+  outlineVisibleRef.current = outlineVisible;
+  const outlineActiveKeyRef = useRef(outlineActiveKey);
+  outlineActiveKeyRef.current = outlineActiveKey;
+  const outlineTimerRef = useRef<number | null>(null);
+  const outlineAppliedRef = useRef<{
+    key: string | null;
+    extension: string;
+    content: string;
+  } | null>(null);
+  const outlineReloadRef = useRef<{ key: string; version: number } | null>(null);
+  const liveContentByKeyRef = useRef<
+    Map<string, { content: string; reloadVersion: number }>
+  >(new Map());
+
+  const applyOutline = useCallback(
+    (
+      content: string | undefined,
+      extension: string | undefined,
+      key: string | null,
+    ) => {
+      const normalizedExt = extension || "txt";
+      const normalizedContent = content ?? "";
+      const applied = outlineAppliedRef.current;
+      if (
+        applied &&
+        applied.key === key &&
+        applied.extension === normalizedExt &&
+        applied.content === normalizedContent
+      ) {
+        return;
+      }
+      const next =
+        content === undefined ? [] : extractOutline(content, normalizedExt);
+      outlineAppliedRef.current = {
+        key,
+        extension: normalizedExt,
+        content: normalizedContent,
+      };
+      if (sameOutlineItems(outlineItemsRef.current, next)) {
+        // Keep the previous array reference so memoized consumers stay idle.
+        return;
+      }
+      outlineItemsRef.current = next;
+      setOutlineItems(next);
+    },
+    [],
+  );
+
+  const handleContentLive = useCallback(
+    (key: string, content: string) => {
+      if (!outlineVisibleRef.current) {
+        liveContentByKeyRef.current.delete(key);
+        return;
+      }
+      const tab = tabsRef.current.find((t) => t.key === key);
+      if (!tab) return;
+      liveContentByKeyRef.current.set(key, {
+        content,
+        reloadVersion: tab.reloadVersion,
+      });
+      if (activeKeyRef.current !== key) return;
+      if (outlineTimerRef.current !== null) {
+        window.clearTimeout(outlineTimerRef.current);
+      }
+      outlineTimerRef.current = window.setTimeout(() => {
+        outlineTimerRef.current = null;
+        if (!outlineVisibleRef.current || activeKeyRef.current !== key) return;
+        const currentTab = tabsRef.current.find((t) => t.key === key);
+        if (!currentTab) return;
+        const entry = liveContentByKeyRef.current.get(key);
+        if (entry && entry.reloadVersion === currentTab.reloadVersion) {
+          applyOutline(entry.content, currentTab.extension, key);
+        } else {
+          applyOutline(currentTab.content, currentTab.extension, key);
+        }
+      }, OUTLINE_REFRESH_MS);
+    },
+    [applyOutline, tabsRef],
+  );
 
   const updateTab = useCallback(
     (key: string, updater: (t: DocumentSession) => DocumentSession) => {
@@ -575,10 +706,13 @@ export function useNotevaApp() {
   );
 
   const {
-    persistPathSession,
+    persistPathSession: persistPathSessionCore,
     clearSaveTimer,
     clearTabTimers,
     flushActiveSave,
+    flushPendingContent,
+    flushPendingEditors,
+    discardPendingContent,
     handleContentChange,
   } = useAutoSave({
     recordDiskFingerprint,
@@ -589,15 +723,162 @@ export function useNotevaApp() {
     savingPathsRef,
     walTimersRef,
     saveTimersRef,
+    onContentLive: handleContentLive,
   });
+
+  // Tell editors whether the outline drawer is visible so they can skip
+  // heading traversals while it is closed.
+  useEffect(() => {
+    setOutlinePanelVisible(outlineVisible);
+    if (!outlineVisible) {
+      if (outlineTimerRef.current !== null) {
+        window.clearTimeout(outlineTimerRef.current);
+        outlineTimerRef.current = null;
+      }
+      outlineAppliedRef.current = null;
+      liveContentByKeyRef.current.clear();
+      if (outlineItemsRef.current.length > 0) {
+        outlineItemsRef.current = [];
+        setOutlineItems([]);
+      }
+    }
+  }, [outlineVisible]);
+
+  useEffect(
+    () => () => {
+      if (outlineTimerRef.current !== null) {
+        window.clearTimeout(outlineTimerRef.current);
+        outlineTimerRef.current = null;
+      }
+      setOutlinePanelVisible(false);
+    },
+    [],
+  );
+
+  // A reloaded buffer (external hot reload, "reload from disk", restored crash
+  // draft) replaces the editor content: drop any deferred edits captured before
+  // the swap and recompute the outline from the restored state immediately.
+  useEffect(() => {
+    const key = outlineActiveKey;
+    const prev = outlineReloadRef.current;
+    if (key && prev && prev.key === key && prev.version !== outlineReloadVersion) {
+      discardPendingContent(key);
+      liveContentByKeyRef.current.delete(key);
+      if (outlineTimerRef.current !== null) {
+        window.clearTimeout(outlineTimerRef.current);
+        outlineTimerRef.current = null;
+      }
+      if (outlineVisibleRef.current) {
+        applyOutline(outlineContent, outlineExtension, key);
+      }
+    }
+    outlineReloadRef.current = key ? { key, version: outlineReloadVersion } : null;
+  }, [
+    outlineActiveKey,
+    outlineReloadVersion,
+    outlineContent,
+    outlineExtension,
+    applyOutline,
+    discardPendingContent,
+  ]);
+
+  /**
+   * Strong-flush wrapper for every explicit/guard persist: flush deferred
+   * editor markdown for the tab and persist the tab's latest content rather
+   * than a possibly stale session snapshot captured before the flush.
+   */
+  const persistPathSession = useCallback(
+    (
+      target: DocumentSession,
+      options?: { forceOverwrite?: boolean },
+    ): Promise<SaveOutcome> => {
+      flushPendingContent(target.key);
+      const latestTab = tabsRef.current.find((t) => t.key === target.key);
+      const merged = latestTab
+        ? {
+            ...latestTab,
+            ...target,
+            content: latestTab.content,
+            isDirty: latestTab.isDirty || target.isDirty,
+          }
+        : target;
+      return persistPathSessionCore(merged, options);
+    },
+    [flushPendingContent, persistPathSessionCore, tabsRef],
+  );
+
+  /**
+   * Live session for export/copy paths: flush deferred editor markdown and
+   * resolve the active tab from `tabsRef`, so a read right after typing
+   * includes the latest characters instead of a stale render snapshot.
+   */
+  const getActiveSessionLive = useCallback(
+    (): DocumentSession | null =>
+      resolveActiveSessionLive(flushPendingContent, activeKeyRef.current),
+    [flushPendingContent],
+  );
+
+  // Immediate refresh whenever the drawer opens, the active tab/extension
+  // changes or a reload happens; also keeps state-synced content in step.
+  useEffect(() => {
+    if (!outlineVisible) return;
+    if (outlineTimerRef.current !== null) {
+      window.clearTimeout(outlineTimerRef.current);
+      outlineTimerRef.current = null;
+    }
+    // Pull any deferred editor markdown into the pending map synchronously so a
+    // just-opened drawer or switched tab never waits for the state-sync timer.
+    flushPendingEditors();
+    if (outlineTimerRef.current !== null) {
+      window.clearTimeout(outlineTimerRef.current);
+      outlineTimerRef.current = null;
+    }
+    const key = outlineActiveKey;
+    if (!key) {
+      applyOutline(undefined, outlineExtension, null);
+      return;
+    }
+    const entry = liveContentByKeyRef.current.get(key);
+    if (entry && entry.reloadVersion !== outlineReloadVersion) {
+      liveContentByKeyRef.current.delete(key);
+    }
+    const validEntry =
+      entry && entry.reloadVersion === outlineReloadVersion ? entry : undefined;
+    if (validEntry && validEntry.content === outlineContent) {
+      liveContentByKeyRef.current.delete(key);
+      applyOutline(outlineContent, outlineExtension, key);
+      return;
+    }
+    applyOutline(
+      validEntry ? validEntry.content : outlineContent,
+      outlineExtension,
+      key,
+    );
+  }, [
+    outlineVisible,
+    outlineActiveKey,
+    outlineExtension,
+    outlineReloadVersion,
+    outlineContent,
+    applyOutline,
+    flushPendingEditors,
+  ]);
 
   const saveAsSession = useCallback(
     async (target: DocumentSession): Promise<DocumentSession | null> => {
-      const suggested = target.path
-        ? baseNameOf(target.path)
-        : target.fileName;
-      const defaultPath = folder
-        ? joinFolderPath(folder.path, suggested)
+      const originalKey = target.key;
+      // Strong flush boundary: Save As must write the latest editor markdown.
+      flushPendingContent(originalKey);
+      let latest =
+        tabsRef.current.find((t) => t.key === originalKey) ?? target;
+      // Read the folder through its ref so memoized children holding an older
+      // close-guard callback still resolve the current folder.
+      const folderNow = folderRef.current;
+      const suggested = latest.path
+        ? baseNameOf(latest.path)
+        : latest.fileName;
+      const defaultPath = folderNow
+        ? joinFolderPath(folderNow.path, suggested)
         : suggested;
       let picked: AuthorizedPath | null = null;
       try {
@@ -607,6 +888,8 @@ export function useNotevaApp() {
         return null;
       }
       if (!picked) return null;
+      flushPendingContent(originalKey);
+      latest = tabsRef.current.find((t) => t.key === originalKey) ?? latest;
 
       // The Rust save dialog already appended `.md` when the name had no
       // extension and granted exactly the chosen target.
@@ -614,9 +897,9 @@ export function useNotevaApp() {
       try {
         const saved = await ipc.saveDocument({
           path: authorized.path,
-          content: target.content,
-          eol: target.eol,
-          encoding: target.encoding,
+          content: latest.content,
+          eol: latest.eol,
+          encoding: latest.encoding,
         });
         recordDiskFingerprint(authorized.path, {
           exists: true,
@@ -625,7 +908,7 @@ export function useNotevaApp() {
         });
         const extension = extensionOf(authorized.path);
         const updated: DocumentSession = {
-          ...target,
+          ...latest,
           key: authorized.path,
           path: authorized.path,
           fileName: authorized.name || baseNameOf(authorized.path),
@@ -638,17 +921,19 @@ export function useNotevaApp() {
           lastSavedAt: Date.now(),
           errorMessage: undefined,
         };
-        setTabs((prev) => prev.map((t) => (t.key === target.key ? updated : t)));
+        setTabs((prev) =>
+          prev.map((t) => (t.key === originalKey ? updated : t)),
+        );
         applyPaneLayout((layout) =>
           replaceKeyInLayout(layout, (key) =>
-            key === target.key ? updated.key : key,
+            key === originalKey ? updated.key : key,
           ),
         );
-        migrateScrollPositions(target.key, updated.key);
+        migrateScrollPositions(originalKey, updated.key);
         setCrashDrafts((prev) => prev.filter((d) => d.path !== updated.path));
         void refreshRecents();
-        if (folder && pathIsUnder(authorized.path, folder.path)) {
-          void refreshFolder(folder.path);
+        if (folderNow && pathIsUnder(authorized.path, folderNow.path)) {
+          void refreshFolder(folderNow.path);
         }
         showToast(`已保存为 ${updated.fileName}`);
         return updated;
@@ -659,12 +944,14 @@ export function useNotevaApp() {
     },
     [
       applyPaneLayout,
-      folder,
+      flushPendingContent,
+      folderRef,
       migrateScrollPositions,
       recordDiskFingerprint,
       refreshFolder,
       refreshRecents,
       showToast,
+      tabsRef,
     ],
   );
 
@@ -698,6 +985,8 @@ export function useNotevaApp() {
       },
     ) => {
       const activate = opts?.activate !== false;
+      // Switching to another tab/pane is a flush boundary for the active editor.
+      flushPendingContent();
       const normalized = normalizePath(rawPath);
       const targetPane: PaneId = opts?.split
         ? "right"
@@ -800,6 +1089,7 @@ export function useNotevaApp() {
     [
       applyPaneLayout,
       flushActiveSave,
+      flushPendingContent,
       openFolderPath,
       recordDiskFingerprint,
       refreshRecents,
@@ -958,11 +1248,12 @@ export function useNotevaApp() {
 
   const cycleTab = useCallback(
     (delta: number) => {
+      flushPendingContent();
       const layout = paneLayoutRef.current;
       const next = cyclePaneTab(layout, layout.activePane, delta);
       if (next !== layout) applyPaneLayout(() => next);
     },
-    [applyPaneLayout],
+    [applyPaneLayout, flushPendingContent],
   );
 
   const reopenClosedTab = useCallback(() => {
@@ -980,6 +1271,7 @@ export function useNotevaApp() {
       void openPathRef.current(snapshot.path);
       return;
     }
+    flushPendingContent();
     setTabs((prev) =>
       prev.some((t) => t.key === snapshot.key) ? prev : [...prev, snapshot],
     );
@@ -987,9 +1279,10 @@ export function useNotevaApp() {
       addTabToPane(layout, layout.activePane, snapshot.key),
     );
     setMarkdownSourceMode(false);
-  }, [applyPaneLayout, showToast]);
+  }, [applyPaneLayout, flushPendingContent, showToast]);
 
   const handleNewUntitled = useCallback(() => {
+    flushPendingContent();
     const seq = untitledSeqRef.current + 1;
     untitledSeqRef.current = seq;
     const session = createUntitledSession(seq);
@@ -998,7 +1291,7 @@ export function useNotevaApp() {
       addTabToPane(layout, layout.activePane, session.key),
     );
     setMarkdownSourceMode(false);
-  }, [applyPaneLayout]);
+  }, [applyPaneLayout, flushPendingContent]);
 
   const handleOpenFileDialog = useCallback(async () => {
     try {
@@ -1300,7 +1593,9 @@ export function useNotevaApp() {
           // session yet, so persisting now would overwrite the saved session
           // with an empty one. Nothing has been edited, so closing is safe.
           if (!sessionReadyRef.current) return;
-          const prepared = await prepareWindowClose(tabsRef.current, {
+          // Strong flush before the close guard inspects dirty state/content.
+          const latestTabs = flushPendingContent();
+          const prepared = await prepareWindowClose(latestTabs, {
             persist: (tab) => persistPathSession(tab),
             forceOverwrite: (tab) =>
               persistPathSession(tab, { forceOverwrite: true }),
@@ -1328,10 +1623,23 @@ export function useNotevaApp() {
     };
   }, [
     clearTabTimers,
+    flushPendingContent,
     persistPathSession,
     persistSessionNow,
     saveAsSession,
   ]);
+
+  // Switching between rich and source view remounts the editor: flush first so
+  // the incoming editor mounts with the latest markdown.
+  const setMarkdownSourceModeWithFlush = useCallback<
+    Dispatch<SetStateAction<boolean>>
+  >(
+    (action) => {
+      flushPendingContent();
+      setMarkdownSourceMode(action);
+    },
+    [flushPendingContent],
+  );
 
   useGlobalShortcuts({
     setParagraphFocus,
@@ -1356,7 +1664,7 @@ export function useNotevaApp() {
     activeKeyRef,
     cycleTab,
     reopenClosedTab,
-    setMarkdownSourceMode,
+    setMarkdownSourceMode: setMarkdownSourceModeWithFlush,
     readingMode,
     setReadingMode,
   });
@@ -1370,11 +1678,14 @@ export function useNotevaApp() {
    */
   const performCloseTabs = async (paneId: PaneId, keys: string[]) => {
     if (keys.length === 0) return;
+    // Strong flush boundary: closing a tab must guard/save its latest edit.
+    flushPendingContent();
     let layout = paneLayoutRef.current;
     const removedKeys = new Set<string>();
     const closedList: DocumentSession[] = [];
     for (const key of keys) {
       if (!layout[paneId].keys.includes(key)) continue;
+      flushPendingContent(key);
       const session = tabsRef.current.find((t) => t.key === key);
       if (session?.pinned) continue;
       const nextLayout = removeKeyFromPane(layout, paneId, key);
@@ -1442,10 +1753,13 @@ export function useNotevaApp() {
   };
 
   const handleSelectPaneTab = (paneId: PaneId, key: string) => {
+    // Tab switch is a strong flush boundary for deferred editor markdown.
+    flushPendingContent();
     applyPaneLayout((layout) => selectPaneTab(layout, paneId, key));
   };
 
   const handleOpenInSplit = (key: string) => {
+    flushPendingContent();
     applyPaneLayout((layout) => openInSplit(layout, key));
   };
 
@@ -1527,15 +1841,14 @@ export function useNotevaApp() {
     }
   };
 
-  const handleOutlineClick = (item: OutlineItem) => {
-    if (!activeSession) return;
-    if (activeSession.editorKind === "md" && !markdownSourceMode) {
+  const handleOutlineClick = useCallback((item: OutlineItem) => {
+    const current = activeSessionRef.current;
+    if (!current) return;
+    if (current.editorKind === "md" && !markdownSourceModeRef.current) {
       // Duplicate labels ("## Notes") are common; the n-th outline item with a
       // label must jump to the n-th heading with that label, not always the first.
-      const occurrence = outlineOccurrence(
-        outlineItems,
-        outlineItems.indexOf(item),
-      );
+      const items = outlineItemsRef.current;
+      const occurrence = outlineOccurrence(items, items.indexOf(item));
       setJumpToHeadingText({
         text: item.label,
         occurrence,
@@ -1544,17 +1857,21 @@ export function useNotevaApp() {
     } else if (item.line) {
       setJumpToLine({ line: item.line, seq: Date.now() });
     }
-  };
+  }, []);
 
   const handleEncodingChange = async (nextEncoding: FileEncoding) => {
-    const current = activeSessionRef.current;
-    if (!current) return;
+    const raw = activeSessionRef.current;
+    if (!raw) return;
+    // Changing encoding persists the buffer: flush deferred edits first so the
+    // saved file includes the latest characters.
+    flushPendingContent(raw.key);
+    const current = tabsRef.current.find((t) => t.key === raw.key) ?? raw;
     const updated: DocumentSession = {
       ...current,
       encoding: nextEncoding,
       isDirty: true,
     };
-    updateTab(current.key, () => updated);
+    updateTab(current.key, (t) => ({ ...t, ...updated }));
     if (updated.path) {
       const result = await persistPathSession(updated, { forceOverwrite: true });
       if (result.status !== "saved") {
@@ -1568,14 +1885,16 @@ export function useNotevaApp() {
   };
 
   const handleEolChange = async (nextEol: FileEol) => {
-    const current = activeSessionRef.current;
-    if (!current) return;
+    const raw = activeSessionRef.current;
+    if (!raw) return;
+    flushPendingContent(raw.key);
+    const current = tabsRef.current.find((t) => t.key === raw.key) ?? raw;
     const updated: DocumentSession = {
       ...current,
       eol: nextEol,
       isDirty: true,
     };
-    updateTab(current.key, () => updated);
+    updateTab(current.key, (t) => ({ ...t, ...updated }));
     if (updated.path) {
       const result = await persistPathSession(updated, { forceOverwrite: true });
       if (result.status !== "saved") {
@@ -1950,6 +2269,7 @@ export function useNotevaApp() {
     migrateScrollPositions,
     recordDiskFingerprint,
     persistPathSession,
+    getActiveSessionLive,
     clearSaveTimer,
     clearTabTimers,
     flushActiveSave,
@@ -2002,7 +2322,7 @@ export function useNotevaApp() {
     paneLayout,
     setPaneLayout,
     markdownSourceMode,
-    setMarkdownSourceMode,
+    setMarkdownSourceMode: setMarkdownSourceModeWithFlush,
     crashDrafts,
     setCrashDrafts,
     searchModal,

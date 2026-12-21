@@ -7,6 +7,11 @@ import {
   extractFrontmatter,
 } from "../core/frontmatter";
 import { tiptapJsonToMarkdown } from "../core/markdownCodec";
+import {
+  isOutlinePanelVisible,
+  OUTLINE_PANEL_EVENT,
+} from "../core/outline";
+import { FLUSH_EDITORS_EVENT } from "../hooks/useAutoSave";
 import { starterFrontmatter } from "../core/frontmatterProps";
 import { tagAtTextOffset } from "../core/tags";
 import { pushToast } from "../core/toastStore";
@@ -39,6 +44,16 @@ import { BlockHandleOverlay } from "./markdown/BlockHandleOverlay";
 import { ImageOverlay } from "./markdown/ImageOverlay";
 import type { BlockAnchor, BlockDropLine } from "./markdown/types";
 import { WORKSPACE_NOTES_CHANGED_EVENT } from "./extensions/NoteEmbed";
+
+/**
+ * Trailing debounce for serializing editor JSON to markdown. A typing burst or
+ * structural edit sequence resets this timer, so no full-document serialize
+ * runs per transaction; save/blur/tab-switch/close boundaries flush it
+ * synchronously through `FLUSH_EDITORS_EVENT`.
+ */
+const EMIT_DEBOUNCE_MS = 120;
+/** Shorter trailing delay while the outline drawer is visible (<=250 ms budget). */
+const EMIT_DEBOUNCE_OUTLINE_OPEN_MS = 60;
 
 export {
   MarkdownImage,
@@ -166,6 +181,8 @@ export function MarkdownEditor({
    * change back into ProseMirror.
    */
   const lastEmittedRef = useRef<string>(initialContent);
+  const emitTimerRef = useRef<number | null>(null);
+  const emitDirtyRef = useRef(false);
   const editorRef = useRef<ReturnType<typeof useEditor>>(null);
   const onOpenTagRef = useRef(onOpenTag);
   onOpenTagRef.current = onOpenTag;
@@ -265,7 +282,16 @@ export function MarkdownEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [docKey]);
 
-  const emitMarkdown = (instance: EditorInstance) => {
+  const cancelEmitTimer = () => {
+    if (emitTimerRef.current !== null) {
+      window.clearTimeout(emitTimerRef.current);
+      emitTimerRef.current = null;
+    }
+  };
+
+  const emitMarkdownNow = (instance: EditorInstance) => {
+    cancelEmitTimer();
+    emitDirtyRef.current = false;
     const bodyMd = tiptapJsonToMarkdown(instance.getJSON());
     const markdown = combineFrontmatter(frontmatterRef.current, bodyMd);
     lastEmittedRef.current = markdown;
@@ -283,6 +309,9 @@ export function MarkdownEditor({
     }
     setFrontmatter(next);
     frontmatterRef.current = next;
+    // This path serializes immediately, superseding any deferred body emit.
+    cancelEmitTimer();
+    emitDirtyRef.current = false;
     const bodyMd = tiptapJsonToMarkdown(instance.getJSON());
     const markdown =
       next === null ? bodyMd : combineFrontmatter(next, bodyMd);
@@ -322,16 +351,40 @@ export function MarkdownEditor({
   };
 
   /**
-   * Defer propagating content to React until ProseMirror finishes its update cycle.
-   * Calling setState synchronously from onUpdate makes React flush inside a lifecycle
-   * (the `flushSync was called from inside a lifecycle method` warning) and can drop
-   * keystrokes such as Enter on slower machines.
+   * Defer propagating content to React until ProseMirror finishes its update
+   * cycle (calling setState synchronously from onUpdate makes React flush inside
+   * a lifecycle and can drop keystrokes on slower machines), and then coalesce
+   * the full-document markdown serialize behind a trailing debounce.
    */
-  const emitRef = useRef(emitMarkdown);
-  emitRef.current = emitMarkdown;
+  const emitNowRef = useRef(emitMarkdownNow);
+  emitNowRef.current = emitMarkdownNow;
+  const scheduleEmit = (instance: EditorInstance) => {
+    if (instance.isDestroyed) return;
+    emitDirtyRef.current = true;
+    cancelEmitTimer();
+    const delay = isOutlinePanelVisible()
+      ? EMIT_DEBOUNCE_OUTLINE_OPEN_MS
+      : EMIT_DEBOUNCE_MS;
+    emitTimerRef.current = window.setTimeout(() => {
+      emitTimerRef.current = null;
+      // Composition updates are emitted on compositionend instead of mid-IME.
+      if (isComposingRef.current) return;
+      if (!emitDirtyRef.current) return;
+      const current = editorRef.current;
+      if (!current || current.isDestroyed) return;
+      emitNowRef.current(current);
+    }, delay);
+  };
+  const emitRef = useRef(scheduleEmit);
+  emitRef.current = scheduleEmit;
+
+  /** Strong flush: emit deferred markdown now (save/blur/close/unmount/IME end). */
   const flushPendingEmit = () => {
+    cancelEmitTimer();
+    if (!emitDirtyRef.current) return;
     const instance = editorRef.current;
-    if (instance) emitRef.current(instance);
+    if (!instance || instance.isDestroyed) return;
+    emitNowRef.current(instance);
   };
 
   /**
@@ -479,32 +532,54 @@ export function MarkdownEditor({
 
   useEffect(() => {
     if (!editor) return;
-    const report = () => {
+    const reportSelectionText = () => {
       const { from, to } = editor.state.selection;
       const text =
         from === to
           ? ""
           : editor.state.doc.textBetween(from, to, "\n", " ");
       onSelectionTextChangeRef.current?.(text);
+    };
 
-      // Outline scroll-spy: count headings before the caret.
+    // Outline closed: never traverse the document for the active heading.
+    const reportActiveHeading = () => {
+      const current = editorRef.current;
+      if (!current || current.isDestroyed) return;
+      if (!isOutlinePanelVisible()) return;
+      const { from } = current.state.selection;
       let headings = 0;
-      editor.state.doc.descendants((node, pos) => {
-        if (node.type.name === "heading" && pos < from) headings += 1;
-        return true;
+      current.state.doc.nodesBetween(0, from, (node) => {
+        if (node.type.name === "heading") headings += 1;
       });
       onActiveHeadingChangeRef.current?.(headings - 1);
+    };
+
+    let selectionFrame = 0;
+    const scheduleSelectionHeading = () => {
+      if (!isOutlinePanelVisible() || selectionFrame) return;
+      selectionFrame = window.requestAnimationFrame(() => {
+        selectionFrame = 0;
+        reportActiveHeading();
+      });
+    };
+
+    const report = () => {
+      reportSelectionText();
+      if (!isOutlinePanelVisible()) return;
+      // Outline open: coalesce heading lookups to one per animation frame.
+      scheduleSelectionHeading();
     };
     editor.on("selectionUpdate", report);
 
     // Wheel/trackpad reading without moving the caret: highlight the heading
-    // at the top of the viewport.
+    // at the top of the viewport. Only tracked while the outline is visible.
     const wrap = scrollWrapRef.current;
-    let frame = 0;
+    let scrollFrame = 0;
     const onScroll = () => {
-      if (frame) return;
-      frame = window.requestAnimationFrame(() => {
-        frame = 0;
+      if (!isOutlinePanelVisible() || scrollFrame) return;
+      scrollFrame = window.requestAnimationFrame(() => {
+        scrollFrame = 0;
+        if (!isOutlinePanelVisible()) return;
         const current = editorRef.current;
         const container = scrollWrapRef.current;
         if (!current || !container) return;
@@ -523,11 +598,58 @@ export function MarkdownEditor({
     };
     wrap?.addEventListener("scroll", onScroll, { passive: true });
 
+    const onOutlineVisibility = () => {
+      if (!isOutlinePanelVisible()) {
+        if (selectionFrame) {
+          window.cancelAnimationFrame(selectionFrame);
+          selectionFrame = 0;
+        }
+        if (scrollFrame) {
+          window.cancelAnimationFrame(scrollFrame);
+          scrollFrame = 0;
+        }
+        return;
+      }
+      scheduleSelectionHeading();
+    };
+    window.addEventListener(OUTLINE_PANEL_EVENT, onOutlineVisibility);
+    scheduleSelectionHeading();
+
     return () => {
       editor.off("selectionUpdate", report);
       wrap?.removeEventListener("scroll", onScroll);
-      if (frame) window.cancelAnimationFrame(frame);
+      window.removeEventListener(OUTLINE_PANEL_EVENT, onOutlineVisibility);
+      if (selectionFrame) window.cancelAnimationFrame(selectionFrame);
+      if (scrollFrame) window.cancelAnimationFrame(scrollFrame);
     };
+  }, [editor]);
+
+  // Strong flush boundaries for the deferred markdown emit: editor/window blur,
+  // explicit save/close events from App, compositionend (via the config's
+  // flushPendingEmit) and unmount.
+  useEffect(() => {
+    if (!editor) return;
+    const markDirty = () => {
+      emitDirtyRef.current = true;
+    };
+    const flush = () => {
+      flushPendingEmit();
+    };
+    editor.on("update", markDirty);
+    window.addEventListener("blur", flush);
+    window.addEventListener(FLUSH_EDITORS_EVENT, flush);
+    const dom = editor.view?.dom;
+    dom?.addEventListener("blur", flush);
+    return () => {
+      editor.off("update", markDirty);
+      window.removeEventListener("blur", flush);
+      window.removeEventListener(FLUSH_EDITORS_EVENT, flush);
+      dom?.removeEventListener("blur", flush);
+      // The editor instance is still valid here (TipTap defers destroy by a
+      // timer), so flush any parked edit before teardown.
+      flushPendingEmit();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor]);
 
   const { filteredCommands, tableSizeHint, runSlashCommand } = useSlashCommands(

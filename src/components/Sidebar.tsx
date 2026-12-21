@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -126,7 +133,7 @@ function filterTree(nodes: FileNode[], keyword: string): FileNode[] {
   return result;
 }
 
-export function Sidebar({
+function SidebarComponent({
   folder,
   tree,
   recentFiles,
@@ -836,3 +843,21 @@ export function Sidebar({
     </aside>
   );
 }
+
+/**
+ * App builds inline callback props every render; data props alone decide
+ * whether the sidebar tree needs to update (the handlers close over refs).
+ */
+function areSidebarPropsEqual(prev: SidebarProps, next: SidebarProps): boolean {
+  return (
+    prev.folder === next.folder &&
+    prev.tree === next.tree &&
+    prev.recentFiles === next.recentFiles &&
+    prev.activePath === next.activePath &&
+    prev.loading === next.loading &&
+    prev.width === next.width &&
+    prev.pinnedPaths === next.pinnedPaths
+  );
+}
+
+export const Sidebar = memo(SidebarComponent, areSidebarPropsEqual);

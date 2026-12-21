@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlignCenter,
   ArrowLeftRight,
@@ -18,7 +18,7 @@ import {
   Save,
   Type,
 } from "lucide-react";
-import { countWords } from "../core/wordCount";
+import { countWords, type WordCountStats } from "../core/wordCount";
 import { htmlPreviewState } from "../core/staticHtmlSafety";
 import type {
   DocumentSession,
@@ -90,6 +90,9 @@ const ENCODING_LABELS: Record<FileEncoding, string> = {
 
 const ENCODING_ORDER: FileEncoding[] = ["utf-8", "utf-8-bom", "gb18030"];
 
+/** Trailing debounce for word/selection counts while typing or selecting. */
+const WORD_COUNT_DEBOUNCE_MS = 160;
+
 function formatSaveStatus(session: DocumentSession): string {
   if (!session.path && session.saveState === "clean") return "未保存";
   switch (session.saveState) {
@@ -154,16 +157,61 @@ export function StatusBar({
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
-  // Recompute only when the text changes, not on every save-state update.
+  // Counts are derived asynchronously: a tab switch refreshes them before
+  // paint, while typing/selection changes coalesce behind a short debounce so
+  // long documents never recount on every keystroke.
+  const sessionKey = session?.key ?? null;
   const sessionContent = session?.content;
-  const stats = useMemo(
-    () => countWords(sessionContent ?? ""),
-    [sessionContent],
+  const contentText = sessionContent ?? "";
+  const [stats, setStats] = useState<WordCountStats>(() =>
+    countWords(contentText),
   );
-  const selectedCount = useMemo(
-    () => (selectedText ? countWords(selectedText).words : 0),
-    [selectedText],
+  const wordStatsAppliedRef = useRef<{ key: string | null; content: string }>({
+    key: sessionKey,
+    content: contentText,
+  });
+  const [selectedCount, setSelectedCount] = useState(() =>
+    selectedText ? countWords(selectedText).words : 0,
   );
+  const selectedCountAppliedRef = useRef<{ key: string | null; text: string }>({
+    key: sessionKey,
+    text: selectedText ?? "",
+  });
+
+  useLayoutEffect(() => {
+    const applied = wordStatsAppliedRef.current;
+    if (applied.key === sessionKey && applied.content === contentText) return;
+    if (applied.key !== sessionKey) {
+      // Tab switch: refresh immediately (before paint).
+      wordStatsAppliedRef.current = { key: sessionKey, content: contentText };
+      setStats(countWords(contentText));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      wordStatsAppliedRef.current = { key: sessionKey, content: contentText };
+      setStats(countWords(contentText));
+    }, WORD_COUNT_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [sessionKey, contentText]);
+
+  useLayoutEffect(() => {
+    const text = selectedText ?? "";
+    const applied = selectedCountAppliedRef.current;
+    if (applied.key !== sessionKey) {
+      // App clears the selection on tab switch; never show the previous
+      // document's selection count for the newly active tab.
+      selectedCountAppliedRef.current = { key: sessionKey, text: "" };
+      setSelectedCount(0);
+      return;
+    }
+    if (applied.text === text) return;
+    const timer = window.setTimeout(() => {
+      selectedCountAppliedRef.current = { key: sessionKey, text };
+      setSelectedCount(text ? countWords(text).words : 0);
+    }, WORD_COUNT_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [sessionKey, selectedText]);
+
   const countLabel =
     selectedCount > 0
       ? `已选 ${selectedCount} 字 · 共 ${stats.words} 字`
@@ -198,10 +246,18 @@ export function StatusBar({
     action();
   };
 
-  const isHtmlFile =
-    session?.editorKind === "code" &&
-    !session.isLargeFile &&
-    htmlPreviewState(session.extension, session.content) !== "none";
+  const isHtmlFile = useMemo(
+    () =>
+      session?.editorKind === "code" &&
+      !session.isLargeFile &&
+      htmlPreviewState(session.extension, session.content) !== "none",
+    [
+      session?.editorKind,
+      session?.isLargeFile,
+      session?.extension,
+      session?.content,
+    ],
+  );
 
   return (
     <footer className="status-bar">

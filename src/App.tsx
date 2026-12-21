@@ -118,6 +118,7 @@ export function App() {
     activeKey,
     splitOpen,
     activeSession,
+    getActiveSessionLive,
     leftTabs,
     workspaceNotes,
     activeSessionRef,
@@ -468,10 +469,11 @@ export function App() {
     );
 
   const runExportHtml = () => {
-    if (!activeSession) return;
+    const session = getActiveSessionLive();
+    if (!session) return;
     void import("./core/exportUtils")
       .then(async ({ exportStandaloneHtml }) => {
-        const result = await exportStandaloneHtml(activeSession, (docPath, relPath) =>
+        const result = await exportStandaloneHtml(session, (docPath, relPath) =>
           ipc.readImageDataUrl(docPath, relPath),
         );
         if (result === "saved") showToast("已导出 HTML");
@@ -480,9 +482,10 @@ export function App() {
   };
 
   const runCopyRichText = () => {
-    if (!activeSession) return;
+    const session = getActiveSessionLive();
+    if (!session) return;
     void import("./core/exportUtils")
-      .then(({ copyAsRichText }) => copyAsRichText(activeSession))
+      .then(({ copyAsRichText }) => copyAsRichText(session))
       .then(() => showToast("已复制为富文本"))
       .catch(() => showToast("复制失败，请重试"));
   };

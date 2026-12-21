@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { ListTree, X } from "lucide-react";
 import type { OutlineItem } from "../types/document";
 
@@ -12,7 +12,7 @@ interface OutlinePanelProps {
   onClose?: () => void;
 }
 
-export function OutlinePanel({
+function OutlinePanelComponent({
   fileType,
   items,
   activeIndex = -1,
@@ -94,3 +94,6 @@ export function OutlinePanel({
     </div>
   );
 }
+
+/** Memoized so caret/selection churn does not re-render a long outline list. */
+export const OutlinePanel = memo(OutlinePanelComponent);

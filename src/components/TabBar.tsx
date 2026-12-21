@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -70,7 +71,7 @@ interface ContextMenuState {
  * pane, horizontal wheel scrolling that keeps the active tab in view, and a
  * portal context menu (fixed-position, never moves DOM inside React's tree).
  */
-export function TabBar({
+function TabBarComponent({
   tabs,
   activeKey,
   pane = "left",
@@ -443,3 +444,38 @@ export function TabBar({
     </>
   );
 }
+
+function sameTabDisplay(a: DocumentSession, b: DocumentSession): boolean {
+  return (
+    a.key === b.key &&
+    a.fileName === b.fileName &&
+    a.isDirty === b.isDirty &&
+    a.pinned === b.pinned &&
+    a.path === b.path &&
+    a.editorKind === b.editorKind
+  );
+}
+
+/**
+ * Content-only tab state updates (deferred markdown sync, save metadata) do
+ * not change what the strip displays; skip re-rendering in that case.
+ */
+function areTabBarPropsEqual(prev: TabBarProps, next: TabBarProps): boolean {
+  if (
+    prev.activeKey !== next.activeKey ||
+    prev.pane !== next.pane ||
+    prev.forceStrip !== next.forceStrip
+  ) {
+    return false;
+  }
+  const a = prev.tabs;
+  const b = next.tabs;
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!sameTabDisplay(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+export const TabBar = memo(TabBarComponent, areTabBarPropsEqual);
