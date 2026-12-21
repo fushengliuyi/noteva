@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { TextSelection } from "@tiptap/pm/state";
+import { Paintbrush } from "lucide-react";
 import {
   combineFrontmatter,
   extractFrontmatter,
@@ -258,6 +259,12 @@ export function MarkdownEditor({
   const bubble = useSelectionBubble(editorRef);
   useJumpToMatch(editorRef, lastEmittedRef, jumpToLine, find.findUiRef);
 
+  // Switching documents leaves the format painter and drops the copied format.
+  useEffect(() => {
+    bubble.resetFormatPainter();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [docKey]);
+
   const emitMarkdown = (instance: EditorInstance) => {
     const bodyMd = tiptapJsonToMarkdown(instance.getJSON());
     const markdown = combineFrontmatter(frontmatterRef.current, bodyMd);
@@ -456,6 +463,8 @@ export function MarkdownEditor({
   }, [readingMode]);
 
   useEffect(() => {
+    // Read-only and reading mode never keep the format painter armed.
+    if (readOnly || readingMode) bubble.exitFormatPainter();
     if (!editor) return;
     const editable = !readOnly && !readingMode;
     if (editor.isEditable !== editable) editor.setEditable(editable);
@@ -636,6 +645,8 @@ export function MarkdownEditor({
         readOnly ? " is-readonly" : ""
       }${readingMode ? " is-reading" : ""}${
         immersiveFocus ? " is-immersive" : ""
+      }${bubble.painterMode !== "off" ? " is-format-painting" : ""}${
+        bubble.painterMode === "locked" ? " is-format-painter-locked" : ""
       }`}
       onMouseMove={block.handleBlockMouseMove}
       onMouseLeave={block.handleScrollMouseLeave}
@@ -742,7 +753,16 @@ export function MarkdownEditor({
         openLinkPopover={bubble.openLinkPopover}
         applyBubbleBlock={applyBubbleBlock}
         clearFormatting={clearFormatting}
+        painterMode={bubble.painterMode}
+        onPainterClick={bubble.handlePainterClick}
       />
+      )}
+
+      {!readingMode && !isReadOnly && bubble.painterMode === "locked" && (
+        <div className="format-painter-indicator" role="status">
+          <Paintbrush size={12} />
+          格式刷常驻 · Esc 退出
+        </div>
       )}
 
       {!readingMode && (

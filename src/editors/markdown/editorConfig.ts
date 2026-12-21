@@ -10,6 +10,7 @@ import Highlight from "@tiptap/extension-highlight";
 import Table from "@tiptap/extension-table";
 import TableRow from "@tiptap/extension-table-row";
 import { shouldExitTrailingCodeBlock } from "../../core/editorKeys";
+import { formatShortcutAction } from "../../core/formatPainter";
 import { isRelativeMarkdownLink } from "../../core/paths";
 import { looksLikeMarkdown } from "../../core/markdownPaste";
 import { normalizeClipboardHtml } from "../../core/clipboardHtml";
@@ -80,7 +81,12 @@ export interface EditorConfigContext {
   find: Pick<FindReplaceApi, "findUiRef" | "openFind" | "refreshFind">;
   bubble: Pick<
     SelectionBubbleApi,
-    "linkInputOpenRef" | "setLinkInputOpen" | "setBubbleState" | "openLinkPopover"
+    | "linkInputOpenRef"
+    | "setLinkInputOpen"
+    | "setBubbleState"
+    | "openLinkPopover"
+    | "copyFormatFromSelection"
+    | "applyCopiedFormat"
   >;
   image: {
     syncImageBar: (instance: EditorInstance) => void;
@@ -402,11 +408,32 @@ export function buildEditorConfig(
         // Any real keystroke means the pointer is no longer choosing a block.
         setBlockHandle(null);
 
+        // Format painter keyboard path: Ctrl+Alt+Shift+C/V (Windows/Linux) or
+        // ⌃⌘⇧C/V (macOS). Handled before the plain-paste flag and before the
+        // `!event.altKey` writing shortcuts so it is never mistaken for
+        // Ctrl/Cmd+Shift+V plain-text paste.
+        const formatAction = formatShortcutAction(event);
+        if (formatAction) {
+          if (readOnly || readingModeRef.current) return false;
+          event.preventDefault();
+          if (formatAction === "copy") {
+            bubble.copyFormatFromSelection();
+          } else {
+            bubble.applyCopiedFormat();
+          }
+          return true;
+        }
+
         // Ctrl/Cmd+Shift+V is the explicit plain-text paste escape hatch: flag
         // it so the paste handler inserts the clipboard verbatim even when it
         // looks like Markdown. Any other shortcut path clears the flag first.
         if (event.ctrlKey || event.metaKey) {
-          if (event.shiftKey && event.key.toLowerCase() === "v") {
+          if (
+            event.shiftKey &&
+            !event.altKey &&
+            !(event.ctrlKey && event.metaKey) &&
+            event.key.toLowerCase() === "v"
+          ) {
             plainPasteRef.current = true;
             // A paste event should follow immediately; don't let a cancelled
             // paste poison the next ordinary Ctrl+V.

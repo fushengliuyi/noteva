@@ -51,6 +51,42 @@
   letter-spacing: 0.01em;
 }
 
+/* Format painter: armed button + persistent-mode ring. */
+.floating-toolbar button.painter-active,
+.floating-toolbar button.painter-active:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.floating-toolbar button.painter-locked {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+/* Armed format painter switches the editor caret to a paint cursor. */
+.md-editor-scroll.is-format-painting .noteva-prose {
+  cursor: copy;
+}
+
+/* Persistent (double-clicked) painter badge, visible even when the bubble is hidden. */
+.format-painter-indicator {
+  position: fixed;
+  left: 16px;
+  bottom: 40px;
+  z-index: 65;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+  pointer-events: none;
+  user-select: none;
+}
+
 .floating-toolbar-divider {
   width: 1px;
   height: 16px;

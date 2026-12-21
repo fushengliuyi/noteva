@@ -20,6 +20,8 @@ const SHORTCUTS = [
   { keys: "Ctrl / Cmd + Shift + Q", desc: "插入或切换引用块" },
   { keys: "Ctrl / Cmd + Shift + X", desc: "切换删除线" },
   { keys: "Ctrl / Cmd + Shift + H", desc: "切换文本高亮" },
+  { keys: "Ctrl / Cmd + Alt + Shift + C", desc: "复制所选文字格式（macOS 为 ⌃⌘⇧C；格式刷取格式）" },
+  { keys: "Ctrl / Cmd + Alt + Shift + V", desc: "把已复制的格式套用到当前选区（macOS 为 ⌃⌘⇧V）" },
   { keys: "Alt + ↑ / ↓", desc: "上移 / 下移当前块或列表项（可撤销）" },
   { keys: "Ctrl / Cmd + 点击链接", desc: "在标签页打开文档内的相对 .md 链接" },
   { keys: "Ctrl / Cmd + S", desc: "立即保存到磁盘（首次保存会询问位置）" },

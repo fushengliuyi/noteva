@@ -8,11 +8,13 @@ import {
   Italic,
   Link2,
   List,
+  Paintbrush,
   Quote,
   RemoveFormatting,
   Strikethrough,
 } from "lucide-react";
 import type { EditorInstance } from "./helpers";
+import type { FormatPainterMode } from "./useSelectionBubble";
 import type { BubbleState } from "./types";
 
 interface FloatingToolbarProps {
@@ -31,6 +33,8 @@ interface FloatingToolbarProps {
     kind: "paragraph" | "h1" | "h2" | "h3" | "bullet" | "task" | "quote",
   ) => void;
   clearFormatting: () => void;
+  painterMode: FormatPainterMode;
+  onPainterClick: (detail: number) => void;
 }
 
 export function FloatingToolbar({
@@ -47,6 +51,8 @@ export function FloatingToolbar({
   openLinkPopover,
   applyBubbleBlock,
   clearFormatting,
+  painterMode,
+  onPainterClick,
 }: FloatingToolbarProps) {
   return createPortal(
     bubbleState.visible && !readOnly ? (
@@ -198,6 +204,24 @@ export function FloatingToolbar({
               title="插入或编辑超链接"
             >
               <Link2 size={15} />
+            </button>
+            <button
+              type="button"
+              className={`painter-btn${
+                painterMode !== "off" ? " active painter-active" : ""
+              }${painterMode === "locked" ? " painter-locked" : ""}`}
+              aria-pressed={painterMode !== "off"}
+              aria-label="格式刷"
+              title={
+                painterMode === "locked"
+                  ? "格式刷已常驻：点击或按 Esc 退出"
+                  : painterMode === "once"
+                    ? "格式刷已就绪：选择目标文字套用一次"
+                    : "格式刷（单击用一次，双击常驻）"
+              }
+              onClick={(e) => onPainterClick(e.detail)}
+            >
+              <Paintbrush size={15} />
             </button>
             <span className="floating-toolbar-divider" />
             <button
