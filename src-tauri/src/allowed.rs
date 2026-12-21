@@ -1,6 +1,5 @@
 use std::collections::HashSet;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::AppError;
 
@@ -36,22 +35,26 @@ fn canonicalize_lenient(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    let mut parts: Vec<OsString> = Vec::new();
-    let mut current = path.to_path_buf();
-    while let Some(name) = current.file_name().map(|n| n.to_os_string()) {
-        parts.push(name);
-        match current.parent().map(|p| p.to_path_buf()) {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                if let Ok(canon_parent) = std::fs::canonicalize(&parent) {
-                    let mut out = canon_parent;
-                    for part in parts.iter().rev() {
-                        out.push(part);
+    let components: Vec<Component<'_>> = path.components().collect();
+    for end in (1..=components.len()).rev() {
+        let mut prefix = PathBuf::new();
+        for component in &components[..end] {
+            prefix.push(component.as_os_str());
+        }
+        if let Ok(canon_prefix) = std::fs::canonicalize(&prefix) {
+            let mut out = canon_prefix;
+            for component in &components[end..] {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        out.pop();
                     }
-                    return out;
+                    Component::Normal(name) => out.push(name),
+                    Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+                    Component::RootDir => out.push(component.as_os_str()),
                 }
-                current = parent;
             }
-            _ => break,
+            return out;
         }
     }
     path.to_path_buf()
@@ -203,30 +206,22 @@ impl AllowedPaths {
     }
 
     pub fn is_allowed(&self, path: &Path) -> bool {
-        if self.file_allowed(path) {
-            return true;
-        }
-        if let Some(parent) = path.parent() {
-            if self.folder_allows(parent) {
-                return true;
-            }
-        }
-        // The request may arrive in 8.3 short form while grants store the
-        // canonical long form (and a folder-scoped request names the folder
-        // itself, not one of its children). Expand the path and compare it —
-        // and its parent — against the grants. A missing path resolves
-        // against its nearest existing ancestor, so deleted files inside a
-        // granted folder still pass.
+        // Grants are canonical paths, so the request must be canonicalized
+        // first: a Junction/symlink under a granted folder may resolve
+        // outside it and must not ride on the raw parent's prefix. Missing
+        // targets resolve through their nearest existing ancestor, so a
+        // deleted or not-yet-created file inside the grant still passes.
         let canon = canonicalize_lenient(path);
         self.file_allowed(&canon) || self.folder_allows(&canon)
     }
 
     /// Ensure `path` may be read/written, returning its canonical path.
     pub fn ensure(&self, path: &Path) -> Result<PathBuf, AppError> {
-        if !self.is_allowed(path) {
+        let canon = canonicalize_lenient(path);
+        if !(self.file_allowed(&canon) || self.folder_allows(&canon)) {
             return Err(AppError::PathOutsideWorkspace(path.display().to_string()));
         }
-        Ok(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+        Ok(std::fs::canonicalize(&canon).unwrap_or(canon))
     }
 }
 
@@ -405,5 +400,130 @@ mod tests {
         assert!(resolve_existing_within(&dir, &absolute).is_err());
         assert!(resolve_existing_within(&dir, &outside).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn create_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    fn assert_outside(result: Result<PathBuf, AppError>, label: &str) {
+        assert!(
+            matches!(result, Err(AppError::PathOutsideWorkspace(_))),
+            "{label} should be rejected as outside the workspace, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn directory_links_cannot_bypass_folder_grant() {
+        let root = temp_dir();
+        let granted = root.join("granted");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(outside.join("nested")).unwrap();
+        write_file(&outside.join("secret.txt"));
+        write_file(&granted.join("normal.md"));
+
+        let link = granted.join("link");
+        if !create_dir_link(&link, &outside) {
+            eprintln!(
+                "skipping directory link escape test: could not create link at {}",
+                link.display()
+            );
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&granted).unwrap();
+
+        assert!(!allowed.is_allowed(&link.join("secret.txt")));
+        // Existing file read/write, pending creation, and directories.
+        assert_outside(
+            allowed.ensure(&link.join("secret.txt")),
+            "existing file through link",
+        );
+        assert_outside(
+            allowed.ensure(&link.join("pending.md")),
+            "not-yet-created file through link",
+        );
+        assert_outside(allowed.ensure(&link), "linked directory itself");
+        assert_outside(
+            allowed.ensure(&link.join("nested")),
+            "directory inside linked target",
+        );
+        // Rename source/destination and trash target checks share the same
+        // allow-list gate before their filesystem operations run.
+        assert_outside(
+            allowed.ensure(&link.join("secret.txt")),
+            "rename source through link",
+        );
+        assert_outside(
+            allowed.ensure(&link.join("renamed.txt")),
+            "rename destination through link",
+        );
+        assert_outside(
+            allowed.ensure(&link.join("secret.txt")),
+            "trash target through link",
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "test"
+        );
+
+        // Legitimate files and folders inside the grant keep working.
+        assert!(allowed.ensure(&granted.join("normal.md")).is_ok());
+        assert!(allowed.ensure(&granted.join("new.md")).is_ok());
+        assert!(allowed.ensure(&granted).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_symlinks_cannot_bypass_file_or_folder_grants() {
+        let root = temp_dir();
+        let granted = root.join("granted");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        write_file(&secret);
+        let link = granted.join("secret-link.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let mut folder_allowed = AllowedPaths::default();
+        folder_allowed.grant(&granted).unwrap();
+        assert!(!folder_allowed.is_allowed(&link));
+        assert_outside(folder_allowed.ensure(&link), "symlink under folder grant");
+        assert_outside(
+            folder_allowed.ensure(&link.with_file_name("pending-link.txt")),
+            "pending sibling",
+        );
+
+        let mut file_allowed = AllowedPaths::default();
+        let granted_target = file_allowed.grant(&link).unwrap();
+        // Granting a symlink stores its canonical target, and checks compare
+        // against that canonical path.
+        assert!(same_path(&granted_target, &secret));
+        assert!(file_allowed.ensure(&link).is_ok());
+        assert_outside(
+            file_allowed.ensure(&granted.join("other.txt")),
+            "file grant stays exact",
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
