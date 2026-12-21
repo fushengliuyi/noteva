@@ -32,6 +32,7 @@ interface StatusBarProps {
   /** Selected text in the active editor, empty when the caret is collapsed. */
   selectedText?: string;
   markdownSourceMode: boolean;
+  htmlPreviewMode: boolean;
   theme: ThemeMode;
   focusMode: boolean;
   paragraphFocus: boolean;
@@ -44,6 +45,7 @@ interface StatusBarProps {
   autoCheckUpdates: boolean;
   availableUpdateVersion: string | null;
   onToggleMarkdownSourceMode: () => void;
+  onToggleHtmlPreview: () => void;
   onToggleReadingMode: () => void;
   onSaveAs: () => void;
   onCycleEncoding: (next: FileEncoding) => void;
@@ -114,6 +116,7 @@ export function StatusBar({
   session,
   selectedText = "",
   markdownSourceMode,
+  htmlPreviewMode,
   theme,
   focusMode,
   paragraphFocus,
@@ -126,6 +129,7 @@ export function StatusBar({
   autoCheckUpdates,
   availableUpdateVersion,
   onToggleMarkdownSourceMode,
+  onToggleHtmlPreview,
   onToggleReadingMode,
   onSaveAs,
   onCycleEncoding,
@@ -192,6 +196,11 @@ export function StatusBar({
     setMenuOpen(false);
     action();
   };
+
+  const isHtmlFile =
+    session?.editorKind === "code" &&
+    (session.extension === "html" || session.extension === "htm") &&
+    !session.isLargeFile;
 
   return (
     <footer className="status-bar">
@@ -279,6 +288,17 @@ export function StatusBar({
                       <Code2 size={13} />
                       <span>
                         {markdownSourceMode ? "返回所见即所得" : "源码视图"}
+                      </span>
+                    </button>
+                  )}
+                  {isHtmlFile && (
+                    <button
+                      type="button"
+                      onClick={runAndClose(onToggleHtmlPreview)}
+                    >
+                      <Code2 size={13} />
+                      <span>
+                        {htmlPreviewMode ? "返回源码" : "HTML 预览"}
                       </span>
                     </button>
                   )}

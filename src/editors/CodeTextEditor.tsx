@@ -40,6 +40,8 @@ export interface CodeTextEditorProps {
   onSelectionTextChange?: (text: string) => void;
   /** Index of the Markdown heading at the caret / viewport top. */
   onActiveHeadingChange?: (index: number) => void;
+  /** False while an HTML preview covers this editor; true restores focus/measure. */
+  visible?: boolean;
   onChange: (value: string) => void;
 }
 
@@ -177,6 +179,7 @@ export function CodeTextEditor({
   onScrollTopChange,
   onSelectionTextChange,
   onActiveHeadingChange,
+  visible = true,
   onChange,
 }: CodeTextEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -199,6 +202,7 @@ export function CodeTextEditor({
   /** True during a programmatic sync from the other split pane. */
   const applyingExternalRef = useRef(false);
   const restoringScrollRef = useRef(false);
+  const wasVisibleRef = useRef(visible);
 
   useEffect(() => {
     const parent = containerRef.current;
@@ -386,6 +390,19 @@ export function CodeTextEditor({
     }
     applyJumpToLine(view, jumpToLine);
   }, [jumpToLine]);
+
+  useEffect(() => {
+    const becameVisible = visible && !wasVisibleRef.current;
+    wasVisibleRef.current = visible;
+    if (!becameVisible) return;
+    const frame = window.requestAnimationFrame(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.requestMeasure();
+      view.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [visible]);
 
   return <div ref={containerRef} className="cm-host" />;
 }

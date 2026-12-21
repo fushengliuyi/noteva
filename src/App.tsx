@@ -171,6 +171,38 @@ export function App() {
   // the cache, and the least recently active beyond the limit is destroyed.
   const [cachedEditorKeys, setCachedEditorKeys] = useState<string[]>([]);
   const [addFrontmatterSeq, setAddFrontmatterSeq] = useState(0);
+  // Per pane + tab, memory only: reopening a tab or restarting the app returns
+  // to the source view. Never persisted into the document or AppData.
+  const [htmlPreviewKeys, setHtmlPreviewKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
+
+  const toggleHtmlPreview = (paneId: PaneId, key: string) => {
+    const id = `${paneId}::${key}`;
+    setHtmlPreviewKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  // Closing a tab forgets its preview choice; reopening starts on the source
+  // view again. Nothing here is persisted outside this React session.
+  useEffect(() => {
+    const live = new Set<string>();
+    paneLayout.left.keys.forEach((key) => live.add(`left::${key}`));
+    paneLayout.right.keys.forEach((key) => live.add(`right::${key}`));
+    setHtmlPreviewKeys((prev) => {
+      const next = new Set<string>();
+      let changed = false;
+      prev.forEach((id) => {
+        if (live.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [paneLayout.left.keys, paneLayout.right.keys]);
 
   const focusActiveProse = () => {
     window.setTimeout(() => {
@@ -321,6 +353,9 @@ export function App() {
                         handleScrollTopChange(paneId, session.key, scrollTop)
                       }
                       markdownSourceMode={markdownSourceMode}
+                      htmlPreviewMode={htmlPreviewKeys.has(
+                        `${paneId}::${session.key}`,
+                      )}
                       typewriterMode={typewriterMode}
                       paragraphFocus={paragraphFocus}
                       immersiveFocus={focusMode && isActivePane && visible}
@@ -892,6 +927,9 @@ export function App() {
           session={activeSession}
           selectedText={selectedText}
           markdownSourceMode={markdownSourceMode}
+          htmlPreviewMode={htmlPreviewKeys.has(
+            `${paneLayout.activePane}::${activeKey}`,
+          )}
           theme={theme}
           focusMode={focusMode}
           paragraphFocus={paragraphFocus}
@@ -904,6 +942,9 @@ export function App() {
           autoCheckUpdates={autoCheckUpdates}
           availableUpdateVersion={updateInfo?.version ?? null}
           onToggleMarkdownSourceMode={() => setMarkdownSourceMode((v) => !v)}
+          onToggleHtmlPreview={() =>
+            toggleHtmlPreview(paneLayout.activePane, activeKey ?? "")
+          }
           onToggleReadingMode={toggleReadingMode}
           onSaveAs={() => {
             const current = activeSessionRef.current;

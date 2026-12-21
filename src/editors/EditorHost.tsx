@@ -2,9 +2,11 @@ import { lazy, Suspense } from "react";
 import { AlertTriangle, RotateCcw } from "lucide-react";
 import { EditorErrorBoundary } from "../components/EditorErrorBoundary";
 import { languageFor } from "../core/fileKind";
+import { canPreviewHtml } from "../core/staticHtmlSafety";
 import type { PaneId } from "../core/paneLayout";
 import type { CrashDraftRecord, DocumentSession } from "../types/document";
 import type { WorkspaceNote } from "../types/workspace";
+import { HtmlPreview } from "./HtmlPreview";
 
 // The two editors are the heaviest part of the bundle (TipTap/ProseMirror and
 // CodeMirror with language packs). Loading them lazily lets the app shell paint
@@ -30,6 +32,8 @@ interface EditorHostProps {
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
   markdownSourceMode: boolean;
+  /** Per-tab read-only `.html`/`.htm` preview (session memory only). */
+  htmlPreviewMode?: boolean;
   typewriterMode: boolean;
   paragraphFocus?: boolean;
   immersiveFocus?: boolean;
@@ -94,6 +98,7 @@ export function EditorHost({
   initialScrollTop = 0,
   onScrollTopChange,
   markdownSourceMode,
+  htmlPreviewMode = false,
   typewriterMode,
   paragraphFocus = false,
   immersiveFocus = false,
@@ -122,6 +127,15 @@ export function EditorHost({
   const readOnly = session.isLargeFile;
   const showWysiwyg =
     session.editorKind === "md" && !markdownSourceMode && !readOnly;
+  const showHtmlPreview =
+    !showWysiwyg &&
+    session.editorKind === "code" &&
+    !readOnly &&
+    htmlPreviewMode &&
+    canPreviewHtml(
+      session.extension,
+      session.sizeBytes || session.content.length,
+    );
 
   return (
     <div className="editor-host">
@@ -204,22 +218,37 @@ export function EditorHost({
                 onChange={onContentChange}
               />
             ) : (
-              <CodeTextEditor
-                key={docKey}
-                docKey={docKey}
-                editorKind={session.editorKind === "md" ? "text" : session.editorKind}
-                language={languageFor(session.extension)}
-                initialContent={session.content}
-                readOnly={readOnly}
-                jumpToLine={jumpToLine}
-                initialScrollTop={initialScrollTop}
-                onScrollTopChange={onScrollTopChange}
-                onSelectionTextChange={onSelectionTextChange}
-                onActiveHeadingChange={
-                  session.editorKind === "md" ? onActiveHeadingChange : undefined
-                }
-                onChange={onContentChange}
-              />
+              <>
+                <div
+                  className={`editor-code-layer${
+                    showHtmlPreview ? " is-preview-hidden" : ""
+                  }`}
+                  aria-hidden={showHtmlPreview}
+                >
+                  <CodeTextEditor
+                    key={docKey}
+                    docKey={docKey}
+                    editorKind={
+                      session.editorKind === "md" ? "text" : session.editorKind
+                    }
+                    language={languageFor(session.extension)}
+                    initialContent={session.content}
+                    readOnly={readOnly}
+                    jumpToLine={jumpToLine}
+                    initialScrollTop={initialScrollTop}
+                    onScrollTopChange={onScrollTopChange}
+                    onSelectionTextChange={onSelectionTextChange}
+                    onActiveHeadingChange={
+                      session.editorKind === "md"
+                        ? onActiveHeadingChange
+                        : undefined
+                    }
+                    visible={!showHtmlPreview}
+                    onChange={onContentChange}
+                  />
+                </div>
+                {showHtmlPreview && <HtmlPreview content={session.content} />}
+              </>
             )}
           </Suspense>
         </EditorErrorBoundary>
