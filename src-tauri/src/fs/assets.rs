@@ -9,11 +9,11 @@ use serde::Serialize;
 use crate::allowed::AllowedPaths;
 use crate::error::AppError;
 use crate::fs::atomic::write_binary_atomic;
+use crate::fs::ignore::IgnoreStack;
 use crate::fs::obsidian::{
     parse_attachment_folder_path, resolve_attachment_dir, AttachmentFolderSetting,
     DEFAULT_ATTACHMENT_DIR,
 };
-use crate::fs::tree::IGNORED_DIRS;
 use crate::security::resolve_new_within;
 
 const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "svg"];
@@ -391,13 +391,31 @@ fn read_vault_marker(dir: &Path, canon_root: &Path) -> Option<Option<AttachmentF
     Some(setting)
 }
 
+struct AssetWalk {
+    visited: HashSet<PathBuf>,
+    images: Vec<AssetEntry>,
+    markdowns: Vec<(String, PathBuf)>,
+    vaults: Vec<VaultMarker>,
+}
+
+impl AssetWalk {
+    fn new(canon_root: &Path) -> Self {
+        let mut visited = HashSet::new();
+        visited.insert(canon_root.to_path_buf());
+        Self {
+            visited,
+            images: Vec::new(),
+            markdowns: Vec::new(),
+            vaults: Vec::new(),
+        }
+    }
+}
+
 fn walk_for_assets(
     root: &Path,
     dir: &Path,
-    visited: &mut HashSet<PathBuf>,
-    images: &mut Vec<AssetEntry>,
-    markdowns: &mut Vec<(String, PathBuf)>,
-    vaults: &mut Vec<VaultMarker>,
+    stack: &IgnoreStack,
+    walk: &mut AssetWalk,
     depth: usize,
 ) -> Result<(), AppError> {
     if depth > 24 {
@@ -408,26 +426,27 @@ fn walk_for_assets(
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
-        vaults.push(VaultMarker { rel_dir, setting });
+        walk.vaults.push(VaultMarker { rel_dir, setting });
     }
     for entry_res in fs::read_dir(dir)? {
         let Ok(entry) = entry_res else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".noteva-tmp-") || name == ".DS_Store" || name == "Thumbs.db" {
+        let path = entry.path();
+        if stack.should_skip_file(&path, &name) {
             continue;
         }
-        let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
-            if IGNORED_DIRS.contains(&name.as_str()) || name == ".obsidian" {
+            if stack.should_skip_dir(&path, &name) || name == ".obsidian" {
                 continue;
             }
             if let Ok(canon) = fs::canonicalize(&path) {
-                if !visited.insert(canon) {
+                if !walk.visited.insert(canon) {
                     continue;
                 }
             }
-            walk_for_assets(root, &path, visited, images, markdowns, vaults, depth + 1)?;
+            let child_stack = stack.enter_dir(&path);
+            walk_for_assets(root, &path, &child_stack, walk, depth + 1)?;
             continue;
         }
         if !meta.is_file() {
@@ -438,9 +457,9 @@ fn walk_for_assets(
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| name.clone());
         if is_markdown_name(&name) {
-            markdowns.push((rel_path, path));
+            walk.markdowns.push((rel_path, path));
         } else if image_ext(&name).is_some() {
-            images.push(AssetEntry {
+            walk.images.push(AssetEntry {
                 name: name.clone(),
                 rel_path,
                 size_bytes: meta.len(),
@@ -510,21 +529,10 @@ fn configured_attachment_dirs_from(
 /// means the scan root itself.
 pub fn configured_attachment_dirs(root: &Path) -> Result<HashSet<String>, AppError> {
     let canon = fs::canonicalize(root)?;
-    let mut visited = HashSet::new();
-    visited.insert(canon.clone());
-    let mut images: Vec<AssetEntry> = Vec::new();
-    let mut markdowns: Vec<(String, PathBuf)> = Vec::new();
-    let mut vaults: Vec<VaultMarker> = Vec::new();
-    walk_for_assets(
-        &canon,
-        &canon,
-        &mut visited,
-        &mut images,
-        &mut markdowns,
-        &mut vaults,
-        0,
-    )?;
-    Ok(configured_attachment_dirs_from(&markdowns, &vaults))
+    let stack = IgnoreStack::for_root(&canon);
+    let mut walk = AssetWalk::new(&canon);
+    walk_for_assets(&canon, &canon, &stack, &mut walk, 0)?;
+    Ok(configured_attachment_dirs_from(&walk.markdowns, &walk.vaults))
 }
 
 /// Whether an image at `rel_path` lives in a cleanup-eligible asset location:
@@ -819,23 +827,13 @@ fn extract_references(text: &str) -> Vec<(String, bool)> {
 /// before moving it to the system trash.
 pub fn find_unused_assets(root: &Path) -> Result<Vec<UnusedAsset>, AppError> {
     let canon = fs::canonicalize(root)?;
-    let mut visited = HashSet::new();
-    visited.insert(canon.clone());
-    let mut images: Vec<AssetEntry> = Vec::new();
-    let mut markdowns: Vec<(String, PathBuf)> = Vec::new();
-    let mut vaults: Vec<VaultMarker> = Vec::new();
-    walk_for_assets(
-        &canon,
-        &canon,
-        &mut visited,
-        &mut images,
-        &mut markdowns,
-        &mut vaults,
-        0,
-    )?;
+    let stack = IgnoreStack::for_root(&canon);
+    let mut walk = AssetWalk::new(&canon);
+    walk_for_assets(&canon, &canon, &stack, &mut walk, 0)?;
 
-    let configured = configured_attachment_dirs_from(&markdowns, &vaults);
-    let mut assets: Vec<AssetEntry> = images
+    let configured = configured_attachment_dirs_from(&walk.markdowns, &walk.vaults);
+    let mut assets: Vec<AssetEntry> = walk
+        .images
         .into_iter()
         .filter(|image| is_asset_rel_path(&image.rel_path, &configured))
         .collect();
@@ -854,7 +852,7 @@ pub fn find_unused_assets(root: &Path) -> Result<Vec<UnusedAsset>, AppError> {
     }
 
     if !assets.is_empty() {
-        for (md_rel, md_path) in &markdowns {
+        for (md_rel, md_path) in &walk.markdowns {
             let Ok(raw_bytes) = fs::read(md_path) else { continue };
             let text = String::from_utf8_lossy(&raw_bytes);
             for (target, wiki) in extract_references(&text) {
@@ -1357,4 +1355,60 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    const VALID_CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+    #[test]
+    fn unused_assets_scan_skips_cache_dirs_with_valid_tag() {
+        let root = temp_dir();
+        let assets = root.join("assets");
+        let cached_assets = assets.join("cache");
+        let cache = root.join("cache");
+        fs::create_dir_all(&cached_assets).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        for name in ["used.png", "unused.png", "only-in-cached.png"] {
+            fs::write(assets.join(name), b"x").unwrap();
+        }
+        fs::write(assets.join("cache").join("CACHEDIR.TAG"), VALID_CACHE_TAG).unwrap();
+        fs::write(cached_assets.join("skipped.png"), b"x").unwrap();
+        fs::write(cache.join("CACHEDIR.TAG"), VALID_CACHE_TAG).unwrap();
+        fs::write(cache.join("ref.md"), "![](../assets/only-in-cached.png)\n").unwrap();
+        fs::write(root.join("visible.md"), "![x](assets/used.png)\n").unwrap();
+
+        let unused = find_unused_assets(&root).unwrap();
+        let mut rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
+        rels.sort();
+        assert_eq!(rels, vec!["assets/only-in-cached.png", "assets/unused.png"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unused_assets_scan_shows_root_even_when_root_has_cache_tag() {
+        let root = temp_dir();
+        let assets = root.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(root.join("CACHEDIR.TAG"), VALID_CACHE_TAG).unwrap();
+        fs::write(assets.join("orphan.png"), b"x").unwrap();
+
+        let unused = find_unused_assets(&root).unwrap();
+        let rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["assets/orphan.png"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unused_assets_scan_keeps_skipping_obsidian_dir() {
+        let root = temp_dir();
+        let assets = root.join("assets");
+        let obsidian = root.join(".obsidian");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(obsidian.join("assets")).unwrap();
+        fs::write(assets.join("only-obsidian-ref.png"), b"x").unwrap();
+        fs::write(obsidian.join("assets").join("inside.png"), b"x").unwrap();
+        fs::write(obsidian.join("note.md"), "![](../assets/only-obsidian-ref.png)\n").unwrap();
+
+        let unused = find_unused_assets(&root).unwrap();
+        let rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["assets/only-obsidian-ref.png"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

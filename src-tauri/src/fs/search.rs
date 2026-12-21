@@ -6,20 +6,9 @@ use serde::Serialize;
 
 use crate::error::AppError;
 use crate::fs::atomic::read_text_for_search;
+use crate::fs::ignore::IgnoreStack;
 use crate::fs::tree::file_kind;
 
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "dist",
-    "build",
-    "target",
-    ".idea",
-    ".vscode",
-];
 const MAX_MATCHES: usize = 200;
 
 #[derive(Debug, Clone, Serialize)]
@@ -40,16 +29,26 @@ pub fn search_workspace(root: &Path, query: &str) -> Result<Vec<SearchMatch>, Ap
         return Ok(Vec::new());
     }
     let canon_root = fs::canonicalize(root)?;
+    let stack = IgnoreStack::for_root(&canon_root);
     let mut visited = HashSet::new();
     visited.insert(canon_root.clone());
     let mut results = Vec::new();
-    walk_and_search(&canon_root, &canon_root, &needle, &mut visited, &mut results, 0)?;
+    walk_and_search(
+        &canon_root,
+        &canon_root,
+        &stack,
+        &needle,
+        &mut visited,
+        &mut results,
+        0,
+    )?;
     Ok(results)
 }
 
 fn walk_and_search(
     root: &Path,
     dir: &Path,
+    stack: &IgnoreStack,
     needle: &str,
     visited: &mut HashSet<PathBuf>,
     results: &mut Vec<SearchMatch>,
@@ -64,13 +63,13 @@ fn walk_and_search(
         }
         let Ok(entry) = entry_res else { continue };
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        if file_name.starts_with(".noteva-tmp-") {
+        let path = entry.path();
+        if stack.should_skip_file(&path, &file_name) {
             continue;
         }
-        let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
-            if IGNORED_DIRS.contains(&file_name.as_str()) {
+            if stack.should_skip_dir(&path, &file_name) {
                 continue;
             }
             if let Ok(canon) = fs::canonicalize(&path) {
@@ -78,7 +77,8 @@ fn walk_and_search(
                     continue;
                 }
             }
-            walk_and_search(root, &path, needle, visited, results, depth + 1)?;
+            let child_stack = stack.enter_dir(&path);
+            walk_and_search(root, &path, &child_stack, needle, visited, results, depth + 1)?;
         } else if meta.is_file() && meta.len() <= 5 * 1024 * 1024 {
             let Some(file_type) = file_kind(&path) else {
                 continue;
@@ -140,6 +140,68 @@ mod tests {
         let hello = search_workspace(&dir, "HELLO").unwrap();
         assert_eq!(hello.len(), 1);
         assert_eq!(hello[0].column, 6);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn skips_cache_dirs_with_valid_tag() {
+        let dir = std::env::temp_dir().join(format!("noteva-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("cache").join("deep")).unwrap();
+        std::fs::write(
+            dir.join("cache").join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        std::fs::write(dir.join("cache").join("hidden.md"), "needle inside cache\n").unwrap();
+        std::fs::write(
+            dir.join("cache").join("deep").join("more.md"),
+            "needle deeper inside cache\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("visible.md"), "needle in visible\n").unwrap();
+
+        let matches = search_workspace(&dir, "needle").unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].rel_path, "visible.md");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_root_contents_when_root_has_cache_tag() {
+        let dir = std::env::temp_dir().join(format!("noteva-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("marked")).unwrap();
+        std::fs::write(
+            dir.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("marked").join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        std::fs::write(dir.join("marked").join("hidden.md"), "needle marked\n").unwrap();
+        std::fs::write(dir.join("root.md"), "needle root\n").unwrap();
+
+        let matches = search_workspace(&dir, "needle").unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].rel_path, "root.md");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn skips_builtin_ignored_dirs() {
+        let dir = std::env::temp_dir().join(format!("noteva-search-{}", uuid::Uuid::new_v4()));
+        for ignored in ["node_modules", ".git", "target", ".venv", "dist"] {
+            std::fs::create_dir_all(dir.join(ignored)).unwrap();
+            std::fs::write(dir.join(ignored).join("cache.md"), "needle ignored\n").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(dir.join("notes").join("ok.md"), "needle ok\n").unwrap();
+
+        let matches = search_workspace(&dir, "needle").unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].rel_path, "notes/ok.md");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

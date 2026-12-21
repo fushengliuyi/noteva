@@ -6,21 +6,7 @@ use serde::Serialize;
 
 use crate::error::AppError;
 use crate::fs::atomic::modified_ms;
-
-pub(crate) const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "dist",
-    "build",
-    "target",
-    ".idea",
-    ".vscode",
-];
-
-const IGNORED_FILES: &[&str] = &[".DS_Store", "Thumbs.db"];
+use crate::fs::ignore::IgnoreStack;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,14 +33,16 @@ pub fn file_kind(path: &Path) -> Option<String> {
 /// only well-known heavy folders are skipped.
 pub fn scan_any_tree(root: &Path) -> Result<Vec<FileNode>, AppError> {
     let canon_root = fs::canonicalize(root)?;
+    let stack = IgnoreStack::for_root(&canon_root);
     let mut visited = HashSet::new();
     visited.insert(canon_root.clone());
-    scan_any_dir(&canon_root, &canon_root, &mut visited, 0)
+    scan_any_dir(&canon_root, &canon_root, &stack, &mut visited, 0)
 }
 
 fn scan_any_dir(
     root: &Path,
     dir: &Path,
+    stack: &IgnoreStack,
     visited: &mut HashSet<PathBuf>,
     depth: usize,
 ) -> Result<Vec<FileNode>, AppError> {
@@ -65,10 +53,10 @@ fn scan_any_dir(
     for entry_res in fs::read_dir(dir)? {
         let Ok(entry) = entry_res else { continue };
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        if file_name.starts_with(".noteva-tmp-") || IGNORED_FILES.contains(&file_name.as_str()) {
+        let path = entry.path();
+        if stack.should_skip_file(&path, &file_name) {
             continue;
         }
-        let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
         let modified_ms = modified_ms(&meta);
         let rel_path = path
@@ -77,7 +65,7 @@ fn scan_any_dir(
             .unwrap_or_else(|_| file_name.clone());
 
         if meta.is_dir() {
-            if IGNORED_DIRS.contains(&file_name.as_str()) {
+            if stack.should_skip_dir(&path, &file_name) {
                 continue;
             }
             if let Ok(canon) = fs::canonicalize(&path) {
@@ -85,7 +73,8 @@ fn scan_any_dir(
                     continue;
                 }
             }
-            let children = scan_any_dir(root, &path, visited, depth + 1)?;
+            let child_stack = stack.enter_dir(&path);
+            let children = scan_any_dir(root, &path, &child_stack, visited, depth + 1)?;
             nodes.push(FileNode {
                 name: file_name,
                 rel_path,
@@ -111,4 +100,96 @@ fn scan_any_dir(
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
     Ok(nodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const VALID_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("noteva-tree-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(nodes: &[FileNode]) -> Vec<&str> {
+        nodes.iter().map(|node| node.name.as_str()).collect()
+    }
+
+    #[test]
+    fn scan_skips_cache_dirs_with_valid_tag() {
+        let root = temp_dir();
+        fs::write(root.join("notes.md"), "# hi").unwrap();
+        fs::create_dir_all(root.join("plain")).unwrap();
+        fs::write(root.join("plain").join("inner.md"), "x").unwrap();
+        fs::create_dir_all(root.join("cache").join("deep")).unwrap();
+        fs::write(root.join("cache").join("CACHEDIR.TAG"), VALID_TAG).unwrap();
+        fs::write(root.join("cache").join("hidden.md"), "x").unwrap();
+        fs::write(root.join("cache").join("deep").join("more.md"), "x").unwrap();
+
+        let nodes = scan_any_tree(&root).unwrap();
+        assert_eq!(names(&nodes), vec!["plain", "notes.md"]);
+        assert_eq!(names(nodes[0].children.as_ref().unwrap()), vec!["inner.md"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scan_keeps_dirs_with_invalid_or_non_file_tag() {
+        let root = temp_dir();
+        for (name, bytes) in [
+            ("short", &VALID_TAG[..42]),
+            ("wrong", b"Signature: 00000000000000000000000000000000".as_slice()),
+        ] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("CACHEDIR.TAG"), bytes).unwrap();
+            fs::write(root.join(name).join("note.md"), "x").unwrap();
+        }
+        fs::create_dir_all(root.join("dir-tag").join("CACHEDIR.TAG")).unwrap();
+        fs::write(root.join("dir-tag").join("note.md"), "x").unwrap();
+        fs::create_dir_all(root.join("none")).unwrap();
+        fs::write(root.join("none").join("note.md"), "x").unwrap();
+
+        let nodes = scan_any_tree(&root).unwrap();
+        let mut listed = names(&nodes);
+        listed.sort();
+        assert_eq!(listed, vec!["dir-tag", "none", "short", "wrong"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scan_shows_root_contents_even_when_root_has_cache_tag() {
+        let root = temp_dir();
+        fs::write(root.join("CACHEDIR.TAG"), VALID_TAG).unwrap();
+        fs::write(root.join("root.md"), "x").unwrap();
+        fs::create_dir_all(root.join("marked")).unwrap();
+        fs::write(root.join("marked").join("CACHEDIR.TAG"), VALID_TAG).unwrap();
+        fs::write(root.join("marked").join("child.md"), "x").unwrap();
+        fs::create_dir_all(root.join("plain")).unwrap();
+        fs::write(root.join("plain").join("child.md"), "x").unwrap();
+
+        let nodes = scan_any_tree(&root).unwrap();
+        assert_eq!(names(&nodes), vec!["plain", "CACHEDIR.TAG", "root.md"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scan_keeps_builtin_ignored_dirs_and_files_skipped() {
+        let root = temp_dir();
+        for dir in [".git", "node_modules", "target", ".venv", "dist", "build", ".idea", ".vscode"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("hidden.md"), "x").unwrap();
+        }
+        fs::write(root.join(".DS_Store"), b"x").unwrap();
+        fs::write(root.join("Thumbs.db"), b"x").unwrap();
+        fs::write(root.join(".noteva-tmp-123"), b"x").unwrap();
+        fs::write(root.join("visible.md"), "x").unwrap();
+
+        let nodes = scan_any_tree(&root).unwrap();
+        assert_eq!(names(&nodes), vec!["visible.md"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
