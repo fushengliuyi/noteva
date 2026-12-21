@@ -24,6 +24,7 @@ import { EmptyLineHint } from "../extensions/EmptyLineHint";
 import { MathBlock, MathInline } from "../extensions/MathNode";
 import { TocBlock } from "../extensions/TocBlock";
 import { RawHtmlBlock, RawHtmlInline } from "../extensions/RawHtml";
+import { FootnoteDef, FootnoteRef } from "../extensions/Footnote";
 import {
   BUBBLE_TOP_SAFE,
   SLASH_TRIGGER_RE,
@@ -56,7 +57,9 @@ export interface EditorConfigContext {
   editorRef: MutableRefObject<EditorInstance | null>;
   docPathRef: MutableRefObject<string | null>;
   onOpenLocalLinkRef: MutableRefObject<((href: string) => void) | undefined>;
-  onOpenWikiLinkRef: MutableRefObject<((target: string) => void) | undefined>;
+  onOpenWikiLinkRef: MutableRefObject<
+    ((target: string, heading?: string | null) => void) | undefined
+  >;
   isComposingRef: MutableRefObject<boolean>;
   plainPasteRef: MutableRefObject<boolean>;
   lastInputRef: MutableRefObject<"keyboard" | "mouse" | null>;
@@ -150,6 +153,8 @@ export function buildEditorConfig(
       TocBlock,
       RawHtmlBlock,
       RawHtmlInline,
+      FootnoteDef,
+      FootnoteRef,
       Placeholder.configure({
         placeholder:
           "开始输入，或按 Ctrl+O / 拖入 .md 文件打开预览；键入 / 插入标题、表格、代码块...",
@@ -160,6 +165,17 @@ export function buildEditorConfig(
       MarkdownImage.configure({
         allowBase64: true,
         HTMLAttributes: { class: "noteva-inline-img" },
+        resolveLocalImage: async (mdSrc: string) => {
+          const path = docPathRef.current;
+          if (!ipc.isDesktopRuntime) return mdSrc;
+          if (!path) return null;
+          try {
+            const absolute = await ipc.authorizeDocumentImage(path, mdSrc);
+            return absolute ? resolveLocalImageUrl(absolute) : null;
+          } catch {
+            return null;
+          }
+        },
       }),
       Table.configure({ resizable: true }),
       TableRow,
@@ -325,7 +341,7 @@ export function buildEditorConfig(
           if (!wikiLink) return false;
           event.preventDefault();
           event.stopPropagation();
-          onOpenWikiLinkRef.current?.(wikiLink.target);
+          onOpenWikiLinkRef.current?.(wikiLink.target, wikiLink.heading);
           return true;
         },
       },

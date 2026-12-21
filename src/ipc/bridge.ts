@@ -136,6 +136,10 @@ const tauriClient: NotevaIpcClient = {
     return invoke<string>("read_image_data_url", { docPath, relPath });
   },
 
+  authorizeDocumentImage(docPath, src) {
+    return invoke<string | null>("authorize_document_image", { docPath, src });
+  },
+
   renamePath(oldPath, newPath) {
     return invoke<string>("rename_path", { oldPath, newPath });
   },
@@ -624,6 +628,10 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async readImageDataUrl() {
       throw new Error("仅在桌面版可用");
+    },
+
+    async authorizeDocumentImage() {
+      return null;
     },
 
     async writeCrashDraft(params) {

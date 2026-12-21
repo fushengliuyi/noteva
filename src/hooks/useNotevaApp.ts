@@ -687,6 +687,7 @@ export function useNotevaApp() {
       opts?: {
         jumpLine?: number;
         jumpKeyword?: string;
+        jumpHeading?: string;
         pane?: PaneId;
         split?: boolean;
       },
@@ -705,6 +706,13 @@ export function useNotevaApp() {
             line: opts.jumpLine,
             seq: Date.now(),
             keyword: opts.jumpKeyword,
+          });
+        }
+        if (opts?.jumpHeading) {
+          setJumpToHeadingText({
+            text: opts.jumpHeading,
+            occurrence: 0,
+            seq: Date.now(),
           });
         }
         return;
@@ -756,6 +764,15 @@ export function useNotevaApp() {
                 line: opts.jumpLine,
                 seq: Date.now(),
                 keyword: opts.jumpKeyword,
+              }
+            : null,
+        );
+        setJumpToHeadingText(
+          opts?.jumpHeading
+            ? {
+                text: opts.jumpHeading,
+                occurrence: 0,
+                seq: Date.now(),
               }
             : null,
         );
@@ -1158,12 +1175,16 @@ export function useNotevaApp() {
    * before opening it. Unknown targets and outside paths are refused.
    */
   const handleOpenWikiLink = useCallback(
-    async (target: string) => {
+    async (target: string, heading?: string | null) => {
       if (!folderRef.current) {
         showToast("请先打开文件夹，再跳转双链");
         return;
       }
-      const note = resolveWikiNote(workspaceNotesRef.current, target);
+      const note = resolveWikiNote(
+        workspaceNotesRef.current,
+        target,
+        activeSessionRef.current?.path,
+      );
       if (!note) {
         showToast(`未在当前文件夹找到「${target}」`);
         return;
@@ -1171,7 +1192,10 @@ export function useNotevaApp() {
       try {
         const authorized = await ipc.authorizePath(note.absolutePath);
         if (authorized.isDir) return;
-        await openPathRef.current(authorized.path);
+        await openPathRef.current(
+          authorized.path,
+          heading ? { jumpHeading: heading } : undefined,
+        );
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
         showToast(

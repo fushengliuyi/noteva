@@ -13,6 +13,21 @@ import {
   sanitizeRawHtmlFragment,
   type RawHtmlKind,
 } from "./htmlSafety";
+import {
+  footnoteNumberMap,
+  parseFootnoteDefinitionBlock,
+} from "./footnotes";
+import {
+  imageAltFromSrc,
+  isImageEmbedTarget,
+  isLocalImageSrc,
+  isPercentWidth,
+  normalizeImageHeight,
+  normalizeImageWidth,
+  parseImageSizeToken,
+  rawImageDimensions,
+  splitImageAltSize,
+} from "./imagePath";
 
 marked.setOptions({
   gfm: true,
@@ -57,6 +72,16 @@ function escapeHtmlText(value: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+}
+
+function extractHtmlAttribute(tag: string, name: string): string | null {
+  const pattern = new RegExp(
+    `\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
+    "i",
+  );
+  const match = pattern.exec(tag);
+  if (!match) return null;
+  return match[1] ?? match[2] ?? match[3] ?? null;
 }
 
 /** Index of the next `$` that is not escaped by an odd run of backslashes. */
@@ -140,6 +165,130 @@ const tocExtension: TokenizerAndRendererExtension = {
   },
   renderer() {
     return '<div data-type="toc"></div>\n';
+  },
+};
+
+interface FootnoteDefToken extends Tokens.Generic {
+  type: "footnoteDef";
+  id: string;
+  source: string;
+  gapAfter: string;
+  tokens?: Tokens.Generic[];
+}
+
+// Footnote definitions live at the bottom of the document. Their full source
+// is stored verbatim so the serializer can preserve ids, order and newlines.
+const footnoteDefExtension: TokenizerAndRendererExtension = {
+  name: "footnoteDef",
+  level: "block",
+  start(src) {
+    const match = /(?:^|\n)\[\^[^\]\s]+\]:/.exec(src);
+    return match ? match.index + (match[0].startsWith("\n") ? 1 : 0) : undefined;
+  },
+  tokenizer(src) {
+    const parsed = parseFootnoteDefinitionBlock(src);
+    if (!parsed) return undefined;
+    return {
+      type: "footnoteDef",
+      raw: parsed.raw,
+      id: parsed.id,
+      source: parsed.raw,
+      gapAfter: parsed.gapAfter,
+      tokens: this.lexer.blockTokens(parsed.body, []),
+    } satisfies FootnoteDefToken;
+  },
+  renderer(token) {
+    const def = token as FootnoteDefToken;
+    return `<div data-type="footnote-def" data-footnote-id="${escapeAttribute(def.id)}" data-footnote-source="${encodeHtmlSource(def.source)}" data-footnote-gap="${encodeHtmlSource(def.gapAfter)}">${this.parser.parse(def.tokens ?? [])}</div>\n`;
+  },
+};
+
+interface FootnoteRefToken extends Tokens.Generic {
+  type: "footnoteRef";
+  id: string;
+}
+
+function findUnescapedFootnoteRef(src: string): number | undefined {
+  for (let i = 0; i < src.length - 1; i += 1) {
+    if (src[i] !== "[" || src[i + 1] !== "^") continue;
+    let backslashes = 0;
+    for (let j = i - 1; j >= 0 && src[j] === "\\"; j -= 1) backslashes += 1;
+    if (backslashes % 2 === 0) return i;
+  }
+  return undefined;
+}
+
+const footnoteRefExtension: TokenizerAndRendererExtension = {
+  name: "footnoteRef",
+  level: "inline",
+  start(src) {
+    return findUnescapedFootnoteRef(src);
+  },
+  tokenizer(src) {
+    const match = /^\[\^([^\]\s]+)\]/.exec(src);
+    if (!match) return undefined;
+    return {
+      type: "footnoteRef",
+      raw: match[0],
+      id: match[1],
+    } satisfies FootnoteRefToken;
+  },
+  renderer(token) {
+    const ref = token as FootnoteRefToken;
+    return `<sup data-type="footnote-ref" data-footnote-id="${escapeAttribute(ref.id)}">1</sup>`;
+  },
+};
+
+interface WikiImageToken extends Tokens.Generic {
+  type: "wikiImage";
+  target: string;
+  alt: string;
+  width: string | null;
+  height: string | null;
+}
+
+// Obsidian image embeds (`![[img.png]]` / `![[img.png|300]]`). Non-image
+// embeds stay literal text because note embeds are handled separately (#76).
+const wikiImageExtension: TokenizerAndRendererExtension = {
+  name: "wikiImage",
+  level: "inline",
+  start(src) {
+    const index = src.indexOf("![[");
+    return index >= 0 ? index : undefined;
+  },
+  tokenizer(src) {
+    const match = /^!\[\[([^\[\]\n]+?)\]\]/.exec(src);
+    if (!match) return undefined;
+    const inner = match[1];
+    let target = inner.trim();
+    let width: string | null = null;
+    let height: string | null = null;
+    const pipe = inner.lastIndexOf("|");
+    if (pipe >= 0) {
+      const size = parseImageSizeToken(inner.slice(pipe + 1));
+      if (size) {
+        target = inner.slice(0, pipe).trim();
+        width = size.width;
+        height = size.height;
+      }
+    }
+    if (!target || !isImageEmbedTarget(target)) return undefined;
+    return {
+      type: "wikiImage",
+      raw: match[0],
+      target,
+      alt: imageAltFromSrc(target),
+      width,
+      height,
+    } satisfies WikiImageToken;
+  },
+  renderer(token) {
+    const img = token as WikiImageToken;
+    const sizeAttrs = [
+      img.width ? ` width="${escapeAttribute(img.width)}"` : "",
+      img.height ? ` height="${escapeAttribute(img.height)}"` : "",
+    ].join("");
+    return `<img src="${escapeAttribute(img.target)}" alt="${escapeAttribute(img.alt)}" data-md-src="${escapeAttribute(img.target)}" data-md-syntax="wiki"${sizeAttrs}>`;
   },
 };
 
@@ -453,11 +602,17 @@ function renderHtmlToken(token: Tokens.HTML | Tokens.Tag): string {
   const tag = trimmed.slice(0, tagEnd);
   if (tag.includes(`${RAW_HTML_SOURCE_ATTR}=`)) return raw;
   const trailing = raw.slice(trimmedStart + tagEnd);
-  const withSource = tag.replace(
-    /\s*\/?>$/,
-    (ending) =>
-      ` ${RAW_HTML_SOURCE_ATTR}="${encodeHtmlSource(tag)}"${ending}`,
-  );
+  const rawSrc = extractHtmlAttribute(tag, "src");
+  const localSource =
+    rawSrc && isLocalImageSrc(rawSrc) && !tag.includes("data-md-src=")
+      ? ` data-md-src="${escapeAttribute(rawSrc)}"`
+      : "";
+  const withSource = tag
+    .replace(
+      /\s*\/?>$/,
+      (ending) =>
+        `${localSource} ${RAW_HTML_SOURCE_ATTR}="${encodeHtmlSource(tag)}"${ending}`,
+    );
   return raw.slice(0, trimmedStart) + withSource + trailing;
 }
 
@@ -467,6 +622,9 @@ marked.use({
     mathInlineExtension,
     mathBlockExtension,
     tocExtension,
+    footnoteDefExtension,
+    footnoteRefExtension,
+    wikiImageExtension,
     rawHtmlBlockExtension,
     rawHtmlInlineExtension,
   ],
@@ -479,6 +637,23 @@ marked.use({
         ? "backslash"
         : "spaces";
       return `<br data-hard-break-style="${style}">`;
+    },
+    image(token) {
+      const parsed = splitImageAltSize(token.text ?? "");
+      const title = token.title
+        ? ` title="${escapeAttribute(token.title)}"`
+        : "";
+      const localMdSrc = isLocalImageSrc(token.href)
+        ? ` data-md-src="${escapeAttribute(token.href)}"`
+        : "";
+      const sizeAttrs = parsed.hasSize
+        ? [
+            parsed.width ? ` width="${escapeAttribute(parsed.width)}"` : "",
+            parsed.height ? ` height="${escapeAttribute(parsed.height)}"` : "",
+          ].join("")
+        : "";
+      const syntax = parsed.hasSize ? ' data-md-syntax="pipe"' : "";
+      return `<img src="${escapeAttribute(token.href)}" alt="${escapeAttribute(parsed.alt)}"${title}${localMdSrc}${syntax}${sizeAttrs}>`;
     },
   },
 });
@@ -557,6 +732,14 @@ export function markdownToHtml(
       "data-checked",
       "data-align",
       "data-hard-break-style",
+      "data-footnote-id",
+      "data-footnote-source",
+      "data-footnote-gap",
+      "data-footnote-number",
+      "data-md-src",
+      "data-md-syntax",
+      "data-width",
+      "data-height",
       RAW_HTML_SOURCE_ATTR,
       RAW_HTML_KIND_ATTR,
       "align",
@@ -625,14 +808,48 @@ export function markdownToHtml(
     ) {
       return;
     }
-    const src = el.getAttribute("src") ?? "";
-    if (!src || /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//")) return;
+    const src =
+      el.getAttribute("data-md-src") ?? el.getAttribute("src") ?? "";
+    if (!isLocalImageSrc(src)) return;
     el.setAttribute("data-md-src", src);
     const resolved = imageOptions?.resolveImageSrc?.(src);
     if (resolved) {
       el.setAttribute("src", resolved);
+    } else if (imageOptions) {
+      // The editor authorizes and resolves local images asynchronously through
+      // the session allow-list; never point the WebView at an unchecked path.
+      el.removeAttribute("src");
+    } else {
+      el.setAttribute("src", src);
     }
   });
+
+  // Assign footnote numbers in first-reference order. The editor NodeViews
+  // recompute the same numbers from the live document; export uses them too.
+  const footnoteRefs = Array.from(
+    doc.querySelectorAll('[data-type="footnote-ref"]'),
+  );
+  const footnoteDefs = Array.from(
+    doc.querySelectorAll('[data-type="footnote-def"]'),
+  );
+  if (footnoteRefs.length > 0 || footnoteDefs.length > 0) {
+    const numbers = footnoteNumberMap(
+      footnoteRefs.map((el) => el.getAttribute("data-footnote-id") ?? ""),
+      footnoteDefs.map((el) => el.getAttribute("data-footnote-id") ?? ""),
+    );
+    footnoteRefs.forEach((el) => {
+      const id = el.getAttribute("data-footnote-id") ?? "";
+      const number = numbers.get(id);
+      if (!number) return;
+      el.setAttribute("data-footnote-number", String(number));
+      el.textContent = String(number);
+    });
+    footnoteDefs.forEach((el) => {
+      const id = el.getAttribute("data-footnote-id") ?? "";
+      const number = numbers.get(id);
+      if (number) el.setAttribute("data-footnote-number", String(number));
+    });
+  }
 
   // Normalise GFM column alignment (`<th align="center">`) into `data-align`
   // so the TipTap table cell extension can round-trip it back to `:---:`.
@@ -729,23 +946,13 @@ function imageMarkdownSrc(attrs: JSONContent["attrs"]): string {
   return String(attrs?.src ?? "");
 }
 
-function rawImageWidth(rawSource: string): string | null {
-  const match = /\bwidth\s*=\s*["']?([^"'\s>]+)/i.exec(rawSource);
-  if (!match) return null;
-  const raw = match[1].trim();
-  const percent = raw.match(/^(\d{1,3})%$/);
-  if (!percent) return raw;
-  const value = Number(percent[1]);
-  return value > 0 && value < 100 ? `${value}%` : null;
+/** A width counts when it is a sane percentage or a pixel width (1–4096). */
+export function imageWidthAttr(attrs: JSONContent["attrs"]): string | null {
+  return normalizeImageWidth(attrs?.width);
 }
 
-/** A width only counts when it is a sane percentage (25% / 50% / 75% / 100%). */
-export function imageWidthAttr(attrs: JSONContent["attrs"]): string | null {
-  const raw = String(attrs?.width ?? "").trim();
-  const match = raw.match(/^(\d{1,3})%$/);
-  if (!match) return null;
-  const value = Number(match[1]);
-  return value > 0 && value < 100 ? `${value}%` : null;
+export function imageHeightAttr(attrs: JSONContent["attrs"]): string | null {
+  return normalizeImageHeight(attrs?.height);
 }
 
 /**
@@ -769,15 +976,38 @@ function serializeImage(
   ctx?: SerializeContext,
 ): string {
   const width = imageWidthAttr(attrs);
+  const height = imageHeightAttr(attrs);
+  const syntax =
+    attrs?.syntax === "wiki" || attrs?.syntax === "pipe"
+      ? attrs.syntax
+      : null;
+  const mdSrc = imageMarkdownSrc(attrs);
   const rawSource =
     typeof attrs?.rawSource === "string" ? attrs.rawSource : "";
-  if (rawSource && (rawImageWidth(rawSource) ?? null) === (width ?? null)) {
-    return protectRawSource(rawSource, ctx);
+  if (rawSource) {
+    const rawSize = rawImageDimensions(rawSource);
+    if (rawSize.width === width && rawSize.height === height) {
+      return protectRawSource(rawSource, ctx);
+    }
   }
-  if (!width) {
-    return `![${alt}](${imageMarkdownSrc(attrs)})`;
+
+  // Obsidian wiki embeds only understand pixel sizes (`|300` / `|300x200`).
+  if (syntax === "wiki" && !isPercentWidth(width) && !height?.includes("%")) {
+    const size = width ? `|${width}${height ? `x${height}` : ""}` : "";
+    if (width || !height) {
+      return `![[${mdSrc}${size}]]`;
+    }
   }
-  const src = imageMarkdownSrc(attrs)
+
+  // Obsidian pipe syntax keeps the exact `![alt|300x200](src)` form.
+  if (syntax === "pipe" && width && !isPercentWidth(width)) {
+    return `![${alt}|${width}${height ? `x${height}` : ""}](${mdSrc})`;
+  }
+
+  if (!width && !height) {
+    return `![${alt}](${mdSrc})`;
+  }
+  const src = mdSrc
     .replace(/"/g, "%22")
     .replace(/</g, "%3C")
     .replace(/>/g, "%3E");
@@ -786,7 +1016,11 @@ function serializeImage(
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
-  return `<img src="${src}" alt="${safeAlt}" width="${width}" />`;
+  const sizeAttrs = [
+    width ? ` width="${width}"` : "",
+    height ? ` height="${height}"` : "",
+  ].join("");
+  return `<img src="${src}" alt="${safeAlt}"${sizeAttrs} />`;
 }
 
 /** Wrap text in a CommonMark code span; the fence must be longer than any backtick run inside. */
@@ -849,6 +1083,9 @@ function serializeInline(
       }
       if (child.type === "image") {
         return serializeImage(String(child.attrs?.alt ?? ""), child.attrs, ctx);
+      }
+      if (child.type === "footnoteRef") {
+        return `[^${String(child.attrs?.id ?? "")}]`;
       }
       if (child.type === "mathInline") {
         return `$${String(child.attrs?.latex ?? "")}$`;
@@ -947,6 +1184,9 @@ function serializeBlock(
       return "[TOC]";
     }
     case "rawHtmlBlock": {
+      return protectRawSource(String(node.attrs?.source ?? ""), ctx);
+    }
+    case "footnoteDef": {
       return protectRawSource(String(node.attrs?.source ?? ""), ctx);
     }
     case "codeBlock": {
@@ -1063,10 +1303,22 @@ function serializeListItem(
  */
 export function tiptapJsonToMarkdown(doc: JSONContent): string {
   const ctx: SerializeContext = { rawSources: [] };
-  const blocks = (doc.content ?? []).map((node) =>
-    serializeBlock(node, 0, ctx),
-  );
-  const joined = blocks.join("\n\n").replace(/\n{3,}/g, "\n\n");
+  const nodes = doc.content ?? [];
+  let joined = "";
+  nodes.forEach((node, index) => {
+    const block = serializeBlock(node, 0, ctx);
+    if (index === 0) {
+      joined = block;
+      return;
+    }
+    const previous = nodes[index - 1];
+    const separator =
+      previous.type === "footnoteDef" && node.type === "footnoteDef"
+        ? String(previous.attrs?.gapAfter ?? "\n") || "\n"
+        : "\n\n";
+    joined += separator + block;
+  });
+  joined = joined.replace(/\n{3,}/g, "\n\n");
   const restored = joined.replace(
     /\uE000NOTEVA_RAW_(\d+)\uE001/g,
     (_, index: string) => ctx.rawSources[Number(index)] ?? "",

@@ -23,6 +23,14 @@ fn allow_asset_dir(app: &AppHandle, file: &Path) {
     if let Some(parent) = file.parent() {
         let _ = app.asset_protocol_scope().allow_directory(parent, true);
     }
+    let state = app.state::<AppState>();
+    let folders = match state.allowed.lock() {
+        Ok(allowed) => allowed.folder_roots(),
+        Err(_) => Vec::new(),
+    };
+    for folder in folders {
+        let _ = app.asset_protocol_scope().allow_directory(folder, true);
+    }
 }
 
 /// Cheap on-disk fingerprint for external-change detection. No file contents
@@ -474,24 +482,39 @@ pub async fn reveal_in_file_manager(
 
 /// Read a local image referenced by an open document as a `data:` URI for the
 /// standalone HTML export. The document itself is authorized by the session
-/// allow-list; the image is then resolved relative to the document's folder
-/// and must stay inside it, so single-file opens work without granting the
-/// whole directory to the export feature.
+/// allow-list; the image is resolved through the same authorization rules as
+/// the editor (document folder, `../attachments` inside an opened folder, or
+/// an explicitly authorized legacy absolute path).
 #[tauri::command]
 pub async fn read_image_data_url(
     doc_path: String,
     rel_path: String,
     state: State<'_, AppState>,
 ) -> Result<String, AppError> {
-    let folder = {
+    let target = {
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        let doc = allowed.ensure(Path::new(&doc_path))?;
-        doc.parent()
-            .map(|parent| parent.to_path_buf())
-            .ok_or_else(|| AppError::InvalidPath(doc_path.clone()))?
+        allowed
+            .resolve_image_for_document(Path::new(&doc_path), &rel_path)?
+            .ok_or_else(|| AppError::PathOutsideWorkspace(rel_path.clone()))?
     };
-    let target = crate::allowed::resolve_existing_within(&folder, &rel_path)?;
     run_blocking(move || crate::fs::assets::image_data_url_from_path(&target)).await
+}
+
+/// Authorize a document's image reference for display. The frontend receives
+/// an absolute path only when it exists and stays inside the document folder
+/// or a session-allowed folder; otherwise it gets `null` and shows a calm
+/// placeholder without touching the document.
+#[tauri::command]
+pub async fn authorize_document_image(
+    doc_path: String,
+    src: String,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, AppError> {
+    let resolved = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        allowed.resolve_image_for_document(Path::new(&doc_path), &src)?
+    };
+    Ok(resolved.map(|path| display_root_path(&path)))
 }
 
 #[tauri::command]

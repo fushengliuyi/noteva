@@ -356,7 +356,9 @@ export function App() {
                         void handleOpenLocalLink(href, session)
                       }
                       workspaceNotes={workspaceNotes}
-                      onOpenWikiLink={(target) => void handleOpenWikiLink(target)}
+                      onOpenWikiLink={(target, heading) =>
+                        void handleOpenWikiLink(target, heading)
+                      }
                       pendingImageInsert={pendingImageInsert}
                       onPendingImageConsumed={() => setPendingImageInsert(null)}
                       onReloadFromDisk={() => void handleReloadFromDisk(session)}

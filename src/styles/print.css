@@ -16,6 +16,7 @@
   .noteva-math-popover,
   .noteva-raw-html-comment,
   .noteva-raw-html-hidden,
+  .noteva-footnote-backref,
   .callout-add-below,
   .callout-toggle,
   .floating-toolbar,
@@ -142,6 +143,16 @@
     border-color: #e2e8f0 !important;
   }
 
+  .noteva-footnote-ref {
+    color: #1d4ed8 !important;
+  }
+
+  .noteva-footnote-def {
+    background: #ffffff !important;
+    border-left-color: #cbd5e1 !important;
+    color: #1f1e1b !important;
+  }
+
   .noteva-toc-title,
   .noteva-toc-item {
     color: #1f1e1b !important;
@@ -156,7 +167,8 @@
   .noteva-math-inline,
   .noteva-toc,
   .noteva-mermaid-preview,
-  .noteva-raw-html-block {
+  .noteva-raw-html-block,
+  .noteva-footnote-def {
     break-inside: avoid;
   }
 

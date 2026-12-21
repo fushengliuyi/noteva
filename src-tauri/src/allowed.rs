@@ -155,6 +155,84 @@ pub(crate) fn resolve_existing_within(root: &Path, rel_path: &str) -> Result<Pat
     Ok(target)
 }
 
+/// Parse an image reference into a normalized path and whether it is absolute.
+/// Returns None for URLs/data URIs, empty paths, control characters and
+/// malformed `file://` references. `?query` / `#fragment` are dropped.
+fn normalize_image_reference(src: &str) -> Option<(String, bool)> {
+    let mut raw = src.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let mut from_file_uri = false;
+    if raw
+        .get(..7)
+        .map(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .unwrap_or(false)
+    {
+        raw = &raw[7..];
+        from_file_uri = true;
+        if raw
+            .get(..9)
+            .map(|prefix| prefix.eq_ignore_ascii_case("localhost"))
+            .unwrap_or(false)
+            && raw.as_bytes().get(9) == Some(&b'/')
+        {
+            raw = &raw[9..];
+        }
+    }
+
+    let normalized = raw.replace('\\', "/");
+    let without_suffix = normalized.split(['?', '#']).next().unwrap_or("");
+    if without_suffix.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(without_suffix);
+    if decoded.is_empty() || decoded.chars().any(char::is_control) {
+        return None;
+    }
+
+    // `file:///C:/...` leaves a leading slash after stripping `file://`.
+    let decoded = if decoded.starts_with('/')
+        && decoded
+            .as_bytes()
+            .get(1)
+            .map(|b| b.is_ascii_alphabetic())
+            .unwrap_or(false)
+        && decoded.as_bytes().get(2) == Some(&b':')
+        && decoded.as_bytes().get(3) == Some(&b'/')
+    {
+        decoded[1..].to_string()
+    } else {
+        decoded
+    };
+
+    let is_drive = decoded.len() >= 3
+        && decoded.as_bytes()[0].is_ascii_alphabetic()
+        && decoded.as_bytes()[1] == b':'
+        && decoded.as_bytes()[2] == b'/';
+    let is_absolute = decoded.starts_with('/') || is_drive;
+
+    if from_file_uri && !is_absolute {
+        return None;
+    }
+    if !is_absolute {
+        if let Some(colon) = decoded.find(':') {
+            let scheme = &decoded[..colon];
+            let looks_like_scheme = !scheme.is_empty()
+                && scheme.as_bytes()[0].is_ascii_alphabetic()
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+            if looks_like_scheme {
+                return None;
+            }
+        }
+    }
+
+    Some((decoded, is_absolute))
+}
+
 impl AllowedPaths {
     pub fn grant(&mut self, path: &Path) -> Result<PathBuf, AppError> {
         if !path.exists() {
@@ -194,6 +272,12 @@ impl AllowedPaths {
         self.files.retain(|file| !is_same_or_under(file, &canon));
     }
 
+    /// Folders the user explicitly opened, used to extend the asset protocol
+    /// scope to the same trust boundary as file reads.
+    pub fn folder_roots(&self) -> Vec<PathBuf> {
+        self.folders.iter().cloned().collect()
+    }
+
     fn file_allowed(&self, path: &Path) -> bool {
         let key = path_key(path);
         self.files.iter().any(|file| path_key(file) == key)
@@ -222,6 +306,55 @@ impl AllowedPaths {
             return Err(AppError::PathOutsideWorkspace(path.display().to_string()));
         }
         Ok(std::fs::canonicalize(&canon).unwrap_or(canon))
+    }
+
+    /// Resolve an image reference used by `doc_path`. Relative paths resolve
+    /// against the document's folder and may use `..` only while the result
+    /// stays inside that folder or an allowed folder. Legacy absolute paths and
+    /// `file:///` URIs are accepted only when they land inside the document's
+    /// folder or an allowed path and actually exist as a file.
+    pub fn resolve_image_for_document(
+        &self,
+        doc_path: &Path,
+        src: &str,
+    ) -> Result<Option<PathBuf>, AppError> {
+        let doc = self.ensure(doc_path)?;
+        let Some(parent) = doc.parent() else {
+            return Ok(None);
+        };
+        let parent_canon = std::fs::canonicalize(parent).unwrap_or_else(|_| canonicalize_lenient(parent));
+        let Some((reference, is_absolute)) = normalize_image_reference(src) else {
+            return Ok(None);
+        };
+
+        let candidate = if is_absolute {
+            PathBuf::from(&reference)
+        } else {
+            let mut target = parent_canon.clone();
+            for part in reference.split('/') {
+                match part {
+                    "" | "." => continue,
+                    ".." => {
+                        if !target.pop() {
+                            return Ok(None);
+                        }
+                    }
+                    name => target.push(name),
+                }
+            }
+            target
+        };
+
+        let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+            return Ok(None);
+        };
+        if !canonical.is_file() {
+            return Ok(None);
+        }
+        if !canonical.starts_with(&parent_canon) && !self.is_allowed(&canonical) {
+            return Ok(None);
+        }
+        Ok(Some(canonical))
     }
 }
 
@@ -400,6 +533,101 @@ mod tests {
         assert!(resolve_existing_within(&dir, &absolute).is_err());
         assert!(resolve_existing_within(&dir, &outside).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_image_for_document_handles_relative_and_legacy_paths() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let doc = vault.join("sub").join("doc.md");
+        let image = vault.join("assets").join("pic.png");
+        let outside = root.join("outside").join("secret.png");
+        write_file(&doc);
+        write_file(&image);
+        write_file(&outside);
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        let expected = std::fs::canonicalize(&image).unwrap();
+
+        for reference in [
+            "../assets/pic.png",
+            "..\\assets\\pic.png",
+            "%2e%2e/assets/pic.png",
+            "../assets/pic.png?lastModify=1712#frag",
+        ] {
+            assert_eq!(
+                allowed.resolve_image_for_document(&doc, reference).unwrap(),
+                Some(expected.clone()),
+                "relative reference {reference}"
+            );
+        }
+
+        let absolute = crate::security::display_root_path(&expected).replace('\\', "/");
+        assert_eq!(
+            allowed.resolve_image_for_document(&doc, &absolute).unwrap(),
+            Some(expected.clone()),
+            "absolute path inside the allowed folder"
+        );
+        let uri = if cfg!(windows) {
+            format!("file:///{absolute}")
+        } else {
+            format!("file://{absolute}")
+        };
+        assert_eq!(
+            allowed.resolve_image_for_document(&doc, &uri).unwrap(),
+            Some(expected.clone()),
+            "file URI inside the allowed folder"
+        );
+
+        // Paths outside the granted folder are never resolved, even when they exist.
+        let outside_abs = crate::security::display_root_path(&outside).replace('\\', "/");
+        let outside_uri = if cfg!(windows) {
+            format!("file:///{outside_abs}")
+        } else {
+            format!("file://{outside_abs}")
+        };
+        for reference in [
+            "../../outside/secret.png",
+            outside_abs.as_str(),
+            outside_uri.as_str(),
+            "https://example.com/pic.png",
+            "data:image/png;base64,AAAA",
+            "../assets/missing.png",
+        ] {
+            assert_eq!(
+                allowed.resolve_image_for_document(&doc, reference).unwrap(),
+                None,
+                "must not resolve {reference}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolve_image_for_document_keeps_single_file_scope() {
+        let root = temp_dir();
+        let doc = root.join("sub").join("doc.md");
+        let sibling = root.join("sub").join("sibling.png");
+        let parent_image = root.join("assets").join("pic.png");
+        write_file(&doc);
+        write_file(&sibling);
+        write_file(&parent_image);
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&doc).unwrap();
+
+        assert_eq!(
+            allowed.resolve_image_for_document(&doc, "sibling.png").unwrap(),
+            Some(std::fs::canonicalize(&sibling).unwrap())
+        );
+        assert_eq!(
+            allowed
+                .resolve_image_for_document(&doc, "../assets/pic.png")
+                .unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn create_dir_link(link: &Path, target: &Path) -> bool {

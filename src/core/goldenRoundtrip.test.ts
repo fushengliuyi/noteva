@@ -16,6 +16,8 @@ import { NotevaListItem } from "../editors/extensions/NotevaListItem";
 import { MathBlock, MathInline } from "../editors/extensions/MathNode";
 import { TocBlock } from "../editors/extensions/TocBlock";
 import {
+  FootnoteDef,
+  FootnoteRef,
   MarkdownImage,
   NotevaHardBreak,
   NotevaTableCell,
@@ -25,6 +27,7 @@ import {
 } from "../editors/MarkdownEditor";
 import goldenMd from "./fixtures/golden.md?raw";
 import htmlCompatMd from "./fixtures/htmlCompat.md?raw";
+import footnoteImageCompatMd from "./fixtures/footnoteImageCompat.md?raw";
 
 // Same content schema as MarkdownEditor, built without a live view so the
 // golden round-trip runs headlessly in jsdom.
@@ -54,6 +57,8 @@ const schema = getSchema([
   TocBlock,
   RawHtmlBlock,
   RawHtmlInline,
+  FootnoteDef,
+  FootnoteRef,
 ]);
 
 function htmlToJson(html: string) {
@@ -163,6 +168,76 @@ describe("raw HTML and hard-break round trip", () => {
 
   it("is idempotent on the second serialization", () => {
     const once = roundTrip(htmlCompatMd);
+    const twice = roundTrip(once);
+    expect(twice).toBe(once);
+  });
+});
+
+describe("footnotes and Obsidian images round trip", () => {
+  it("parses footnote nodes and image width syntax", () => {
+    const json = htmlToJson(markdownToHtml(footnoteImageCompatMd));
+    const types = new Set<string>();
+    const images: Array<Record<string, unknown>> = [];
+    const footnoteIds: string[] = [];
+    const walk = (node: {
+      type?: string;
+      attrs?: Record<string, unknown>;
+      content?: unknown[];
+    }) => {
+      if (node.type) types.add(node.type);
+      if (node.type === "image") images.push(node.attrs ?? {});
+      if (node.type === "footnoteRef") {
+        footnoteIds.push(String(node.attrs?.id ?? ""));
+      }
+      (node.content ?? []).forEach((child) =>
+        walk(
+          child as {
+            type?: string;
+            attrs?: Record<string, unknown>;
+            content?: unknown[];
+          },
+        ),
+      );
+    };
+    walk(
+      json as {
+        type?: string;
+        attrs?: Record<string, unknown>;
+        content?: unknown[];
+      },
+    );
+
+    expect(types.has("footnoteRef")).toBe(true);
+    expect(types.has("footnoteDef")).toBe(true);
+    expect(footnoteIds).toEqual(["note-a", "note-a", "1", "fmt"]);
+    expect(
+      images.map((attrs) => [
+        attrs.alt,
+        attrs.width,
+        attrs.height,
+        attrs.syntax,
+        attrs.mdSrc,
+      ]),
+    ).toEqual([
+      ["示意", "300", null, "pipe", "assets/diagram.png"],
+      [
+        "宽高",
+        "320",
+        "180",
+        "pipe",
+        "assets/diagram.png?lastModify=1712#preview",
+      ],
+      ["wiki.png", null, null, "wiki", "assets/wiki.png"],
+      ["wiki.png", "240", null, "wiki", "assets/wiki.png"],
+    ]);
+  });
+
+  it("serializes the footnote/image fixture byte-for-byte", () => {
+    expect(roundTrip(footnoteImageCompatMd)).toBe(footnoteImageCompatMd);
+  });
+
+  it("is idempotent on the second serialization", () => {
+    const once = roundTrip(footnoteImageCompatMd);
     const twice = roundTrip(once);
     expect(twice).toBe(once);
   });

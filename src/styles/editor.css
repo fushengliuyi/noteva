@@ -1483,6 +1483,92 @@ code.noteva-raw-html-fallback {
   font-size: 0.86em;
 }
 
+/* ---- Footnote references and definitions ---- */
+.noteva-footnote-ref {
+  display: inline;
+  padding: 0 1px 0 0;
+  color: var(--accent);
+  font-size: 0.76em;
+  font-weight: 600;
+  line-height: 1;
+  vertical-align: super;
+  cursor: pointer;
+  user-select: none;
+}
+
+.noteva-footnote-ref:hover {
+  text-decoration: underline;
+}
+
+.noteva-footnote-def {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 7px 10px;
+  border-left: 2px solid var(--border-subtle);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--bg-sidebar) 45%, transparent);
+  color: var(--text-secondary);
+  font-size: 0.92em;
+  line-height: 1.65;
+}
+
+.noteva-footnote-number {
+  flex: 0 0 auto;
+  min-width: 1.4em;
+  color: var(--text-muted);
+  font-weight: 600;
+  text-align: right;
+}
+
+.noteva-footnote-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.noteva-footnote-body > :first-child {
+  margin-top: 0;
+}
+
+.noteva-footnote-body > :last-child {
+  margin-bottom: 0;
+}
+
+.noteva-footnote-body p {
+  margin: 4px 0;
+}
+
+.noteva-footnote-backref {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+
+.noteva-footnote-backref:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+.noteva-footnote-target {
+  animation: noteva-footnote-flash 1.2s ease;
+}
+
+@keyframes noteva-footnote-flash {
+  0% {
+    background: var(--accent-soft);
+  }
+  100% {
+    background: transparent;
+  }
+}
+
 /* ---- [TOC] table of contents block ---- */
 .noteva-prose .noteva-toc {
   margin: 16px 0;
@@ -1582,6 +1668,36 @@ code.noteva-raw-html-fallback {
   max-width: 100%;
   border-radius: 8px;
   margin: 10px 0;
+}
+
+.noteva-image-node {
+  display: inline;
+}
+
+.noteva-image-node.is-missing {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  margin: 6px 0;
+  vertical-align: middle;
+}
+
+.noteva-image-missing {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-sidebar);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  user-select: none;
+}
+
+.noteva-image-missing[hidden],
+.noteva-prose img.noteva-inline-img[hidden] {
+  display: none;
 }
 
 .noteva-prose ul[data-type="taskList"] {

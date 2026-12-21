@@ -5,6 +5,8 @@ export interface ParsedWikiLink {
   target: string;
   /** Optional display alias after `|`. */
   label: string | null;
+  /** Optional heading fragment after `#`. */
+  heading: string | null;
 }
 
 export interface WikiLinkAtOffset extends ParsedWikiLink {
@@ -23,8 +25,14 @@ export function parseWikiLinkInner(inner: string): ParsedWikiLink | null {
   const labelPart = pipe >= 0 ? inner.slice(pipe + 1).trim() : "";
   const hash = targetPart.indexOf("#");
   const target = (hash >= 0 ? targetPart.slice(0, hash) : targetPart).trim();
+  const headingPart =
+    hash >= 0 ? targetPart.slice(hash + 1).trim() : "";
   if (!target) return null;
-  return { target, label: labelPart ? labelPart : null };
+  return {
+    target,
+    label: labelPart ? labelPart : null,
+    heading: headingPart ? headingPart : null,
+  };
 }
 
 /**
@@ -61,12 +69,14 @@ function stripMarkdownExt(value: string): string {
 /**
  * Resolve a wiki-link target against notes in the opened folder: sub-path
  * (`docs/spec`), file name with extension, or the extension-less title all
- * match case-insensitively. No filesystem lookup happens here; App opens the
- * resolved note only after the allow-list accepts its absolute path.
+ * match case-insensitively. Bare targets prefer a note in the same folder as
+ * `fromPath`. No filesystem lookup happens here; App opens the resolved note
+ * only after the allow-list accepts its absolute path.
  */
 export function resolveWikiNote(
   notes: WorkspaceNote[],
   target: string,
+  fromPath?: string | null,
 ): WorkspaceNote | null {
   const cleaned = target
     .trim()
@@ -77,23 +87,43 @@ export function resolveWikiNote(
   const wanted = cleaned.toLowerCase();
   const wantedTitle = stripMarkdownExt(wanted);
 
-  const exactRel = notes.find((note) => {
+  const matchesPath = (note: WorkspaceNote) => {
     const rel = note.relPath.toLowerCase();
     return rel === wanted || stripMarkdownExt(rel) === wantedTitle;
-  });
+  };
+  const matchesName = (note: WorkspaceNote) =>
+    note.fileName.toLowerCase() === wanted;
+  const matchesTitle = (note: WorkspaceNote) => {
+    const title = note.title.toLowerCase();
+    return title === wanted || title === wantedTitle;
+  };
+
+  const exactRel = notes.find(matchesPath);
   if (exactRel) return exactRel;
 
-  const exactName = notes.find(
-    (note) => note.fileName.toLowerCase() === wanted,
-  );
+  // Bare links (`[[笔记]]`) prefer a sibling note over a same-named note in
+  // another folder, matching Obsidian's ambiguity rule.
+  if (fromPath && !cleaned.includes("/")) {
+    const fromDir = dirnameLower(fromPath);
+    const sameDir = notes.find(
+      (note) =>
+        dirnameLower(note.absolutePath) === fromDir &&
+        (matchesName(note) || matchesTitle(note)),
+    );
+    if (sameDir) return sameDir;
+  }
+
+  const exactName = notes.find(matchesName);
   if (exactName) return exactName;
 
-  const byTitle = notes.find(
-    (note) =>
-      note.title.toLowerCase() === wanted ||
-      note.title.toLowerCase() === wantedTitle,
-  );
+  const byTitle = notes.find(matchesTitle);
   return byTitle ?? null;
+}
+
+function dirnameLower(path: string): string {
+  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  const index = normalized.lastIndexOf("/");
+  return (index < 0 ? "" : normalized.slice(0, index)).toLowerCase();
 }
 
 /** Markdown written into the document when a completion is accepted. */

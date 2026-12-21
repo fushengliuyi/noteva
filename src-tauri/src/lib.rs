@@ -153,6 +153,7 @@ pub fn run() {
             commands::paths::create_path_entry,
             commands::paths::reveal_in_file_manager,
             commands::paths::read_image_data_url,
+            commands::paths::authorize_document_image,
             commands::paths::rename_path,
             commands::paths::trash_path,
             commands::paths::list_pinned_files,

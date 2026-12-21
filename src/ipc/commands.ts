@@ -83,6 +83,12 @@ export interface NotevaIpcClient {
    * against the document's folder and refuses anything outside it.
    */
   readImageDataUrl(docPath: string, relPath: string): Promise<string>;
+  /**
+   * Resolve a document image reference (relative path, legacy absolute path or
+   * `file:///` URI) through the Rust session allow-list. Returns the absolute
+   * path when authorized and present, or null when it must stay unread.
+   */
+  authorizeDocumentImage(docPath: string, src: string): Promise<string | null>;
 
   // Crash drafts (keyed by absolute path)
   writeCrashDraft(params: {

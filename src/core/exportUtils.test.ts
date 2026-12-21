@@ -5,6 +5,7 @@ import {
   expandTocHtml,
   htmlExportFileName,
   inlineLocalImages,
+  renderFootnotesForExport,
   renderMathInHtml,
 } from "./exportUtils";
 import { markdownToHtml } from "./markdownCodec";
@@ -141,6 +142,47 @@ describe("htmlExportFileName", () => {
     expect(htmlExportFileName("周报.md")).toBe("周报.html");
     expect(htmlExportFileName("notes.markdown")).toBe("notes.html");
     expect(htmlExportFileName("README")).toBe("README.html");
+  });
+});
+
+describe("footnote export", () => {
+  it("renders numbered sup links and a footnotes section with backlinks", () => {
+    const md = [
+      "正文[^b] 与[^a]，再引[^b]。",
+      "",
+      "[^a]: 第一条 **说明**。",
+      "",
+      "[^b]: 第二条，含 *斜体*。",
+      "",
+    ].join("\n");
+    const html = renderFootnotesForExport(markdownToHtml(md));
+
+    expect(html).toContain('<sup class="footnote-ref"><a id="fnref-1" href="#fn-1">1</a></sup>');
+    expect(html).toContain('<sup class="footnote-ref"><a id="fnref-2" href="#fn-2">2</a></sup>');
+    expect(html).toContain('id="fnref-1-2" href="#fn-1"');
+    expect(html).toContain('<section class="footnotes" aria-label="脚注">');
+    expect(html).toContain('<ol class="footnotes-list">');
+    expect(html).toContain('<li id="fn-1" class="footnote-item">');
+    expect(html).toContain("第一条 <strong>说明</strong>。");
+    expect(html).toContain('href="#fnref-1"');
+    expect(html).toContain('href="#fnref-1-2"');
+    expect(html).toContain('href="#fnref-2"');
+    expect(html).not.toContain('data-type="footnote-def"');
+    expect(html).not.toContain('data-type="footnote-ref"');
+  });
+
+  it("leaves documents without footnotes byte-for-byte unchanged", () => {
+    const html = markdownToHtml("# 标题\n\n普通段落");
+    expect(renderFootnotesForExport(html)).toBe(html);
+  });
+
+  it("is included by buildStandaloneHtml with footnote styles", () => {
+    const out = buildStandaloneHtml(
+      session("正文[^1]\n\n[^1]: 脚注内容。\n"),
+    );
+    expect(out).toContain('<sup class="footnote-ref"><a id="fnref-1" href="#fn-1">1</a></sup>');
+    expect(out).toContain('<section class="footnotes" aria-label="脚注">');
+    expect(out).toContain(".footnotes");
   });
 });
 

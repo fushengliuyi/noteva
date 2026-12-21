@@ -28,14 +28,22 @@ describe("wiki link parsing", () => {
     expect(parseWikiLinkInner("架构设计")).toEqual({
       target: "架构设计",
       label: null,
+      heading: null,
     });
     expect(parseWikiLinkInner("架构设计|显示名")).toEqual({
       target: "架构设计",
       label: "显示名",
+      heading: null,
     });
     expect(parseWikiLinkInner("架构设计#概览|别名")).toEqual({
       target: "架构设计",
       label: "别名",
+      heading: "概览",
+    });
+    expect(parseWikiLinkInner("SPEC#Install")).toEqual({
+      target: "SPEC",
+      label: null,
+      heading: "Install",
     });
     expect(parseWikiLinkInner("|alias")).toBeNull();
     expect(parseWikiLinkInner("  ")).toBeNull();
@@ -71,6 +79,33 @@ describe("wiki link parsing", () => {
     expect(resolveWikiNote(notes, "docs/spec")?.relPath).toBe("docs/spec.md");
     expect(resolveWikiNote(notes, "missing")).toBeNull();
     expect(resolveWikiNote(notes, "")).toBeNull();
+  });
+
+  it("prefers a same-directory note for bare targets", () => {
+    const duplicated: WorkspaceNote[] = [
+      {
+        relPath: "a/note.md",
+        fileName: "note.md",
+        title: "note",
+        absolutePath: "F:/Notes/a/note.md",
+      },
+      {
+        relPath: "b/note.md",
+        fileName: "note.md",
+        title: "note",
+        absolutePath: "F:/Notes/b/note.md",
+      },
+    ];
+    expect(
+      resolveWikiNote(duplicated, "NOTE", "F:/Notes/b/current.md")?.relPath,
+    ).toBe("b/note.md");
+    expect(
+      resolveWikiNote(duplicated, "NOTE", "F:/Notes/c/current.md")?.relPath,
+    ).toBe("a/note.md");
+    // Explicit sub-paths still win regardless of the current folder.
+    expect(
+      resolveWikiNote(duplicated, "a/note", "F:/Notes/b/current.md")?.relPath,
+    ).toBe("a/note.md");
   });
 
   it("formats the inserted link without duplicating extensions", () => {

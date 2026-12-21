@@ -45,6 +45,7 @@ export {
   NotevaTableHeader,
 } from "./markdown/extensions";
 export { RawHtmlBlock, RawHtmlInline } from "./extensions/RawHtml";
+export { FootnoteDef, FootnoteRef } from "./extensions/Footnote";
 
 interface MarkdownEditorProps {
   /** Absolute path of the document, used to place pasted images beside it. */
@@ -69,7 +70,7 @@ interface MarkdownEditorProps {
   /** Markdown notes in the open folder, offered by `[[` completion. */
   workspaceNotes?: WorkspaceNote[];
   /** Ctrl+click on a `[[wiki-link]]`; App resolves and opens the target. */
-  onOpenWikiLink?: (target: string) => void;
+  onOpenWikiLink?: (target: string, heading?: string | null) => void;
   /** Drag & drop asked for an archived image to be inserted at the caret. */
   pendingImageInsert?: {
     src: string;

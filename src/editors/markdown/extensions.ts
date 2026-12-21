@@ -1,8 +1,10 @@
 import { Extension, mergeAttributes, Node } from "@tiptap/core";
+import type { NodeViewRendererProps } from "@tiptap/core";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Node as PMNode } from "@tiptap/pm/model";
-import Image from "@tiptap/extension-image";
+import type { NodeView } from "@tiptap/pm/view";
+import Image, { type ImageOptions } from "@tiptap/extension-image";
 import TableHeader from "@tiptap/extension-table-header";
 import TableCell from "@tiptap/extension-table-cell";
 import {
@@ -10,6 +12,12 @@ import {
   encodeHtmlSource,
   RAW_HTML_SOURCE_ATTR,
 } from "../../core/htmlSafety";
+import {
+  formatImageWidthCss,
+  isLocalImageSrc,
+  normalizeImageHeight,
+  normalizeImageWidth,
+} from "../../core/imagePath";
 
 const ALIGN_VALUES = new Set(["left", "center", "right"]);
 
@@ -74,7 +82,167 @@ export const NotevaTableHeader = TableHeader.extend({
  * Image node that remembers the original relative Markdown path. The DOM `src`
  * may be an asset:// display URL, while `mdSrc` is what gets written back.
  */
-export const MarkdownImage = Image.extend({
+export interface MarkdownImageOptions extends ImageOptions {
+  /** Authorize a local image reference and return its loadable display URL. */
+  resolveLocalImage?: ((mdSrc: string) => Promise<string | null>) | null;
+}
+
+function applyImageSizeToDom(
+  img: HTMLImageElement,
+  attrs: Record<string, unknown>,
+): void {
+  const width = normalizeImageWidth(attrs.width);
+  const height = normalizeImageHeight(attrs.height);
+  if (width) {
+    img.setAttribute("width", width);
+    img.setAttribute("data-width", width);
+    img.style.width = formatImageWidthCss(width);
+  } else {
+    img.removeAttribute("width");
+    img.removeAttribute("data-width");
+    img.style.removeProperty("width");
+  }
+  if (height) {
+    img.setAttribute("height", height);
+    img.setAttribute("data-height", height);
+    img.style.height = `${height}px`;
+  } else {
+    img.removeAttribute("height");
+    img.removeAttribute("data-height");
+    img.style.removeProperty("height");
+  }
+}
+
+function createImageNodeView(
+  props: NodeViewRendererProps,
+  options: MarkdownImageOptions,
+): NodeView {
+  let current: PMNode = props.node;
+  let disposed = false;
+  let requestId = 0;
+
+  const root = document.createElement("span");
+  root.className = "noteva-image-node";
+  root.setAttribute("contenteditable", "false");
+
+  const img = document.createElement("img");
+  const configuredClass = options.HTMLAttributes?.class;
+  img.className =
+    typeof configuredClass === "string" && configuredClass
+      ? configuredClass
+      : "noteva-inline-img";
+  img.draggable = false;
+
+  const missing = document.createElement("span");
+  missing.className = "noteva-image-missing";
+  missing.textContent = "图片无法读取";
+  missing.hidden = true;
+
+  root.append(img, missing);
+
+  const setMissing = (value: boolean) => {
+    root.classList.toggle("is-missing", value);
+    missing.hidden = !value;
+    img.hidden = value;
+    if (value) img.removeAttribute("src");
+  };
+
+  const syncAttributes = (node: PMNode) => {
+    const attrs = node.attrs as Record<string, unknown>;
+    img.alt = String(attrs.alt ?? "");
+    applyImageSizeToDom(img, attrs);
+    if (attrs.title) img.setAttribute("title", String(attrs.title));
+    else img.removeAttribute("title");
+    const mdSrc = typeof attrs.mdSrc === "string" ? attrs.mdSrc : "";
+    if (mdSrc) img.setAttribute("data-md-src", mdSrc);
+    else img.removeAttribute("data-md-src");
+    if (attrs.syntax === "pipe" || attrs.syntax === "wiki") {
+      img.setAttribute("data-md-syntax", attrs.syntax);
+    } else {
+      img.removeAttribute("data-md-syntax");
+    }
+  };
+
+  const loadNode = async (node: PMNode) => {
+    const request = ++requestId;
+    const attrs = node.attrs as Record<string, unknown>;
+    const rawSrc = typeof attrs.src === "string" ? attrs.src.trim() : "";
+    const mdSrc = typeof attrs.mdSrc === "string" ? attrs.mdSrc.trim() : "";
+
+    setMissing(false);
+    if (
+      rawSrc &&
+      (rawSrc !== mdSrc || !isLocalImageSrc(rawSrc) || !options.resolveLocalImage)
+    ) {
+      img.src = rawSrc;
+      return;
+    }
+    if (!mdSrc) {
+      setMissing(true);
+      return;
+    }
+    if (!options.resolveLocalImage) {
+      img.src = mdSrc;
+      return;
+    }
+
+    img.removeAttribute("src");
+    let resolved: string | null = null;
+    try {
+      resolved = await options.resolveLocalImage(mdSrc);
+    } catch {
+      resolved = null;
+    }
+    if (disposed || request !== requestId) return;
+    if (resolved) {
+      setMissing(false);
+      img.src = resolved;
+    } else {
+      setMissing(true);
+    }
+  };
+
+  img.addEventListener("load", () => {
+    if (!disposed) setMissing(false);
+  });
+  img.addEventListener("error", () => {
+    if (!disposed) setMissing(true);
+  });
+
+  syncAttributes(current);
+  void loadNode(current);
+
+  return {
+    dom: root,
+    update(updated: PMNode): boolean {
+      if (updated.type.name !== "image") return false;
+      const previous = current;
+      current = updated;
+      syncAttributes(current);
+      if (
+        updated.attrs.src !== previous.attrs.src ||
+        updated.attrs.mdSrc !== previous.attrs.mdSrc
+      ) {
+        void loadNode(current);
+      }
+      return true;
+    },
+    ignoreMutation(): boolean {
+      return true;
+    },
+    destroy() {
+      disposed = true;
+    },
+  };
+}
+
+export const MarkdownImage = Image.extend<MarkdownImageOptions>({
+  addOptions() {
+    return {
+      ...(this.parent?.() ?? {}),
+      resolveLocalImage: null,
+    };
+  },
   addAttributes() {
     return {
       ...this.parent?.(),
@@ -88,25 +256,53 @@ export const MarkdownImage = Image.extend({
       },
       width: {
         default: null,
-        // Custom widths come from `<img width="50%">` written by the serializer.
+        // Percent widths come from `<img width="50%">`; pixel widths come from
+        // Obsidian `![alt|300]` / `![[img|300]]` syntax.
         parseHTML: (element: HTMLElement) => {
           const raw = (
             element.getAttribute("data-width") ??
             element.getAttribute("width") ??
             ""
           ).trim();
-          const match = raw.match(/^(\d{1,3})%$/);
-          if (!match) return null;
-          const value = Number(match[1]);
-          if (value <= 0 || value > 100) return null;
-          // 100% is the default: treat it as "no custom width" so saving keeps
-          // the compact `![alt](src)` form.
-          return value === 100 ? null : `${value}%`;
+          return normalizeImageWidth(raw);
         },
         renderHTML: (attributes: Record<string, unknown>) => {
-          const value = String(attributes.width ?? "").trim();
-          if (!/^(\d{1,3})%$/.test(value)) return {};
-          return { "data-width": value, style: `width: ${value};` };
+          const value = normalizeImageWidth(attributes.width);
+          if (!value) return {};
+          return {
+            "data-width": value,
+            width: value,
+            style: `width: ${formatImageWidthCss(value)};`,
+          };
+        },
+      },
+      height: {
+        default: null,
+        parseHTML: (element: HTMLElement) => {
+          const raw = (
+            element.getAttribute("data-height") ??
+            element.getAttribute("height") ??
+            ""
+          ).trim();
+          return normalizeImageHeight(raw);
+        },
+        renderHTML: (attributes: Record<string, unknown>) => {
+          const value = normalizeImageHeight(attributes.height);
+          if (!value) return {};
+          return { "data-height": value, height: value };
+        },
+      },
+      syntax: {
+        default: null,
+        parseHTML: (element: HTMLElement) => {
+          const raw = element.getAttribute("data-md-syntax");
+          return raw === "pipe" || raw === "wiki" ? raw : null;
+        },
+        renderHTML: (attributes: Record<string, unknown>) => {
+          const value = String(attributes.syntax ?? "");
+          return value === "pipe" || value === "wiki"
+            ? { "data-md-syntax": value }
+            : {};
         },
       },
       rawSource: {
@@ -123,6 +319,10 @@ export const MarkdownImage = Image.extend({
         },
       },
     };
+  },
+  addNodeView() {
+    return (props: NodeViewRendererProps) =>
+      createImageNodeView(props, this.options);
   },
 });
 

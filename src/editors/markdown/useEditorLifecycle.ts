@@ -276,10 +276,10 @@ export function useEditorLifecycle({
   // Smooth jump to heading when user clicks an item in the Outline drawer.
   useEffect(() => {
     if (!jumpToHeadingText || !scrollWrapRef.current) return;
-    const label = jumpToHeadingText.text.trim();
+    const label = jumpToHeadingText.text.trim().toLowerCase();
     const matches = Array.from(
       scrollWrapRef.current.querySelectorAll("h1, h2, h3, h4, h5, h6"),
-    ).filter((el) => el.textContent?.trim() === label);
+    ).filter((el) => (el.textContent ?? "").trim().toLowerCase() === label);
     const target = matches[jumpToHeadingText.occurrence];
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "center" });

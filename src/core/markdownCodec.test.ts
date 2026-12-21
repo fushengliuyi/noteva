@@ -860,3 +860,166 @@ describe("markdownCodec raw HTML and hard breaks", () => {
     expect(md).toBe(`${source}\n`);
   });
 });
+
+describe("markdownCodec footnotes", () => {
+  it("numbers references by first occurrence and renders definition content", () => {
+    const md = [
+      "正文[^b] 与[^a]，再引[^b]。",
+      "",
+      "[^a]: 第一行 **粗体**",
+      "    续行",
+      "",
+      "    第二段",
+      "",
+      "[^b]: 第二个 *脚注*。",
+      "",
+    ].join("\n");
+
+    const html = markdownToHtml(md);
+    expect(html).toContain(
+      '<sup data-type="footnote-ref" data-footnote-id="b" data-footnote-number="1">1</sup>',
+    );
+    expect(html).toContain(
+      '<sup data-type="footnote-ref" data-footnote-id="a" data-footnote-number="2">2</sup>',
+    );
+    expect(html.match(/data-footnote-id="b" data-footnote-number="1"/g)?.length).toBe(2);
+    expect(html).toContain('data-footnote-id="a" data-footnote-number="2"');
+    expect(html).toContain("<strong>粗体</strong>");
+    expect(html).toContain("<em>脚注</em>");
+    expect(html).toContain("<p>第二段</p>");
+  });
+
+  it("round-trips footnote ids, source and order", () => {
+    const json = {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "见" },
+            { type: "footnoteRef", attrs: { id: "note-a" } },
+            { type: "text", text: "与" },
+            { type: "footnoteRef", attrs: { id: "1" } },
+          ],
+        },
+        {
+          type: "footnoteDef",
+          attrs: {
+            id: "note-a",
+            source: "[^note-a]: 第一行 **粗**\n    续行",
+            gapAfter: "\n",
+          },
+        },
+        {
+          type: "footnoteDef",
+          attrs: {
+            id: "1",
+            source: "[^1]: 第二条",
+            gapAfter: "\n",
+          },
+        },
+      ],
+    };
+    expect(tiptapJsonToMarkdown(json)).toBe(
+      "见[^note-a]与[^1]\n\n[^note-a]: 第一行 **粗**\n    续行\n[^1]: 第二条\n",
+    );
+  });
+});
+
+describe("markdownCodec Obsidian images", () => {
+  it("parses pipe widths/heights and writes the original Markdown syntax back", () => {
+    const html = markdownToHtml("![alt|300](img.png)");
+    expect(html).toContain('alt="alt"');
+    expect(html).not.toContain('alt="alt|300"');
+    expect(html).toContain('width="300"');
+    expect(html).toContain('data-md-syntax="pipe"');
+    expect(html).toContain('data-md-src="img.png"');
+
+    expect(
+      tiptapJsonToMarkdown({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "image",
+                attrs: {
+                  alt: "alt",
+                  mdSrc: "img.png?lastModify=1",
+                  width: "300",
+                  height: "200",
+                  syntax: "pipe",
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    ).toBe("![alt|300x200](img.png?lastModify=1)\n");
+  });
+
+  it("parses wiki image embeds while leaving note embeds as text", () => {
+    const html = markdownToHtml("![[img.png|300]] 与 ![[笔记]]");
+    expect(html).toContain('data-md-syntax="wiki"');
+    expect(html).toContain('width="300"');
+    expect(html).toContain('data-md-src="img.png"');
+    expect(html).toContain("![[笔记]]");
+
+    expect(
+      tiptapJsonToMarkdown({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "image",
+                attrs: {
+                  alt: "img.png",
+                  mdSrc: "img.png?x=1",
+                  width: "300",
+                  syntax: "wiki",
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    ).toBe("![[img.png?x=1|300]]\n");
+  });
+
+  it("keeps query/hash in mdSrc while passing the original reference to the resolver", () => {
+    const seen: string[] = [];
+    const html = markdownToHtml(
+      "![a](assets/pic.png?lastModify=1712#frag)",
+      {
+        resolveImageSrc: (raw) => {
+          seen.push(raw);
+          return "asset://resolved";
+        },
+      },
+    );
+    expect(seen).toEqual(["assets/pic.png?lastModify=1712#frag"]);
+    expect(html).toContain(
+      'data-md-src="assets/pic.png?lastModify=1712#frag"',
+    );
+    expect(html).toContain('src="asset://resolved"');
+  });
+
+  it("marks legacy absolute and file:// images as local mdSrc references", () => {
+    const html = markdownToHtml(
+      "![a](C:\\notes\\a.png) ![b](file:///C:/notes/b.png)",
+    );
+    expect(html).toContain('data-md-src="C:\\notes\\a.png"');
+    expect(html).toContain('data-md-src="file:///C:/notes/b.png"');
+  });
+
+  it("removes unchecked local src while the editor authorizes asynchronously", () => {
+    const html = markdownToHtml("![a](assets/a.png)", {
+      resolveImageSrc: () => null,
+    });
+    expect(html).toContain('data-md-src="assets/a.png"');
+    expect(html).not.toMatch(/\ssrc="assets\/a\.png"/);
+  });
+});

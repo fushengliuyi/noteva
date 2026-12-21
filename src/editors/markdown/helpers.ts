@@ -5,7 +5,7 @@ import type { Node as PMNode } from "@tiptap/pm/model";
 import { outdentWidth } from "../../core/codeIndent";
 import { planSiblingMove } from "../../core/blockMove";
 import type { WorkspaceNote } from "../../types/workspace";
-import { ipc, resolveLocalImageUrl } from "../../ipc/bridge";
+import { ipc } from "../../ipc/bridge";
 
 export type EditorInstance = NonNullable<ReturnType<typeof useEditor>>;
 
@@ -48,19 +48,14 @@ export const MOVABLE_TOP_LEVEL = new Set([
 ]);
 
 /**
- * Give markdownToHtml a resolver so relative images in a saved document render
- * in the WYSIWYG view while the file keeps its relative path.
+ * On desktop, local image references are authorized and loaded by the image
+ * NodeView through the Rust session allow-list, so markdownToHtml keeps the
+ * original `mdSrc` without pointing the WebView at an unchecked path.
  */
 export function imageOptionsForPath(docPath?: string | null) {
-  if (!docPath) return undefined;
-  const sep = Math.max(docPath.lastIndexOf("/"), docPath.lastIndexOf("\\"));
-  if (sep <= 0) return undefined;
-  const dir = docPath.slice(0, sep);
+  if (!docPath || !ipc.isDesktopRuntime) return undefined;
   return {
-    resolveImageSrc: (relative: string): string | null => {
-      if (!ipc.isDesktopRuntime) return null;
-      return resolveLocalImageUrl(`${dir}/${relative.replace(/^\.\//, "")}`);
-    },
+    resolveImageSrc: (_relative: string): string | null => null,
   };
 }
 

@@ -58,7 +58,7 @@ interface EditorHostProps {
   /** Markdown notes in the open folder, offered by `[[` completion. */
   workspaceNotes?: WorkspaceNote[];
   /** Ctrl+click on a `[[wiki-link]]` inside the rich editor. */
-  onOpenWikiLink?: (target: string) => void;
+  onOpenWikiLink?: (target: string, heading?: string | null) => void;
   /** Drag-drop image archived into assets/, to insert at the caret. */
   pendingImageInsert?: {
     src: string;

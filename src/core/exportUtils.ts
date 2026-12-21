@@ -1,7 +1,8 @@
 import type { DocumentSession } from "../types/document";
 import { extractFrontmatter } from "./frontmatter";
+import { footnoteNumberMap } from "./footnotes";
+import { isLocalImageSrc } from "./imagePath";
 import { markdownToHtml } from "./markdownCodec";
-import { resolveDocumentLink } from "./paths";
 
 function escapeHtml(text: string): string {
   return text
@@ -111,10 +112,101 @@ export async function renderMathInHtml(html: string): Promise<string> {
   return doc.body.innerHTML;
 }
 
+/**
+ * Turn footnote nodes into semantic HTML for export/copy: numbered
+ * `<sup><a href="#fn-N">N</a></sup>` references plus a `<section class="footnotes">`
+ * at the end. Documents without footnotes are returned byte-for-byte unchanged.
+ */
+export function renderFootnotesForExport(html: string): string {
+  if (
+    !html.includes('data-type="footnote-ref"') &&
+    !html.includes('data-type="footnote-def"')
+  ) {
+    return html;
+  }
+  const doc = new DOMParser().parseFromString(
+    `<body>${html}</body>`,
+    "text/html",
+  );
+  const refEls = Array.from(
+    doc.querySelectorAll('[data-type="footnote-ref"]'),
+  );
+  const defEls = Array.from(
+    doc.querySelectorAll('[data-type="footnote-def"]'),
+  );
+  if (refEls.length === 0 && defEls.length === 0) return html;
+
+  const numbers = footnoteNumberMap(
+    refEls.map((el) => el.getAttribute("data-footnote-id") ?? ""),
+    defEls.map((el) => el.getAttribute("data-footnote-id") ?? ""),
+  );
+  const refCounts = new Map<string, number>();
+  const anchorsById = new Map<string, string[]>();
+
+  refEls.forEach((el) => {
+    const id = el.getAttribute("data-footnote-id") ?? "";
+    const number = numbers.get(id);
+    if (!number) return;
+    const count = (refCounts.get(id) ?? 0) + 1;
+    refCounts.set(id, count);
+    const anchorId = count === 1 ? `fnref-${number}` : `fnref-${number}-${count}`;
+    const anchors = anchorsById.get(id) ?? [];
+    anchors.push(anchorId);
+    anchorsById.set(id, anchors);
+
+    const sup = doc.createElement("sup");
+    sup.className = "footnote-ref";
+    const link = doc.createElement("a");
+    link.id = anchorId;
+    link.href = `#fn-${number}`;
+    link.textContent = String(number);
+    sup.appendChild(link);
+    el.replaceWith(sup);
+  });
+
+  const items: HTMLLIElement[] = [];
+  defEls.forEach((el) => {
+    const id = el.getAttribute("data-footnote-id") ?? "";
+    const number = numbers.get(id);
+    if (!number) return;
+    const item = doc.createElement("li");
+    item.id = `fn-${number}`;
+    item.className = "footnote-item";
+    const body = doc.createElement("div");
+    body.className = "footnote-body";
+    body.innerHTML = el.innerHTML;
+    item.appendChild(body);
+    const anchors = anchorsById.get(id) ?? [];
+    anchors.forEach((anchorId, index) => {
+      const back = doc.createElement("a");
+      back.className = "footnote-backref";
+      back.href = `#${anchorId}`;
+      back.setAttribute("aria-label", "返回正文");
+      back.textContent = index === 0 ? "↩" : `↩${index + 1}`;
+      item.appendChild(doc.createTextNode(" "));
+      item.appendChild(back);
+    });
+    items.push(item);
+  });
+  defEls.forEach((el) => el.remove());
+
+  if (items.length > 0) {
+    const section = doc.createElement("section");
+    section.className = "footnotes";
+    section.setAttribute("aria-label", "脚注");
+    const list = doc.createElement("ol");
+    list.className = "footnotes-list";
+    items.forEach((item) => list.appendChild(item));
+    section.appendChild(list);
+    doc.body.appendChild(section);
+  }
+  return doc.body.innerHTML;
+}
+
 function buildRenderedBodyHtml(session: DocumentSession): string {
   if (session.editorKind === "md") {
     const { body } = extractFrontmatter(session.content);
-    return expandTocHtml(markdownToHtml(body));
+    return expandTocHtml(renderFootnotesForExport(markdownToHtml(body)));
   }
   return `<pre><code>${escapeHtml(session.content)}</code></pre>`;
 }
@@ -140,7 +232,7 @@ export async function inlineLocalImages(
   await Promise.all(
     images.map(async (img) => {
       const src = img.getAttribute("src") ?? "";
-      if (!resolveDocumentLink(docPath, src)) return; // remote/absolute src
+      if (!isLocalImageSrc(src)) return; // remote/data src
       try {
         const dataUrl = await readImageData(docPath, src);
         if (dataUrl.startsWith("data:")) img.setAttribute("src", dataUrl);
@@ -304,6 +396,24 @@ function composeStandaloneHtml(title: string, bodyHtml: string): string {
     .math-block { margin: 14px 0; text-align: center; overflow-x: auto; }
     .math-inline { display: inline-block; vertical-align: middle; }
     .katex-error { color: #b91c1c; }
+    /* Footnotes expanded from [^id] references and definitions. */
+    .footnote-ref a {
+      color: #1d4ed8;
+      text-decoration: none;
+      font-size: 0.78em;
+    }
+    .footnotes {
+      margin-top: 40px;
+      padding-top: 16px;
+      border-top: 1px solid #e2e8f0;
+      color: #475569;
+      font-size: 0.9em;
+    }
+    .footnotes-list { margin: 0; padding-left: 1.4em; }
+    .footnote-item { margin: 8px 0; }
+    .footnote-body p { margin: 0 0 6px; }
+    .footnote-body > :last-child { margin-bottom: 0; }
+    .footnote-backref { color: #1d4ed8; text-decoration: none; margin-left: 4px; }
   </style>
 </head>
 <body>
