@@ -2,7 +2,7 @@ import { lazy, Suspense } from "react";
 import { AlertTriangle, RotateCcw } from "lucide-react";
 import { EditorErrorBoundary } from "../components/EditorErrorBoundary";
 import { languageFor } from "../core/fileKind";
-import { canPreviewHtml } from "../core/staticHtmlSafety";
+import { htmlPreviewState } from "../core/staticHtmlSafety";
 import type { PaneId } from "../core/paneLayout";
 import type { CrashDraftRecord, DocumentSession } from "../types/document";
 import type { WorkspaceNote } from "../types/workspace";
@@ -132,10 +132,7 @@ export function EditorHost({
     session.editorKind === "code" &&
     !readOnly &&
     htmlPreviewMode &&
-    canPreviewHtml(
-      session.extension,
-      session.sizeBytes || session.content.length,
-    );
+    htmlPreviewState(session.extension, session.content) !== "none";
 
   return (
     <div className="editor-host">

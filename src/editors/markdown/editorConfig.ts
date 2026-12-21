@@ -717,7 +717,7 @@ export function buildEditorConfig(
         );
       }
     },
-    onBlur: () => {
+    onBlur: ({ event }) => {
       // A lost focus can leave an IME composition flag stuck; recover so typing
       // continues to propagate to autosave.
       if (isComposingRef.current) {
@@ -725,7 +725,12 @@ export function buildEditorConfig(
         queueMicrotask(flushPendingEmit);
       }
       slash.closeSlash();
-      wiki.closeWiki();
+      // The embed picker owns a filter input; moving focus into the portal
+      // must not dismiss the menu.
+      const related = event?.relatedTarget;
+      const intoWikiMenu =
+        related instanceof Element && Boolean(related.closest(".wiki-menu"));
+      if (!intoWikiMenu) wiki.closeWiki();
       // Focus moved into the link URL input — that popover lives inside the
       // floating toolbar, so keep it mounted while the user types a URL.
       if (bubble.linkInputOpenRef.current) return;

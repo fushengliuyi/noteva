@@ -112,6 +112,7 @@ function createNoteEmbedNodeView(
   meta.className = "noteva-note-embed-meta";
   const summary = document.createElement("div");
   summary.className = "noteva-note-embed-summary";
+  summary.hidden = true;
   body.append(title, meta, summary);
 
   const open = document.createElement("button");
@@ -161,6 +162,7 @@ function createNoteEmbedNodeView(
 
     const id = ++requestId;
     summary.textContent = "";
+    summary.hidden = true;
     if (!note) return;
     void loadSummary(note.absolutePath, options.readSummary).then((text) => {
       if (disposed || id !== requestId) return;

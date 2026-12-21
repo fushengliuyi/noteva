@@ -3,6 +3,7 @@ import {
   canPreviewHtml,
   HTML_PREVIEW_CSP,
   HTML_PREVIEW_MAX_BYTES,
+  htmlPreviewState,
   sanitizeCss,
   sanitizeStaticHtmlDocument,
 } from "./staticHtmlSafety";
@@ -132,6 +133,106 @@ describe("sanitizeStaticHtmlDocument", () => {
     expect(csp).toBe(headStart + "<head>".length);
     expect(charset).toBeGreaterThan(csp);
   });
+
+  it("cannot inject markup through SVG/MathML style text", () => {
+    const payloads = [
+      `<svg><style>&lt;/style&gt;&lt;script&gt;alert(1)&lt;/script&gt;</style></svg>`,
+      `<math><style>&lt;/style&gt;&lt;img src=x onerror=alert(1)&gt;</style></math>`,
+      `<svg><style>&lt;/style&gt;&lt;meta http-equiv="refresh" content="0;url=https://example.com"&gt;</style></svg>`,
+      `<svg><style>&lt;/style&gt;&lt;iframe src="https://example.com"&gt;&lt;/iframe&gt;</style></svg>`,
+      `<svg><style>&lt;/style&gt;&lt;link rel="stylesheet" href="https://example.com/a.css"&gt;</style></svg>`,
+      `<math><style>&lt;/style&gt;&lt;base href="https://example.com/"&gt;</style></math>`,
+    ];
+    for (const payload of payloads) {
+      const html = clean(payload);
+      expect(html).not.toMatch(/<script/i);
+      expect(html).not.toMatch(/<iframe/i);
+      expect(html).not.toMatch(/<link/i);
+      expect(html).not.toMatch(/<base/i);
+      expect(html).not.toContain('http-equiv="refresh"');
+      expect(html).not.toContain("<img src=x");
+      expect(html).not.toContain("alert(1)");
+      expect(html).not.toContain("https://example.com");
+    }
+
+    const svgStyle = clean(
+      `<svg><style>.x{color:red}</style><desc><style>.y{color:blue}</style></desc></svg>`,
+    );
+    expect(svgStyle).not.toContain(".x{color:red}");
+    expect(svgStyle).not.toContain(".y{color:blue}");
+  });
+
+  it("orders head styles before body styles and rejects `<` in CSS", () => {
+    const html = clean(
+      `<head><style>.x{color:red}</style></head><body><style>.x{color:blue}</style></body>`,
+    );
+    const red = html.indexOf(".x{color:red}");
+    const blue = html.indexOf(".x{color:blue}");
+    expect(red).toBeGreaterThanOrEqual(0);
+    expect(blue).toBeGreaterThan(red);
+
+    const withChild = clean("<style>.a>b{color:red}</style><div>x</div>");
+    expect(withChild).toContain(".a>b{color:red}");
+
+    expect(sanitizeCss("div{content:'<'}")).toBe("");
+    expect(sanitizeCss(".a{content:'</style><script>'}")).toBe("");
+    const inline = clean(`<div style="content:'<'">x</div>`);
+    expect(inline).not.toContain("content:");
+  });
+
+  it("allows data sources only when the parent media tag matches the MIME", () => {
+    const html = clean(`
+      <picture><source src="data:image/png;base64,AAAA"></picture>
+      <audio><source src="data:audio/mpeg;base64,AAAA"></audio>
+      <video><source src="data:video/mp4;base64,AAAA"></video>
+      <picture><source src="https://example.com/a.png"></picture>
+      <video><source src="data:audio/mpeg;base64,AAAA"></video>
+      <div><source src="data:image/png;base64,AAAA"></div>
+    `);
+    expect(html).toContain('src="data:image/png;base64,AAAA"');
+    expect(html).toContain('src="data:audio/mpeg;base64,AAAA"');
+    expect(html).toContain('src="data:video/mp4;base64,AAAA"');
+    expect(html).not.toContain("example.com");
+    expect(html).toContain(
+      '<picture><source src="data:image/png;base64,AAAA"></picture>',
+    );
+    // The video source must be the mp4 one, not the audio source.
+    const videoBlock = html.slice(html.indexOf("<video"), html.indexOf("</video>"));
+    expect(videoBlock).toContain("data:video/mp4");
+    expect(videoBlock).not.toContain("data:audio/mpeg");
+    expect(html).not.toContain("<div><source");
+    // Disallowed sources are dropped entirely rather than left as empty tags.
+    expect(html).not.toContain("<source>");
+  });
+
+  it("tightens audio MIME types and keeps only safe layout attributes", () => {
+    const html = clean(`
+      <audio src="data:audio/mpeg;base64,AAAA"></audio>
+      <audio src="data:audio/x-mpegurl;base64,AAAA"></audio>
+      <img src="data:image/png;base64,AAAA" alt="图" width="120" height="50%" width2="x">
+      <img src="data:image/png;base64,AAAA" width="abc" height="-1">
+      <details open="open"><summary>详情</summary></details>
+      <details open="false"><summary>坏值</summary></details>
+      <ol start="3"><li>三</li></ol>
+      <ol start="abc"><li>坏</li></ol>
+      <table><tr><td colspan="2" rowspan="3">格</td><td colspan="0">零</td><td colspan="1001">大</td></tr></table>
+    `);
+    expect(html).toContain('src="data:audio/mpeg;base64,AAAA"');
+    expect(html).not.toContain("x-mpegurl");
+    expect(html).toContain('alt="图"');
+    expect(html).toContain('width="120"');
+    expect(html).toContain('height="50%"');
+    expect(html).not.toContain('width="abc"');
+    expect(html).not.toContain('height="-1"');
+    expect(html).toContain("details open");
+    expect(html).not.toContain('open="false"');
+    expect(html).toContain('ol start="3"');
+    expect(html).not.toContain('start="abc"');
+    expect(html).toContain('colspan="2"');
+    expect(html).toContain('rowspan="3"');
+    expect(html).not.toContain('colspan="0"');
+    expect(html).not.toContain('colspan="1001"');
+  });
 });
 
 describe("canPreviewHtml", () => {
@@ -146,5 +247,23 @@ describe("canPreviewHtml", () => {
         `<p>${"a".repeat(HTML_PREVIEW_MAX_BYTES)}</p>`,
       ),
     ).toBeNull();
+  });
+});
+
+describe("htmlPreviewState", () => {
+  it("unifies extension, emptiness and UTF-8 byte limits", () => {
+    expect(htmlPreviewState("md", "<p>x</p>")).toBe("none");
+    expect(htmlPreviewState("html", "")).toBe("none");
+    expect(htmlPreviewState("htm", "x")).toBe("ready");
+    expect(htmlPreviewState("HTML", "a".repeat(HTML_PREVIEW_MAX_BYTES))).toBe(
+      "ready",
+    );
+    expect(
+      htmlPreviewState("html", "a".repeat(HTML_PREVIEW_MAX_BYTES + 1)),
+    ).toBe("too-large");
+    // Fewer UTF-16 code units than the cap, but more UTF-8 bytes.
+    const multibyte = "中".repeat(Math.floor(HTML_PREVIEW_MAX_BYTES / 3) + 2);
+    expect(multibyte.length).toBeLessThan(HTML_PREVIEW_MAX_BYTES);
+    expect(htmlPreviewState("html", multibyte)).toBe("too-large");
   });
 });

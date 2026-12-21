@@ -129,6 +129,27 @@
   padding: 4px 8px 6px;
 }
 
+.wiki-menu-input {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 6px;
+  padding: 6px 8px;
+  border: 0.5px solid var(--ring-hairline);
+  border-radius: 7px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.wiki-menu-input::placeholder {
+  color: var(--text-muted);
+}
+
+.wiki-menu-input:focus {
+  border-color: var(--accent);
+}
+
 .wiki-menu-item {
   width: 100%;
   display: flex;

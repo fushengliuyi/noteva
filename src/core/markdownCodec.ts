@@ -1007,6 +1007,41 @@ export function markdownToHtml(
     });
   });
 
+  // A list/task item must start with a paragraph. When a standalone embed is
+  // the first element inside an `li` (e.g. `- ![[周报]]` or `- [ ] ![[周报]]`),
+  // prepend an empty paragraph so ProseMirror keeps the item intact instead of
+  // hoisting the embed out of the list. `serializeListItem` folds it back.
+  doc.querySelectorAll('div[data-type="note-embed"]').forEach((embed) => {
+    if (
+      embed.closest(
+        '[data-type="raw-html-block"], [data-type="raw-html-inline"]',
+      )
+    ) {
+      return;
+    }
+    const parent = embed.parentElement;
+    if (!parent || parent.tagName !== "LI") return;
+    if (parent.firstElementChild !== embed) return;
+    let textBeforeIsWhitespace = true;
+    for (
+      let node = embed.previousSibling;
+      node;
+      node = node.previousSibling
+    ) {
+      if (node.nodeType === Node.COMMENT_NODE) continue;
+      if (
+        node.nodeType === Node.TEXT_NODE &&
+        (node.nodeValue ?? "").trim() === ""
+      ) {
+        continue;
+      }
+      textBeforeIsWhitespace = false;
+      break;
+    }
+    if (!textBeforeIsWhitespace) return;
+    parent.insertBefore(doc.createElement("p"), parent.firstChild);
+  });
+
   return doc.body.innerHTML;
 }
 
@@ -1239,7 +1274,17 @@ function serializeBlock(
       return `${"#".repeat(level)} ${serializeInline(node.content, ctx)}`;
     }
     case "paragraph": {
-      return serializeInline(node.content, ctx);
+      const text = serializeInline(node.content, ctx);
+      const hasImage = (node.content ?? []).some((c) => c.type === "image");
+      // A literal `![[...]]` paragraph (from an escaped source) would turn
+      // into a real embed/image on the next parse; keep it escaped.
+      if (
+        !hasImage &&
+        /^[ \t]*!\[\[[^\[\]\n]+\]\][ \t]*$/.test(text)
+      ) {
+        return text.replace(/^([ \t]*)!/, "$1\\!");
+      }
+      return text;
     }
     case "image": {
       return serializeImage(String(node.attrs?.alt ?? ""), node.attrs, ctx);
@@ -1359,24 +1404,41 @@ function serializeListItem(
   if (children.length === 0) return `${indent}${marker} `;
 
   const lines: string[] = [];
-  children.forEach((child, idx) => {
-    if (
-      child.type === "bulletList" ||
-      child.type === "orderedList" ||
-      child.type === "taskList"
-    ) {
+  const isNestedList = (child: JSONContent) =>
+    child.type === "bulletList" ||
+    child.type === "orderedList" ||
+    child.type === "taskList";
+
+  let startIndex = 0;
+  if (
+    children.length > 1 &&
+    children[0].type === "paragraph" &&
+    serializeBlock(children[0], listDepth, ctx).trim() === "" &&
+    !isNestedList(children[1])
+  ) {
+    // `- ![[周报]]`: the parser inserted a leading empty paragraph so the
+    // list item stayed valid; fold the next block onto the marker line.
+    lines.push(
+      `${indent}${marker} ${serializeBlock(children[1], listDepth, ctx)}`,
+    );
+    startIndex = 2;
+  }
+
+  for (let idx = startIndex; idx < children.length; idx++) {
+    const child = children[idx];
+    if (isNestedList(child)) {
       // Serialize the nested list relative to zero, then nest it under this
       // item's content column (2 spaces for `-`, 3 for `1.`, 4 for `10.`).
       lines.push(indentBlock(serializeBlock(child, 0, ctx), contentIndent));
     } else {
       const rendered = serializeBlock(child, listDepth, ctx);
-      if (idx === 0) {
+      if (startIndex === 0 && idx === 0) {
         lines.push(`${indent}${marker} ${rendered}`);
       } else {
         lines.push(indentBlock(rendered, contentIndent));
       }
     }
-  });
+  }
   return lines.join("\n");
 }
 

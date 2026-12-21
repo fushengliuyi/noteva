@@ -762,6 +762,7 @@ export function MarkdownEditor({
         selectedIndex={wiki.wikiSelectedIndex}
         menuRef={wiki.wikiMenuRef}
         onAccept={wiki.acceptWikiNote}
+        onQueryChange={wiki.setWikiQuery}
       />
       )}
 

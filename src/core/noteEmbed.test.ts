@@ -30,6 +30,20 @@ describe("matchNoteEmbedLine", () => {
     expect(matchNoteEmbedLine("![[ ]]")).toBeNull();
   });
 
+  it("rejects tab and 4+ space indented code", () => {
+    expect(matchNoteEmbedLine("    ![[周报]]")).toBeNull();
+    expect(matchNoteEmbedLine("\t![[周报]]")).toBeNull();
+    expect(matchNoteEmbedLine("![[周报]]")).toMatchObject({
+      source: "![[周报]]",
+    });
+    expect(matchNoteEmbedLine("   ![[周报]]")).toMatchObject({
+      source: "   ![[周报]]",
+    });
+    expect(matchNoteEmbedLine("  ![[周报]]  ")).toMatchObject({
+      source: "  ![[周报]]  ",
+    });
+  });
+
   it("formats an embed from a note title", () => {
     expect(formatNoteEmbed("周报")).toBe("![[周报]]");
   });

@@ -1003,6 +1003,44 @@ describe("markdownCodec Obsidian images", () => {
     expect(image).toContain('data-md-syntax="wiki"');
   });
 
+  it("prepends an empty paragraph before embeds inside list and task items", () => {
+    const parse = (html: string) =>
+      new window.DOMParser().parseFromString(html, "text/html");
+
+    const bullet = parse(markdownToHtml("- ![[周报]]\n"));
+    const bulletItem = bullet.querySelector("li");
+    expect(bulletItem?.children[0].tagName).toBe("P");
+    expect(bulletItem?.children[1].getAttribute("data-type")).toBe(
+      "note-embed",
+    );
+
+    const task = parse(markdownToHtml("- [ ] ![[周报]]\n"));
+    expect(task.querySelector('[data-type="taskList"]')).not.toBeNull();
+    const taskItem = task.querySelector('[data-type="taskItem"]');
+    expect(taskItem?.getAttribute("data-checked")).toBe("false");
+    expect(taskItem?.children[0].tagName).toBe("P");
+    expect(taskItem?.children[1].getAttribute("data-type")).toBe(
+      "note-embed",
+    );
+
+    const checked = parse(markdownToHtml("- [x] ![[周报]]\n"));
+    expect(
+      checked.querySelector('[data-type="taskItem"]')?.getAttribute(
+        "data-checked",
+      ),
+    ).toBe("true");
+  });
+
+  it("treats 4-space and tab indented embeds as code, not cards", () => {
+    for (const markdown of ["    ![[周报]]\n", "\t![[周报]]\n"]) {
+      const html = markdownToHtml(markdown);
+      expect(html).toContain("<pre><code");
+      expect(html).not.toContain('data-type="note-embed"');
+    }
+    expect(markdownToHtml("> ![[周报]]\n")).toContain('data-type="note-embed"');
+    expect(markdownToHtml("  ![[周报]]\n")).toContain('data-type="note-embed"');
+  });
+
   it("degrades note embeds to their source text for export", () => {
     const html = markdownToHtml("![[周报]]", undefined, {
       noteEmbedsAsText: true,

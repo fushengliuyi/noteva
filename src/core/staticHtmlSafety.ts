@@ -60,6 +60,7 @@ const ALLOWED_HTML_TAGS = new Set([
   "nav",
   "ol",
   "p",
+  "picture",
   "pre",
   "q",
   "rp",
@@ -122,6 +123,7 @@ const DROP_WITH_CONTENT = new Set([
 
 const GLOBAL_ATTRS = new Set(["class", "id", "title", "lang", "dir"]);
 
+const XHTML_NS = "http://www.w3.org/1999/xhtml";
 const SVG_NS = "http://www.w3.org/2000/svg";
 const SVG_TAG_NAMES: Record<string, string> = {
   svg: "svg",
@@ -198,6 +200,20 @@ function byteLength(value: string): number {
   return new TextEncoder().encode(value).length;
 }
 
+export type HtmlPreviewState = "none" | "ready" | "too-large";
+
+export function htmlPreviewState(
+  extension: string,
+  content: string,
+): HtmlPreviewState {
+  const ext = extension.toLowerCase();
+  if (ext !== "html" && ext !== "htm") return "none";
+  if (content.length === 0) return "none";
+  // UTF-16 length is a safe lower bound for UTF-8 byte length.
+  if (content.length > HTML_PREVIEW_MAX_BYTES) return "too-large";
+  return byteLength(content) <= HTML_PREVIEW_MAX_BYTES ? "ready" : "too-large";
+}
+
 export function canPreviewHtml(extension: string, contentSize: number): boolean {
   const ext = extension.toLowerCase();
   return (
@@ -219,9 +235,11 @@ function decodeCssEscapes(value: string): string {
 /** Remove the whole declaration/rule when it could fetch or execute. */
 export function sanitizeCss(css: string): string {
   const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  if (withoutComments.includes("<")) return "";
   const probe = decodeCssEscapes(withoutComments)
     .replace(/\s+/g, " ")
     .toLowerCase();
+  if (probe.includes("<")) return "";
   if (UNSAFE_CSS_PROBE.test(probe)) return "";
   return withoutComments;
 }
@@ -239,7 +257,7 @@ function isSafeDataImage(raw: string): boolean {
 
 function isSafeDataAudio(raw: string): boolean {
   const value = normalizeUrlForProbe(raw);
-  return /^data:audio\/[a-z0-9.+-]+(;[^,;]*)?;base64,[a-z0-9+/]+=*$/i.test(
+  return /^data:audio\/(mpeg|mp3|mp4|wav|x-wav|wave|ogg|oga|webm|flac|aac|opus)(;[^,;]*)?;base64,[a-z0-9+/]+=*$/i.test(
     value,
   );
 }
@@ -313,8 +331,12 @@ function sanitizeNode(
   const tag = element.tagName.toLowerCase();
 
   if (tag === "style") {
-    const css = sanitizeCss(element.textContent ?? "");
-    if (css.trim()) styles.push(css);
+    // Only HTML-namespace `<style>` elements are CSS. SVG/MathML `<style>`
+    // text is entity-decoded and must never be re-emitted as raw CSS.
+    if (element.namespaceURI === XHTML_NS) {
+      const css = sanitizeCss(element.textContent ?? "");
+      if (css.trim() && !styles.includes(css)) styles.push(css);
+    }
     return null;
   }
   if (tag === "svg") {
@@ -326,6 +348,23 @@ function sanitizeNode(
     const fragment = doc.createDocumentFragment();
     appendChildren(element, fragment, doc, styles);
     return fragment;
+  }
+
+  if (tag === "source") {
+    const parentTag = element.parentElement?.tagName.toLowerCase() ?? "";
+    const src = element.getAttribute("src") ?? "";
+    const safe =
+      parentTag === "picture"
+        ? isSafeDataImage(src)
+        : parentTag === "audio"
+          ? isSafeDataAudio(src)
+          : parentTag === "video"
+            ? isSafeDataVideo(src)
+            : false;
+    if (!safe) return null;
+    const source = doc.createElement("source");
+    source.setAttribute("src", src);
+    return source;
   }
 
   const out = doc.createElement(tag);
@@ -345,7 +384,7 @@ function sanitizeNode(
       if (isSafeAnchor(attr.value)) out.setAttribute("href", attr.value.trim());
       continue;
     }
-    if ((tag === "img" || tag === "source") && name === "src") {
+    if (tag === "img" && name === "src") {
       if (isSafeDataImage(attr.value)) out.setAttribute("src", attr.value);
       continue;
     }
@@ -359,6 +398,41 @@ function sanitizeNode(
     }
     if ((tag === "audio" || tag === "video") && name === "controls") {
       out.setAttribute("controls", "");
+      continue;
+    }
+    if (tag === "img") {
+      if (name === "alt") {
+        out.setAttribute("alt", attr.value);
+        continue;
+      }
+      if (
+        (name === "width" || name === "height") &&
+        /^\d{1,5}(?:\.\d{1,2})?(?:%|px)?$/.test(attr.value.trim())
+      ) {
+        out.setAttribute(name, attr.value.trim());
+        continue;
+      }
+    }
+    if (tag === "details" && name === "open") {
+      const value = attr.value.trim().toLowerCase();
+      if (value === "" || value === "open") out.setAttribute("open", "");
+      continue;
+    }
+    if (tag === "ol" && name === "start") {
+      if (/^-?\d{1,9}$/.test(attr.value.trim())) {
+        out.setAttribute("start", attr.value.trim());
+      }
+      continue;
+    }
+    if (
+      (tag === "td" || tag === "th") &&
+      (name === "colspan" || name === "rowspan")
+    ) {
+      const span = Number(attr.value.trim());
+      if (/^[1-9]\d{0,3}$/.test(attr.value.trim()) && span <= 1000) {
+        out.setAttribute(name, String(span));
+      }
+      continue;
     }
   }
   appendChildren(element, out, doc, styles);
@@ -373,6 +447,7 @@ function sanitizeSvgElement(
   const tag = element.tagName.toLowerCase();
   if (
     tag === "script" ||
+    tag === "style" ||
     tag === "foreignobject" ||
     tag === "animate" ||
     tag === "animatemotion" ||
@@ -417,17 +492,6 @@ function sanitizeSvgElement(
   return out;
 }
 
-export function sanitizeHtmlFragment(source: string): string {
-  const doc = new DOMParser().parseFromString(
-    `<!doctype html><html><body>${source}</body></html>`,
-    "text/html",
-  );
-  const styles: string[] = [];
-  const holder = doc.createElement("div");
-  appendChildren(doc.body, holder, doc, styles);
-  return holder.innerHTML;
-}
-
 const PREVIEW_BASE_CSS = [
   "html,body{margin:0;padding:0;background:#fff;color:#1f1e1b}",
   "body{padding:18px 22px 40px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;font-size:14px;line-height:1.65;word-break:break-word}",
@@ -449,13 +513,12 @@ export function sanitizeStaticHtmlDocument(source: string): string | null {
     return null;
   }
   const styles: string[] = [];
+  // Collect head styles first (in document order) so they precede body styles
+  // in the cascade; the cleaned head content itself is discarded.
+  const head = doc.createElement("div");
+  appendChildren(doc.head, head, doc, styles);
   const body = doc.createElement("div");
   appendChildren(doc.body, body, doc, styles);
-  // `<style>` elements may live in <head> as well.
-  doc.querySelectorAll("style").forEach((style) => {
-    const css = sanitizeCss(style.textContent ?? "");
-    if (css.trim() && !styles.includes(css)) styles.push(css);
-  });
   const styleTags = [PREVIEW_BASE_CSS, ...styles]
     .filter((css) => css.trim())
     .map((css) => `<style>${css}</style>`)

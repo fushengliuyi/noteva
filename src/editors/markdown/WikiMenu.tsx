@@ -9,6 +9,7 @@ interface WikiMenuProps {
   selectedIndex: number;
   menuRef: MutableRefObject<HTMLDivElement | null>;
   onAccept: (note: WorkspaceNote) => void;
+  onQueryChange: (query: string) => void;
 }
 
 export function WikiMenu({
@@ -17,6 +18,7 @@ export function WikiMenu({
   selectedIndex,
   menuRef,
   onAccept,
+  onQueryChange,
 }: WikiMenuProps) {
   return createPortal(
     state.open ? (
@@ -33,6 +35,17 @@ export function WikiMenu({
         <div className="wiki-menu-title">
           {state.mode === "embed" ? "嵌入文档" : "链接到笔记"}
         </div>
+        {state.mode === "embed" && (
+          <input
+            className="wiki-menu-input"
+            type="text"
+            value={state.query}
+            placeholder="过滤笔记…"
+            aria-label="过滤笔记"
+            autoFocus
+            onChange={(event) => onQueryChange(event.target.value)}
+          />
+        )}
         {notes.length === 0 ? (
           <div className="wiki-menu-empty">没有匹配的笔记</div>
         ) : (

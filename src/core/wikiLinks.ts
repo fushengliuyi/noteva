@@ -126,6 +126,37 @@ function dirnameLower(path: string): string {
   return (index < 0 ? "" : normalized.slice(0, index)).toLowerCase();
 }
 
+/** Filter and rank workspace notes for the wiki-link / embed picker. */
+export function filterWikiNotes(
+  notes: WorkspaceNote[],
+  query: string,
+): WorkspaceNote[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return notes;
+  const scored: { note: WorkspaceNote; rank: number }[] = [];
+  for (const note of notes) {
+    const title = note.title.toLowerCase();
+    const file = note.fileName.toLowerCase();
+    const rel = note.relPath.toLowerCase();
+    let rank: number;
+    if (title === q) rank = 0;
+    else if (title.startsWith(q)) rank = 1;
+    else if (title.includes(q) || file.includes(q)) rank = 2;
+    else if (rel.includes(q)) rank = 3;
+    else continue;
+    scored.push({ note, rank });
+  }
+  scored.sort(
+    (a, b) =>
+      a.rank - b.rank ||
+      a.note.title.localeCompare(b.note.title, "zh-Hans-CN", {
+        numeric: true,
+        sensitivity: "base",
+      }),
+  );
+  return scored.map((entry) => entry.note);
+}
+
 /** Markdown written into the document when a completion is accepted. */
 export function formatWikiLink(note: WorkspaceNote): string {
   return `[[${note.title}]]`;

@@ -4,6 +4,7 @@ use std::path::Path;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
+use crate::allowed::AllowedPaths;
 use crate::error::AppError;
 use crate::fs::atomic::{
     modified_ms, read_text_document, write_binary_atomic, write_file_atomic, ReadDocumentPayload,
@@ -77,6 +78,11 @@ fn read_note_summary_file(target: &Path) -> Option<String> {
         .read_to_end(&mut bytes)
         .ok()?;
     summarize_note_prefix(&bytes)
+}
+
+fn authorized_note_summary(allowed: &AllowedPaths, path: &Path) -> Option<String> {
+    let target = allowed.ensure(path).ok()?;
+    read_note_summary_file(&target)
 }
 
 /// Let the asset protocol serve images from the document's own folder.
@@ -595,14 +601,11 @@ pub async fn read_note_summary(
 ) -> Result<Option<String>, AppError> {
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let target = match state.allowed.lock() {
-            Ok(allowed) => match allowed.ensure(Path::new(&path)) {
-                Ok(target) => target,
-                Err(_) => return Ok(None),
-            },
+        let allowed = match state.allowed.lock() {
+            Ok(allowed) => allowed,
             Err(_) => return Ok(None),
         };
-        Ok(read_note_summary_file(&target))
+        Ok(authorized_note_summary(&allowed, Path::new(&path)))
     })
     .await
 }
@@ -861,7 +864,11 @@ pub async fn trash_unused_assets(
 mod tests {
     use std::path::PathBuf;
 
-    use super::{read_note_summary_file, summarize_note_prefix, validate_entry_name};
+    use super::{
+        authorized_note_summary, read_note_summary_file, summarize_note_prefix,
+        validate_entry_name,
+    };
+    use crate::allowed::AllowedPaths;
 
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("noteva-summary-{}", uuid::Uuid::new_v4()));
@@ -951,6 +958,67 @@ mod tests {
         let summary = read_note_summary_file(&big).unwrap();
         assert!(summary.starts_with("first line\n"));
         assert!(summary.chars().count() <= 400);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn note_summary_enforces_the_allow_list_and_extension() {
+        let root = temp_dir();
+        let granted = root.join("granted");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let note = granted.join("周报.md");
+        std::fs::write(&note, "# 周报\n正文").unwrap();
+        let text = granted.join("notes.txt");
+        std::fs::write(&text, "not markdown").unwrap();
+        let hidden = outside.join("secret.md");
+        std::fs::write(&hidden, "secret").unwrap();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&granted).unwrap();
+        assert_eq!(
+            authorized_note_summary(&allowed, &note).as_deref(),
+            Some("# 周报\n正文")
+        );
+        assert_eq!(authorized_note_summary(&allowed, &text), None);
+        assert_eq!(authorized_note_summary(&allowed, &hidden), None);
+        let escape = granted.join("..").join("outside").join("secret.md");
+        assert_eq!(authorized_note_summary(&allowed, &escape), None);
+
+        // A single-file grant must not authorize a sibling note.
+        let sibling = granted.join("兄弟.md");
+        std::fs::write(&sibling, "sibling").unwrap();
+        let mut single = AllowedPaths::default();
+        single.grant(&note).unwrap();
+        assert!(authorized_note_summary(&single, &note).is_some());
+        assert_eq!(authorized_note_summary(&single, &sibling), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn note_summary_reads_only_the_prefix_cap() {
+        let dir = temp_dir();
+        // The first 16 KiB are blank lines; the body starts after the cap.
+        let late = dir.join("late.md");
+        let late_body = format!("{}\nlate line\n", "\n".repeat(16 * 1024));
+        std::fs::write(&late, late_body).unwrap();
+        assert_eq!(read_note_summary_file(&late), None);
+
+        // Eight normal lines fit in the prefix; anything past the byte cap or
+        // past the 8-line/400-character limits must not leak into the summary.
+        let many = dir.join("many.md");
+        let lines = (1..=8)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let many_body = format!("{lines}\n{}\nafter cap\n", "x".repeat(20 * 1024));
+        std::fs::write(&many, many_body).unwrap();
+        let summary = read_note_summary_file(&many).unwrap();
+        assert!(summary.lines().count() <= 8);
+        assert!(summary.chars().count() <= 400);
+        assert!(!summary.contains("after cap"));
+        assert!(summary.starts_with("line 1\nline 2"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

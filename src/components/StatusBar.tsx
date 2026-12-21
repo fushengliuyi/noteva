@@ -19,6 +19,7 @@ import {
   Type,
 } from "lucide-react";
 import { countWords } from "../core/wordCount";
+import { htmlPreviewState } from "../core/staticHtmlSafety";
 import type {
   DocumentSession,
   FileEncoding,
@@ -199,8 +200,8 @@ export function StatusBar({
 
   const isHtmlFile =
     session?.editorKind === "code" &&
-    (session.extension === "html" || session.extension === "htm") &&
-    !session.isLargeFile;
+    !session.isLargeFile &&
+    htmlPreviewState(session.extension, session.content) !== "none";
 
   return (
     <footer className="status-bar">

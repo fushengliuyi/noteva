@@ -319,4 +319,188 @@ describe("Obsidian note embeds round trip", () => {
     const markdown = "  ![[周报]]  \n";
     expect(roundTrip(markdown)).toBe(markdown);
   });
+
+  it("round-trips embeds inside list and task items without splitting", () => {
+    const cases: Array<{
+      markdown: string;
+      listType: string;
+      itemType: string;
+      checked?: boolean;
+    }> = [
+      {
+        markdown: "- ![[周报]]\n",
+        listType: "bulletList",
+        itemType: "listItem",
+      },
+      {
+        markdown: "1. ![[周报]]\n",
+        listType: "orderedList",
+        itemType: "listItem",
+      },
+      {
+        markdown: "- [ ] ![[周报]]\n",
+        listType: "taskList",
+        itemType: "taskItem",
+        checked: false,
+      },
+      {
+        markdown: "- [x] ![[周报]]\n",
+        listType: "taskList",
+        itemType: "taskItem",
+        checked: true,
+      },
+      {
+        markdown: "- ![[周报]]\n- second\n",
+        listType: "bulletList",
+        itemType: "listItem",
+      },
+    ];
+    for (const entry of cases) {
+      const json = htmlToJson(markdownToHtml(entry.markdown)) as {
+        content?: Array<{
+          type?: string;
+          content?: Array<{
+            type?: string;
+            attrs?: Record<string, unknown>;
+            content?: Array<{ type?: string }>;
+          }>;
+        }>;
+      };
+      expect(json.content?.[0]?.type).toBe(entry.listType);
+      const item = json.content?.[0]?.content?.[0];
+      expect(item?.type).toBe(entry.itemType);
+      if (entry.checked !== undefined) {
+        expect(Boolean(item?.attrs?.checked)).toBe(entry.checked);
+      }
+      expect(item?.content?.[0]?.type).toBe("paragraph");
+      expect(item?.content?.[1]?.type).toBe("noteEmbed");
+      const once = tiptapJsonToMarkdown(json);
+      expect(once).toBe(entry.markdown);
+      expect(roundTrip(once)).toBe(once);
+    }
+  });
+
+  it("round-trips a nested list embed and keeps non-split list forms", () => {
+    const nested = "- 外层\n  - ![[周报]]\n";
+    const json = htmlToJson(markdownToHtml(nested)) as {
+      content?: Array<{
+        type?: string;
+        content?: Array<{
+          type?: string;
+          content?: Array<{
+            type?: string;
+            attrs?: Record<string, unknown>;
+            content?: Array<{ type?: string; content?: Array<{ type?: string }> }>;
+          }>;
+        }>;
+      }>;
+    };
+    expect(json.content?.[0]?.type).toBe("bulletList");
+    const outer = json.content?.[0]?.content?.[0];
+    expect(outer?.type).toBe("listItem");
+    expect(outer?.content?.[0]?.type).toBe("paragraph");
+    expect(outer?.content?.[1]?.type).toBe("bulletList");
+    const innerItem = outer?.content?.[1]?.content?.[0];
+    expect(innerItem?.type).toBe("listItem");
+    expect(innerItem?.content?.[0]?.type).toBe("paragraph");
+    expect(innerItem?.content?.[1]?.type).toBe("noteEmbed");
+    expect(roundTrip(nested)).toBe(nested);
+
+    for (const stable of [
+      "- intro\n  ![[周报]]\n",
+      "- 项目\n    ![[周报]]\n",
+    ]) {
+      expect(roundTrip(stable)).toBe(stable);
+    }
+  });
+
+  it("keeps 4-space/tab indented embeds as code blocks across round trips", () => {
+    const collectTypes = (node: {
+      type?: string;
+      content?: unknown[];
+    }): string[] => {
+      const types: string[] = [];
+      if (node.type) types.push(node.type);
+      (node.content ?? []).forEach((child) =>
+        types.push(...collectTypes(child as { type?: string; content?: unknown[] })),
+      );
+      return types;
+    };
+    for (const markdown of ["    ![[周报]]\n", "\t![[周报]]\n"]) {
+      const json = htmlToJson(markdownToHtml(markdown));
+      const types = collectTypes(json as { type?: string; content?: unknown[] });
+      expect(types).toContain("codeBlock");
+      expect(types).not.toContain("noteEmbed");
+      const once = tiptapJsonToMarkdown(json);
+      expect(collectTypes(htmlToJson(markdownToHtml(once)))).not.toContain(
+        "noteEmbed",
+      );
+    }
+    const inList = "- 项目\n      ![[周报]]\n";
+    const listTypes = collectTypes(
+      htmlToJson(markdownToHtml(inList)) as {
+        type?: string;
+        content?: unknown[];
+      },
+    );
+    expect(listTypes).not.toContain("noteEmbed");
+    // With a separating blank line the continuation is a real indented code
+    // block inside the list item.
+    const inLooseList = "- 项目\n\n      ![[周报]]\n";
+    const looseTypes = collectTypes(
+      htmlToJson(markdownToHtml(inLooseList)) as {
+        type?: string;
+        content?: unknown[];
+      },
+    );
+    expect(looseTypes).toContain("codeBlock");
+    expect(looseTypes).not.toContain("noteEmbed");
+  });
+
+  it("escapes literal standalone embeds so they stay paragraphs", () => {
+    const firstParagraphText = (node: {
+      type?: string;
+      text?: string;
+      content?: unknown[];
+    }): string | null => {
+      if (node.type === "paragraph") {
+        const collect = (child: { type?: string; text?: string; content?: unknown[] }): string => {
+          if (child.type === "text") return child.text ?? "";
+          return (child.content ?? [])
+            .map((c) => collect(c as { type?: string; text?: string; content?: unknown[] }))
+            .join("");
+        };
+        return (node.content ?? [])
+          .map((c) => collect(c as { type?: string; text?: string; content?: unknown[] }))
+          .join("");
+      }
+      for (const child of node.content ?? []) {
+        const found = firstParagraphText(
+          child as { type?: string; text?: string; content?: unknown[] },
+        );
+        if (found !== null) return found;
+      }
+      return null;
+    };
+    const cases: Array<[string, string]> = [
+      ["\\![[周报]]\n", "![[周报]]"],
+      ["\\![[周报|别名]]\n", "![[周报|别名]]"],
+      ["\\![[图片.png]]\n", "![[图片.png]]"],
+      ["- \\![[周报]]\n", "![[周报]]"],
+    ];
+    for (const [markdown, text] of cases) {
+      const html = markdownToHtml(markdown);
+      expect(html).not.toContain('data-type="note-embed"');
+      expect(html).not.toContain('data-md-syntax="wiki"');
+      const json = htmlToJson(html) as {
+        type?: string;
+        text?: string;
+        content?: unknown[];
+      };
+      expect(firstParagraphText(json)).toBe(text);
+      expect(roundTrip(markdown)).toBe(markdown);
+      const once = roundTrip(markdown);
+      expect(roundTrip(once)).toBe(once);
+    }
+  });
 });

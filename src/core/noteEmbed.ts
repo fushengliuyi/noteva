@@ -14,12 +14,13 @@ export interface ParsedNoteEmbed extends ParsedWikiLink {
 }
 
 /**
- * A block is a note embed only when the whole line (ignoring surrounding
- * spaces/tabs) is `![[...]]`. Image embeds (`![[img.png]]`) stay on the
- * existing wiki-image path, and inline occurrences stay plain text.
+ * A block is a note embed only when the whole line (up to 0–3 leading spaces
+ * and surrounding trailing spaces/tabs) is `![[...]]`. Four-space or tab
+ * indentation is Markdown indented code, and image embeds (`![[img.png]]`)
+ * stay on the existing wiki-image path; inline occurrences stay plain text.
  */
 export function matchNoteEmbedLine(src: string): ParsedNoteEmbed | null {
-  const match = /^([ \t]*)!\[\[([^\[\]\n]+?)\]\]([ \t]*)(?:\r?\n|$)/.exec(
+  const match = /^( {0,3})!\[\[([^\[\]\n]+?)\]\]([ \t]*)(?:\r?\n|$)/.exec(
     src,
   );
   if (!match) return null;

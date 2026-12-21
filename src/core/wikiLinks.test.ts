@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { WorkspaceNote } from "../types/workspace";
 import {
+  filterWikiNotes,
   findWikiLinkAtOffset,
   formatWikiLink,
   matchWikiTrigger,
@@ -111,5 +112,44 @@ describe("wiki link parsing", () => {
   it("formats the inserted link without duplicating extensions", () => {
     expect(formatWikiLink(notes[0])).toBe("[[架构设计]]");
     expect(formatWikiLink(notes[1])).toBe("[[spec]]");
+  });
+
+  it("filters and ranks workspace notes by title, file name and path", () => {
+    const candidates = [
+      {
+        relPath: "notes/周报.md",
+        fileName: "周报.md",
+        title: "周报",
+        absolutePath: "F:/Notes/notes/周报.md",
+      },
+      {
+        relPath: "archive/周报-旧.md",
+        fileName: "周报-旧.md",
+        title: "周报-旧",
+        absolutePath: "F:/Notes/archive/周报-旧.md",
+      },
+      {
+        relPath: "spec/weekly.md",
+        fileName: "weekly.md",
+        title: "weekly",
+        absolutePath: "F:/Notes/spec/weekly.md",
+      },
+    ];
+    expect(filterWikiNotes(candidates, "").map((n) => n.title)).toEqual([
+      "周报",
+      "周报-旧",
+      "weekly",
+    ]);
+    expect(filterWikiNotes(candidates, " 周报 ").map((n) => n.title)).toEqual([
+      "周报",
+      "周报-旧",
+    ]);
+    expect(filterWikiNotes(candidates, "weekly").map((n) => n.title)).toEqual([
+      "weekly",
+    ]);
+    expect(filterWikiNotes(candidates, "archive").map((n) => n.title)).toEqual([
+      "周报-旧",
+    ]);
+    expect(filterWikiNotes(candidates, "missing")).toEqual([]);
   });
 });

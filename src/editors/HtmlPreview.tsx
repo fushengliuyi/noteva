@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import {
-  HTML_PREVIEW_MAX_BYTES,
+  htmlPreviewState,
   sanitizeStaticHtmlDocument,
 } from "../core/staticHtmlSafety";
 
@@ -14,7 +14,7 @@ interface HtmlPreviewProps {
  */
 export function HtmlPreview({ content }: HtmlPreviewProps) {
   const tooLarge = useMemo(
-    () => new TextEncoder().encode(content).length > HTML_PREVIEW_MAX_BYTES,
+    () => htmlPreviewState("html", content) === "too-large",
     [content],
   );
   const documentHtml = useMemo(

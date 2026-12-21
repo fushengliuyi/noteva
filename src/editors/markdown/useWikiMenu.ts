@@ -7,11 +7,13 @@ import {
 } from "react";
 import { TextSelection } from "@tiptap/pm/state";
 import {
+  filterWikiNotes,
   formatWikiLink,
   matchWikiTrigger,
 } from "../../core/wikiLinks";
 import { formatNoteEmbed } from "../../core/noteEmbed";
 import type { WorkspaceNote } from "../../types/workspace";
+import { buildNoteEmbedTransaction } from "./wikiInsert";
 import {
   EMPTY_WORKSPACE_NOTES,
   WIKI_MENU_ESTIMATE,
@@ -50,32 +52,17 @@ export function useWikiMenu(
     setWikiState((prev) => (prev.open ? { ...prev, open: false } : prev));
   };
 
+  const setWikiQuery = (query: string) => {
+    setWikiState((prev) =>
+      prev.open && prev.mode === "embed"
+        ? { ...prev, query, selectedIndex: 0 }
+        : prev,
+    );
+  };
+
   const filteredWikiNotes = useMemo(() => {
     const notes = workspaceNotes ?? EMPTY_WORKSPACE_NOTES;
-    const q = wikiState.query.trim().toLowerCase();
-    if (!q) return notes;
-    const scored: { note: WorkspaceNote; rank: number }[] = [];
-    for (const note of notes) {
-      const title = note.title.toLowerCase();
-      const file = note.fileName.toLowerCase();
-      const rel = note.relPath.toLowerCase();
-      let rank: number;
-      if (title === q) rank = 0;
-      else if (title.startsWith(q)) rank = 1;
-      else if (title.includes(q) || file.includes(q)) rank = 2;
-      else if (rel.includes(q)) rank = 3;
-      else continue;
-      scored.push({ note, rank });
-    }
-    scored.sort(
-      (a, b) =>
-        a.rank - b.rank ||
-        a.note.title.localeCompare(b.note.title, "zh-Hans-CN", {
-          numeric: true,
-          sensitivity: "base",
-        }),
-    );
-    return scored.map((entry) => entry.note);
+    return filterWikiNotes(notes, wikiState.query);
   }, [workspaceNotes, wikiState.query]);
   const wikiSelectedIndex =
     filteredWikiNotes.length === 0
@@ -199,63 +186,27 @@ export function useWikiMenu(
     const textBefore = editableBlock
       ? $from.parent.textBetween(0, $from.parentOffset, undefined, "￼")
       : "";
-    const trigger = editableBlock ? matchWikiTrigger(textBefore) : null;
+    const embed = wikiState.mode === "embed";
+    // Link mode tracks `[[query` live; embed mode must use the recorded
+    // trigger range, otherwise `[[docs` earlier in the paragraph gets eaten.
+    const trigger =
+      !embed && editableBlock ? matchWikiTrigger(textBefore) : null;
     const from = trigger ? $from.pos - trigger.length : wikiState.from;
     const to = trigger ? $from.pos : wikiState.to;
     if (from < 0 || to < from || to > state.doc.content.size) {
       setWikiState((prev) => ({ ...prev, open: false }));
       return;
     }
-    const embed = wikiState.mode === "embed";
-    const insert = embed ? formatNoteEmbed(note.title) : formatWikiLink(note);
     if (embed) {
-      const start = $from.start();
-      const end = $from.end();
-      const before = state.doc.textBetween(start, from, "\n", "\ufffc");
-      const after = state.doc.textBetween(to, end, "\n", "\ufffc");
-      const embedType = state.schema.nodes.noteEmbed;
-      if (embedType && !before.trim() && !after.trim()) {
-        const paragraph = $from.parent;
-        const paragraphPos = $from.before($from.depth);
-        const parent = $from.node($from.depth - 1);
-        const node = embedType.create({
-          source: insert,
-          target: note.title,
-          label: null,
-          heading: null,
-        });
-        if (parent.type.name === "listItem" || parent.type.name === "taskItem") {
-          // A list item requires a leading paragraph, so keep the emptied one
-          // and put the embed block after it.
-          const tr = state.tr.delete(from, to);
-          const insertAt = paragraphPos + paragraph.nodeSize - (to - from);
-          tr.insert(insertAt, node);
-          tr.setSelection(
-            TextSelection.near(tr.doc.resolve(insertAt + 1)),
-          );
-          view.dispatch(tr.scrollIntoView());
-          inst.commands.focus();
-          setWikiState((prev) => ({ ...prev, open: false }));
-          return;
-        }
-        const tr = state.tr.replaceWith(
-          paragraphPos,
-          paragraphPos + paragraph.nodeSize,
-          node,
-        );
-        tr.setSelection(
-          TextSelection.near(
-            tr.doc.resolve(
-              Math.min(paragraphPos + 1, tr.doc.content.size),
-            ),
-          ),
-        );
-        view.dispatch(tr.scrollIntoView());
+      const embedTr = buildNoteEmbedTransaction(state, from, to, note.title);
+      if (embedTr) {
+        view.dispatch(embedTr.scrollIntoView());
         inst.commands.focus();
         setWikiState((prev) => ({ ...prev, open: false }));
         return;
       }
     }
+    const insert = embed ? formatNoteEmbed(note.title) : formatWikiLink(note);
     const tr = state.tr.insertText(insert, from, to);
     tr.setSelection(
       TextSelection.create(
@@ -287,6 +238,10 @@ export function useWikiMenu(
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        const active = document.activeElement;
+        if (active instanceof Element && active.closest(".wiki-menu")) {
+          editorRef.current?.commands.focus();
+        }
         setWikiState((prev) => ({ ...prev, open: false }));
         return;
       }
@@ -340,6 +295,7 @@ export function useWikiMenu(
   return {
     wikiState,
     setWikiState,
+    setWikiQuery,
     closeWiki,
     openWikiEmbedPicker,
     filteredWikiNotes,
