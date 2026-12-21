@@ -77,6 +77,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let app_data_dir = app
@@ -154,6 +155,8 @@ pub fn run() {
             commands::paths::reveal_in_file_manager,
             commands::paths::read_image_data_url,
             commands::paths::authorize_document_image,
+            commands::paths::copy_image_to_clipboard,
+            commands::paths::clipboard_sequence_number,
             commands::paths::read_note_summary,
             commands::paths::rename_path,
             commands::paths::trash_path,

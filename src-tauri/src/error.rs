@@ -20,6 +20,8 @@ pub enum AppError {
     Trash(String),
     #[error("Symlink target does not exist: {0}")]
     BrokenSymlink(String),
+    #[error("Clipboard error: {0}")]
+    Clipboard(String),
     #[error("Internal state lock poisoned")]
     LockPoisoned,
 }
@@ -49,6 +51,7 @@ impl Serialize for AppError {
             AppError::Db(_) => ("DB_ERROR", None),
             AppError::Trash(_) => ("TRASH_ERROR", None),
             AppError::BrokenSymlink(_) => ("BROKEN_SYMLINK", None),
+            AppError::Clipboard(_) => ("CLIPBOARD_ERROR", None),
             AppError::LockPoisoned => ("LOCK_POISONED", None),
         };
         let payload = SerializedError {
@@ -62,7 +65,7 @@ impl Serialize for AppError {
 
 #[cfg(test)]
 mod tests {
-    use super::AppError;
+    use super::*;
 
     #[test]
     fn broken_symlink_serializes_with_stable_code() {
@@ -73,6 +76,14 @@ mod tests {
             value["message"],
             "Symlink target does not exist: C:/vault/dead.md"
         );
+        assert!(value["diskSha256"].is_null());
+    }
+
+    #[test]
+    fn clipboard_error_serializes_with_clipboard_error_code() {
+        let value = serde_json::to_value(AppError::Clipboard("write failed".into())).unwrap();
+        assert_eq!(value["code"], "CLIPBOARD_ERROR");
+        assert_eq!(value["message"], "Clipboard error: write failed");
         assert!(value["diskSha256"].is_null());
     }
 }

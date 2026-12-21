@@ -19,6 +19,26 @@ use crate::security::resolve_new_within;
 const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "svg"];
 /// Pasted images are bounded so a stray multi-hundred-MB paste cannot fill the disk.
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+/// Native clipboard copy reads and decodes raster images in Rust, so it allows
+/// a larger source than the paste/drag write cap while still bounding memory.
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Strict decoded-pixel ceiling for clipboard images: a tiny file declaring a
+/// huge canvas is rejected before any pixel buffer is allocated.
+const MAX_CLIPBOARD_IMAGE_DIMENSION: u32 = 16384;
+/// Non-strict ceiling on decoder allocations (including the output buffer);
+/// together with the dimension cap this stops decompression bombs.
+const MAX_CLIPBOARD_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+
+/// Raster image decoded to RGBA8, ready to hand to the OS clipboard as a
+/// native bitmap (`tauri::image::Image::new_owned`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub byte_length: u64,
+    pub mime: &'static str,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -303,6 +323,96 @@ fn image_mime(ext: &str) -> &'static str {
         "svg" => "image/svg+xml",
         _ => "image/png",
     }
+}
+
+/// Resolve a document image reference for native clipboard copy under the
+/// session allow-list. Mirrors the editor's image authorization rules; any
+/// unresolved reference (escape, unauthorized absolute/UNC path, missing file)
+/// is reported as `PathOutsideWorkspace`.
+pub fn resolve_clipboard_image(
+    allowed: &AllowedPaths,
+    doc_path: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, AppError> {
+    allowed
+        .resolve_image_for_document(doc_path, rel_path)?
+        .ok_or_else(|| AppError::PathOutsideWorkspace(rel_path.to_string()))
+}
+
+/// Read and decode a local image for native clipboard copy. Unlike the
+/// paste/drag write path (`MAX_IMAGE_BYTES`), the source may be up to
+/// `MAX_CLIPBOARD_IMAGE_BYTES`; SVG is not rasterized here (the frontend uses
+/// its own copy path) and every decode failure is surfaced as an `AppError`
+/// without panicking.
+pub fn read_image_for_clipboard(source: &Path) -> Result<ClipboardImage, AppError> {
+    let original_name = source.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let ext = image_ext(original_name).ok_or_else(|| {
+        AppError::InvalidPath(format!("Not a supported image type: {}", source.display()))
+    })?;
+    if ext == "svg" {
+        return Err(AppError::InvalidPath(
+            "SVG must use frontend copy path".to_string(),
+        ));
+    }
+    let metadata = fs::metadata(source)?;
+    if !metadata.is_file() {
+        return Err(AppError::InvalidPath(format!(
+            "Not a file: {}",
+            source.display()
+        )));
+    }
+    if metadata.len() > MAX_CLIPBOARD_IMAGE_BYTES as u64 {
+        return Err(AppError::AssetTooLarge(format!(
+            "image is {} bytes (limit {} bytes)",
+            metadata.len(),
+            MAX_CLIPBOARD_IMAGE_BYTES
+        )));
+    }
+    let bytes = fs::read(source)?;
+    // Re-check after reading: the file may have grown between stat and read.
+    if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(AppError::AssetTooLarge(format!(
+            "image is {} bytes (limit {} bytes)",
+            bytes.len(),
+            MAX_CLIPBOARD_IMAGE_BYTES
+        )));
+    }
+    let byte_length = bytes.len() as u64;
+    decode_clipboard_image(&bytes, &ext, byte_length)
+}
+
+/// Decode raster bytes under decompression-bomb limits (dimension + total
+/// allocation) and return RGBA8 pixels. Animated GIF/WebP decode to their
+/// first frame. Kept separate from file IO so unit tests can exercise the
+/// limit checks with crafted payloads.
+pub(crate) fn decode_clipboard_image(
+    bytes: &[u8],
+    ext: &str,
+    byte_length: u64,
+) -> Result<ClipboardImage, AppError> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| AppError::InvalidPath(format!("Unreadable image: {err}")))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_CLIPBOARD_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_CLIPBOARD_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_CLIPBOARD_DECODE_ALLOC);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|err| match err {
+        image::ImageError::Limits(limit) => {
+            AppError::AssetTooLarge(format!("image exceeds decode limits: {limit}"))
+        }
+        other => AppError::InvalidPath(format!("Could not decode image: {other}")),
+    })?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(ClipboardImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+        byte_length,
+        mime: image_mime(ext),
+    })
 }
 
 /// Read an image as a `data:` URI so the standalone HTML export can embed it
@@ -1600,5 +1710,193 @@ mod tests {
         remove_link(&link_md);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn clipboard_limit_is_64mb_and_paste_write_cap_stays_20mb() {
+        assert_eq!(MAX_IMAGE_BYTES, 20 * 1024 * 1024);
+        assert_eq!(MAX_CLIPBOARD_IMAGE_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn clipboard_image_decodes_supported_raster_formats() {
+        let dir = temp_dir();
+        for (name, format, mime) in [
+            ("pic.png", image::ImageFormat::Png, "image/png"),
+            ("pic.jpg", image::ImageFormat::Jpeg, "image/jpeg"),
+            ("pic.jpeg", image::ImageFormat::Jpeg, "image/jpeg"),
+            ("pic.webp", image::ImageFormat::WebP, "image/webp"),
+            ("pic.gif", image::ImageFormat::Gif, "image/gif"),
+        ] {
+            let path = dir.join(name);
+            let rgba = image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]));
+            image::DynamicImage::ImageRgba8(rgba)
+                .save_with_format(&path, format)
+                .unwrap();
+
+            let decoded = read_image_for_clipboard(&path).unwrap();
+            assert_eq!((decoded.width, decoded.height), (3, 2), "{name}");
+            assert_eq!(decoded.mime, mime, "{name}");
+            assert_eq!(decoded.rgba.len(), 3 * 2 * 4, "{name}");
+            assert_eq!(
+                decoded.byte_length,
+                fs::metadata(&path).unwrap().len(),
+                "{name}"
+            );
+            if name.ends_with(".png") {
+                assert_eq!(&decoded.rgba[0..4], &[10, 20, 30, 255], "{name}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clipboard_image_rejects_svg_non_images_folders_and_corrupt_bytes() {
+        let dir = temp_dir();
+
+        let svg = dir.join("icon.svg");
+        fs::write(&svg, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+        let err = read_image_for_clipboard(&svg).unwrap_err();
+        assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+        assert!(err.to_string().contains("SVG must use frontend copy path"), "{err}");
+
+        let txt = dir.join("note.txt");
+        fs::write(&txt, "hello").unwrap();
+        assert!(matches!(
+            read_image_for_clipboard(&txt),
+            Err(AppError::InvalidPath(_))
+        ));
+
+        let corrupt = dir.join("corrupt.png");
+        fs::write(&corrupt, b"\x89PNG\r\n\x1a\nnot a real png").unwrap();
+        assert!(matches!(
+            read_image_for_clipboard(&corrupt),
+            Err(AppError::InvalidPath(_))
+        ));
+
+        let folder = dir.join("folder.png");
+        fs::create_dir_all(&folder).unwrap();
+        assert!(matches!(
+            read_image_for_clipboard(&folder),
+            Err(AppError::InvalidPath(_))
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clipboard_image_size_cap_accepts_exactly_64mb_and_rejects_one_byte_over() {
+        let dir = temp_dir();
+
+        let at_cap = dir.join("at-cap.png");
+        let file = fs::File::create(&at_cap).unwrap();
+        file.set_len(MAX_CLIPBOARD_IMAGE_BYTES as u64).unwrap();
+        drop(file);
+        // Exactly 64 MB passes the size gate; a zero-filled body is not a valid
+        // image, so the failure is a decode error, not AssetTooLarge.
+        let err = read_image_for_clipboard(&at_cap).unwrap_err();
+        assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+
+        let over_cap = dir.join("over-cap.png");
+        let file = fs::File::create(&over_cap).unwrap();
+        file.set_len(MAX_CLIPBOARD_IMAGE_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let err = read_image_for_clipboard(&over_cap).unwrap_err();
+        assert!(matches!(err, AppError::AssetTooLarge(_)), "{err:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clipboard_image_gate_allows_sizes_between_paste_cap_and_64mb() {
+        let dir = temp_dir();
+        let between = dir.join("between.png");
+        let file = fs::File::create(&between).unwrap();
+        // 30 MB: above the 20 MB paste/drag write cap but below the 64 MB
+        // clipboard cap, so it must reach the decoder instead of AssetTooLarge.
+        file.set_len(30 * 1024 * 1024).unwrap();
+        drop(file);
+        let err = read_image_for_clipboard(&between).unwrap_err();
+        assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clipboard_image_rejects_decompression_bomb_dimensions() {
+        let dir = temp_dir();
+        // A valid PNG one pixel wider than the 16384 strict limit: tiny on
+        // disk, but decoding must stop at the dimension Limit with
+        // AssetTooLarge instead of allocating pixel buffers.
+        let bomb = dir.join("bomb.png");
+        let wide = image::RgbaImage::from_pixel(
+            MAX_CLIPBOARD_IMAGE_DIMENSION + 1,
+            1,
+            image::Rgba([1, 2, 3, 255]),
+        );
+        image::DynamicImage::ImageRgba8(wide)
+            .save_with_format(&bomb, image::ImageFormat::Png)
+            .unwrap();
+        assert!(fs::metadata(&bomb).unwrap().len() < 1024 * 1024);
+
+        let err = read_image_for_clipboard(&bomb).unwrap_err();
+        assert!(matches!(err, AppError::AssetTooLarge(_)), "{err:?}");
+
+        // The same canvas at the strict limit is accepted.
+        let edge = dir.join("edge.png");
+        let wide_ok = image::RgbaImage::from_pixel(
+            MAX_CLIPBOARD_IMAGE_DIMENSION,
+            1,
+            image::Rgba([1, 2, 3, 255]),
+        );
+        image::DynamicImage::ImageRgba8(wide_ok)
+            .save_with_format(&edge, image::ImageFormat::Png)
+            .unwrap();
+        let decoded = read_image_for_clipboard(&edge).unwrap();
+        assert_eq!(decoded.width, MAX_CLIPBOARD_IMAGE_DIMENSION);
+        assert_eq!(decoded.height, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clipboard_resolution_enforces_allow_list_and_rejects_escapes() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let doc = vault.join("sub").join("doc.md");
+        let pic = vault.join("assets").join("pic.png");
+        let outside = root.join("outside").join("secret.png");
+        fs::create_dir_all(doc.parent().unwrap()).unwrap();
+        fs::create_dir_all(pic.parent().unwrap()).unwrap();
+        fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        fs::write(&doc, "note").unwrap();
+        fs::write(&pic, b"png").unwrap();
+        fs::write(&outside, b"secret").unwrap();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+
+        let resolved = resolve_clipboard_image(&allowed, &doc, "../assets/pic.png").unwrap();
+        assert_eq!(resolved, fs::canonicalize(&pic).unwrap());
+
+        let outside_abs = outside.to_string_lossy().into_owned();
+        for bad in [
+            "../../outside/secret.png",
+            outside_abs.as_str(),
+            "//server/share/pic.png",
+            "../assets/missing.png",
+        ] {
+            let err = resolve_clipboard_image(&allowed, &doc, bad).unwrap_err();
+            assert!(
+                matches!(err, AppError::PathOutsideWorkspace(_)),
+                "{bad}: {err:?}"
+            );
+        }
+
+        // A document outside the session allow-list cannot be used as an anchor.
+        let denied_doc = root.join("elsewhere").join("doc.md");
+        fs::create_dir_all(denied_doc.parent().unwrap()).unwrap();
+        fs::write(&denied_doc, "note").unwrap();
+        assert!(matches!(
+            resolve_clipboard_image(&allowed, &denied_doc, "pic.png"),
+            Err(AppError::PathOutsideWorkspace(_))
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

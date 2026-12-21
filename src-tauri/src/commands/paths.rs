@@ -707,6 +707,85 @@ pub async fn authorize_document_image(
     .await
 }
 
+/// Result of copying a local image into the OS clipboard as a native bitmap.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopiedImagePayload {
+    pub width: u32,
+    pub height: u32,
+    pub byte_length: u64,
+    pub mime: String,
+    /// Windows `GetClipboardSequenceNumber()` sampled immediately after the
+    /// OS bitmap was written; `None` on platforms without a sequence counter.
+    pub clipboard_seq: Option<u32>,
+}
+
+/// Copy a document image into the OS clipboard as a native bitmap (RGBA8).
+/// The reference goes through the session allow-list and document image
+/// rules first; up to 64 MB on disk is decoded with decompression-bomb limits
+/// on a blocking worker thread, then handed to the clipboard plugin. Failures
+/// map to explicit `AppError`s (`PATH_OUTSIDE_WORKSPACE`, `INVALID_PATH`,
+/// `ASSET_TOO_LARGE`, `CLIPBOARD_ERROR`), never a panic or a main-thread stall.
+#[tauri::command]
+pub async fn copy_image_to_clipboard(
+    app: AppHandle,
+    doc_path: String,
+    rel_path: String,
+) -> Result<CopiedImagePayload, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let source = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            crate::fs::assets::resolve_clipboard_image(
+                &allowed,
+                Path::new(&doc_path),
+                &rel_path,
+            )?
+        };
+        let image = crate::fs::assets::read_image_for_clipboard(&source)?;
+        let native = tauri::image::Image::new_owned(image.rgba, image.width, image.height);
+        {
+            use tauri_plugin_clipboard_manager::ClipboardExt;
+            app.clipboard()
+                .write_image(&native)
+                .map_err(|err| AppError::Clipboard(err.to_string()))?;
+        }
+        let clipboard_seq = clipboard_sequence_value();
+        Ok(CopiedImagePayload {
+            width: image.width,
+            height: image.height,
+            byte_length: image.byte_length,
+            mime: image.mime.to_string(),
+            clipboard_seq,
+        })
+    })
+    .await
+}
+
+/// Sample the OS clipboard sequence counter on demand. Sync and O(1): reads a
+/// monotonic OS value without touching clipboard contents.
+#[tauri::command]
+pub fn clipboard_sequence_number() -> Option<u32> {
+    clipboard_sequence_value()
+}
+
+#[cfg(windows)]
+fn clipboard_sequence_value() -> Option<u32> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+    // SAFETY: no pointer arguments and no preconditions; the Win32 call only
+    // reads a per-window-station counter and returns 0 when it fails.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    (seq != 0).then_some(seq)
+}
+
+#[cfg(not(windows))]
+fn clipboard_sequence_value() -> Option<u32> {
+    None
+}
+
 /**
  * Read a short, read-only summary prefix for a note embed card. The target
  * must already be inside the session allow-list; every failure (denied,
@@ -1093,6 +1172,7 @@ mod tests {
         read_note_summary_file, record_document_saved, remove_document_records, remove_link_entry,
         rename_entry,
         resolve_document_entry, summarize_note_prefix, trash_entry_core, validate_entry_name,
+        CopiedImagePayload,
     };
     use crate::allowed::AllowedPaths;
     use crate::error::AppError;
@@ -1733,5 +1813,29 @@ mod tests {
 
         remove_link_entry(&link).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copied_image_payload_serializes_camel_case_fields() {
+        let payload = CopiedImagePayload {
+            width: 4,
+            height: 3,
+            byte_length: 120,
+            mime: "image/png".to_string(),
+            clipboard_seq: Some(42),
+        };
+        let value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(value["width"], 4);
+        assert_eq!(value["height"], 3);
+        assert_eq!(value["byteLength"], 120);
+        assert_eq!(value["mime"], "image/png");
+        assert_eq!(value["clipboardSeq"], 42);
+
+        let without_seq = CopiedImagePayload {
+            clipboard_seq: None,
+            ..payload
+        };
+        let value = serde_json::to_value(&without_seq).unwrap();
+        assert!(value["clipboardSeq"].is_null());
     }
 }
