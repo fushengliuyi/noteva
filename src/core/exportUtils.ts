@@ -206,7 +206,11 @@ export function renderFootnotesForExport(html: string): string {
 function buildRenderedBodyHtml(session: DocumentSession): string {
   if (session.editorKind === "md") {
     const { body } = extractFrontmatter(session.content);
-    return expandTocHtml(renderFootnotesForExport(markdownToHtml(body)));
+    return expandTocHtml(
+      renderFootnotesForExport(
+        markdownToHtml(body, undefined, { noteEmbedsAsText: true }),
+      ),
+    );
   }
   return `<pre><code>${escapeHtml(session.content)}</code></pre>`;
 }

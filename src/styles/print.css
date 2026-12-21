@@ -74,6 +74,24 @@
     content: none !important;
   }
 
+  /* Note embeds degrade to their original `![[...]]` source on paper. */
+  .noteva-note-embed {
+    display: block !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: none !important;
+  }
+
+  .noteva-note-embed > :not(.noteva-note-embed-source) {
+    display: none !important;
+  }
+
+  .noteva-note-embed-source {
+    display: inline !important;
+    white-space: pre-wrap !important;
+  }
+
   .noteva-prose a {
     color: #1d4ed8 !important;
   }

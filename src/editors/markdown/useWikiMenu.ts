@@ -10,6 +10,7 @@ import {
   formatWikiLink,
   matchWikiTrigger,
 } from "../../core/wikiLinks";
+import { formatNoteEmbed } from "../../core/noteEmbed";
 import type { WorkspaceNote } from "../../types/workspace";
 import {
   EMPTY_WORKSPACE_NOTES,
@@ -34,6 +35,7 @@ export function useWikiMenu(
   const wikiMenuRef = useRef<HTMLDivElement | null>(null);
   const [wikiState, setWikiState] = useState<WikiState>({
     open: false,
+    mode: "link",
     query: "",
     from: 0,
     to: 0,
@@ -118,6 +120,7 @@ export function useWikiMenu(
       closeSlash();
       setWikiState((prev) => ({
         open: true,
+        mode: "link",
         query,
         from: $from.pos - wikiTrigger.length,
         to: $from.pos,
@@ -139,6 +142,51 @@ export function useWikiMenu(
     return false;
   };
 
+  /** Open the picker at the caret in embed mode (after `/嵌入文档` removed its trigger). */
+  const openWikiEmbedPicker = (instance: EditorInstance) => {
+    const { $from } = instance.state.selection;
+    const coords = instance.view.coordsAtPos($from.pos);
+    const caretTop = Math.max(
+      WIKI_MENU_MARGIN,
+      Math.min(coords.top, window.innerHeight - WIKI_MENU_MARGIN),
+    );
+    const caretBottom = Math.max(
+      WIKI_MENU_MARGIN,
+      Math.min(coords.bottom, window.innerHeight - WIKI_MENU_MARGIN),
+    );
+    const spaceBelow =
+      window.innerHeight - WIKI_MENU_MARGIN - (caretBottom + WIKI_MENU_GAP);
+    const spaceAbove = caretTop - WIKI_MENU_GAP - WIKI_MENU_MARGIN;
+    const openAbove =
+      spaceBelow < Math.min(WIKI_MENU_ESTIMATE, WIKI_MENU_MIN_HEIGHT) &&
+      spaceAbove > spaceBelow;
+    const left = Math.max(
+      WIKI_MENU_MARGIN,
+      Math.min(
+        coords.left,
+        window.innerWidth - WIKI_MENU_WIDTH - WIKI_MENU_MARGIN,
+      ),
+    );
+    closeSlash();
+    setWikiState({
+      open: true,
+      mode: "embed",
+      query: "",
+      from: $from.pos,
+      to: $from.pos,
+      top: openAbove ? null : caretBottom + WIKI_MENU_GAP,
+      bottom: openAbove
+        ? window.innerHeight - caretTop + WIKI_MENU_GAP
+        : null,
+      left,
+      maxHeight: Math.max(
+        96,
+        Math.min(WIKI_MENU_ESTIMATE, openAbove ? spaceAbove : spaceBelow),
+      ),
+      selectedIndex: 0,
+    });
+  };
+
   // Replace the live `[[query` trigger at the caret with `[[note title]]`.
   const acceptWikiNote = (note: WorkspaceNote) => {
     const inst = editorRef.current;
@@ -158,7 +206,56 @@ export function useWikiMenu(
       setWikiState((prev) => ({ ...prev, open: false }));
       return;
     }
-    const insert = formatWikiLink(note);
+    const embed = wikiState.mode === "embed";
+    const insert = embed ? formatNoteEmbed(note.title) : formatWikiLink(note);
+    if (embed) {
+      const start = $from.start();
+      const end = $from.end();
+      const before = state.doc.textBetween(start, from, "\n", "\ufffc");
+      const after = state.doc.textBetween(to, end, "\n", "\ufffc");
+      const embedType = state.schema.nodes.noteEmbed;
+      if (embedType && !before.trim() && !after.trim()) {
+        const paragraph = $from.parent;
+        const paragraphPos = $from.before($from.depth);
+        const parent = $from.node($from.depth - 1);
+        const node = embedType.create({
+          source: insert,
+          target: note.title,
+          label: null,
+          heading: null,
+        });
+        if (parent.type.name === "listItem" || parent.type.name === "taskItem") {
+          // A list item requires a leading paragraph, so keep the emptied one
+          // and put the embed block after it.
+          const tr = state.tr.delete(from, to);
+          const insertAt = paragraphPos + paragraph.nodeSize - (to - from);
+          tr.insert(insertAt, node);
+          tr.setSelection(
+            TextSelection.near(tr.doc.resolve(insertAt + 1)),
+          );
+          view.dispatch(tr.scrollIntoView());
+          inst.commands.focus();
+          setWikiState((prev) => ({ ...prev, open: false }));
+          return;
+        }
+        const tr = state.tr.replaceWith(
+          paragraphPos,
+          paragraphPos + paragraph.nodeSize,
+          node,
+        );
+        tr.setSelection(
+          TextSelection.near(
+            tr.doc.resolve(
+              Math.min(paragraphPos + 1, tr.doc.content.size),
+            ),
+          ),
+        );
+        view.dispatch(tr.scrollIntoView());
+        inst.commands.focus();
+        setWikiState((prev) => ({ ...prev, open: false }));
+        return;
+      }
+    }
     const tr = state.tr.insertText(insert, from, to);
     tr.setSelection(
       TextSelection.create(
@@ -244,6 +341,7 @@ export function useWikiMenu(
     wikiState,
     setWikiState,
     closeWiki,
+    openWikiEmbedPicker,
     filteredWikiNotes,
     wikiSelectedIndex,
     wikiMenuRef,

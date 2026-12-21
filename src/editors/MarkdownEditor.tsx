@@ -37,6 +37,7 @@ import { WikiMenu } from "./markdown/WikiMenu";
 import { BlockHandleOverlay } from "./markdown/BlockHandleOverlay";
 import { ImageOverlay } from "./markdown/ImageOverlay";
 import type { BlockAnchor, BlockDropLine } from "./markdown/types";
+import { WORKSPACE_NOTES_CHANGED_EVENT } from "./extensions/NoteEmbed";
 
 export {
   MarkdownImage,
@@ -46,6 +47,7 @@ export {
 } from "./markdown/extensions";
 export { RawHtmlBlock, RawHtmlInline } from "./extensions/RawHtml";
 export { FootnoteDef, FootnoteRef } from "./extensions/Footnote";
+export { NoteEmbed } from "./extensions/NoteEmbed";
 
 interface MarkdownEditorProps {
   /** Absolute path of the document, used to place pasted images beside it. */
@@ -184,6 +186,8 @@ export function MarkdownEditor({
   onOpenLocalLinkRef.current = onOpenLocalLink;
   const onOpenWikiLinkRef = useRef(onOpenWikiLink);
   onOpenWikiLinkRef.current = onOpenWikiLink;
+  const workspaceNotesRef = useRef<WorkspaceNote[]>(workspaceNotes ?? []);
+  workspaceNotesRef.current = workspaceNotes ?? [];
   const onPendingImageConsumedRef = useRef(onPendingImageConsumed);
   onPendingImageConsumedRef.current = onPendingImageConsumed;
   /** Highest drag-drop image seq already inserted; the prop is replayable. */
@@ -204,6 +208,12 @@ export function MarkdownEditor({
     fmUndoRef.current = [];
     fmLastEditAtRef.current = 0;
   }, [docKey]);
+
+  // NodeViews render outside React; notify them when metadata (folder opened,
+  // tree refreshed, file renamed) changes without touching the document.
+  useEffect(() => {
+    window.dispatchEvent(new Event(WORKSPACE_NOTES_CHANGED_EVENT));
+  }, [workspaceNotes]);
 
   // "添加文档属性" command: create a starter block (or expand the existing card).
   const lastAddSeqRef = useRef(0);
@@ -389,6 +399,7 @@ export function MarkdownEditor({
       readingModeRef,
       editorRef,
       docPathRef,
+      workspaceNotesRef,
       onOpenLocalLinkRef,
       onOpenWikiLinkRef,
       isComposingRef,
@@ -514,6 +525,10 @@ export function MarkdownEditor({
     editor,
     editorRef,
     slash,
+    () => {
+      const instance = editorRef.current;
+      if (instance) wiki.openWikiEmbedPicker(instance);
+    },
   );
 
   const block = useBlockHandles({

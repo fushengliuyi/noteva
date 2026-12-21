@@ -7,6 +7,7 @@ import {
 } from "marked";
 import {
   classifyRawHtml,
+  decodeHtmlSource,
   encodeHtmlSource,
   RAW_HTML_KIND_ATTR,
   RAW_HTML_SOURCE_ATTR,
@@ -28,6 +29,14 @@ import {
   rawImageDimensions,
   splitImageAltSize,
 } from "./imagePath";
+import {
+  matchNoteEmbedLine,
+  NOTE_EMBED_HEADING_ATTR,
+  NOTE_EMBED_LABEL_ATTR,
+  NOTE_EMBED_SOURCE_ATTR,
+  NOTE_EMBED_TARGET_ATTR,
+  type ParsedNoteEmbed,
+} from "./noteEmbed";
 
 marked.setOptions({
   gfm: true,
@@ -247,8 +256,48 @@ interface WikiImageToken extends Tokens.Generic {
   height: string | null;
 }
 
+interface NoteEmbedToken extends Tokens.Generic {
+  type: "noteEmbed";
+  source: string;
+  target: string;
+  label: string | null;
+  heading: string | null;
+}
+
+const noteEmbedExtension: TokenizerAndRendererExtension = {
+  name: "noteEmbed",
+  level: "block",
+  tokenizer(src) {
+    const parsed: ParsedNoteEmbed | null = matchNoteEmbedLine(src);
+    if (!parsed) return undefined;
+    return {
+      type: "noteEmbed",
+      raw: parsed.raw,
+      source: parsed.source,
+      target: parsed.target,
+      label: parsed.label,
+      heading: parsed.heading,
+    } satisfies NoteEmbedToken;
+  },
+  renderer(token) {
+    const embed = token as NoteEmbedToken;
+    const optional = [
+      embed.label
+        ? `${NOTE_EMBED_LABEL_ATTR}="${escapeAttribute(embed.label)}"`
+        : "",
+      embed.heading
+        ? `${NOTE_EMBED_HEADING_ATTR}="${escapeAttribute(embed.heading)}"`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return `<div data-type="note-embed" ${NOTE_EMBED_SOURCE_ATTR}="${encodeHtmlSource(embed.source)}" ${NOTE_EMBED_TARGET_ATTR}="${escapeAttribute(embed.target)}"${optional ? ` ${optional}` : ""}></div>\n`;
+  },
+};
+
 // Obsidian image embeds (`![[img.png]]` / `![[img.png|300]]`). Non-image
-// embeds stay literal text because note embeds are handled separately (#76).
+// embeds are handled by `noteEmbedExtension` when they stand alone; inline
+// occurrences stay literal text.
 const wikiImageExtension: TokenizerAndRendererExtension = {
   name: "wikiImage",
   level: "inline",
@@ -624,6 +673,7 @@ marked.use({
     tocExtension,
     footnoteDefExtension,
     footnoteRefExtension,
+    noteEmbedExtension,
     wikiImageExtension,
     rawHtmlBlockExtension,
     rawHtmlInlineExtension,
@@ -701,6 +751,11 @@ export interface MarkdownImageOptions {
   resolveImageSrc?: (relativeSrc: string) => string | null;
 }
 
+export interface MarkdownCodecOptions {
+  /** Export/print degrade note embeds to their original `![[...]]` text. */
+  noteEmbedsAsText?: boolean;
+}
+
 /**
  * Convert CommonMark + GFM Markdown (including tables, task lists, ==highlight==, images)
  * into sanitized TipTap-compatible HTML.
@@ -708,6 +763,7 @@ export interface MarkdownImageOptions {
 export function markdownToHtml(
   markdown: string,
   imageOptions?: MarkdownImageOptions,
+  options?: MarkdownCodecOptions,
 ): string {
   const rawHtml = marked.parse(markdown, { async: false });
   if (typeof rawHtml !== "string") return "";
@@ -740,6 +796,10 @@ export function markdownToHtml(
       "data-md-syntax",
       "data-width",
       "data-height",
+      NOTE_EMBED_SOURCE_ATTR,
+      NOTE_EMBED_TARGET_ATTR,
+      NOTE_EMBED_LABEL_ATTR,
+      NOTE_EMBED_HEADING_ATTR,
       RAW_HTML_SOURCE_ATTR,
       RAW_HTML_KIND_ATTR,
       "align",
@@ -785,6 +845,17 @@ export function markdownToHtml(
 
   const parser = new DOMParser();
   const doc = parser.parseFromString(sanitized, "text/html");
+
+  if (options?.noteEmbedsAsText) {
+    doc.querySelectorAll('[data-type="note-embed"]').forEach((el) => {
+      const source = decodeHtmlSource(
+        el.getAttribute(NOTE_EMBED_SOURCE_ATTR) ?? "",
+      );
+      const paragraph = doc.createElement("p");
+      paragraph.textContent = source.trim();
+      el.replaceWith(paragraph);
+    });
+  }
 
   // Extra guard: remove javascript: URLs if any slipped through.
   doc.querySelectorAll("a, img").forEach((el) => {
@@ -1185,6 +1256,17 @@ function serializeBlock(
     }
     case "rawHtmlBlock": {
       return protectRawSource(String(node.attrs?.source ?? ""), ctx);
+    }
+    case "noteEmbed": {
+      const source = String(node.attrs?.source ?? "");
+      if (source) return source;
+      const target = String(node.attrs?.target ?? "");
+      if (!target) return "";
+      const label = node.attrs?.label ? `|${String(node.attrs.label)}` : "";
+      const heading = node.attrs?.heading
+        ? `#${String(node.attrs.heading)}`
+        : "";
+      return `![[${target}${heading}${label}]]`;
     }
     case "footnoteDef": {
       return protectRawSource(String(node.attrs?.source ?? ""), ctx);

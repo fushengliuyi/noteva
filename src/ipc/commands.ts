@@ -89,6 +89,8 @@ export interface NotevaIpcClient {
    * path when authorized and present, or null when it must stay unread.
    */
   authorizeDocumentImage(docPath: string, src: string): Promise<string | null>;
+  /** Short read-only prefix of an authorized Markdown note for embed cards. */
+  readNoteSummary(path: string): Promise<string | null>;
 
   // Crash drafts (keyed by absolute path)
   writeCrashDraft(params: {

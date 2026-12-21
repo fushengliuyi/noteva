@@ -57,6 +57,12 @@ describe("buildStandaloneHtml", () => {
     expect(html).toContain('content: "提示"');
     expect(html).toContain('content: "危险"');
   });
+
+  it("degrades note embeds to their original text", () => {
+    const html = buildStandaloneHtml(session("![[周报]]\n\n正文"));
+    expect(html).toContain("![[周报]]");
+    expect(html).not.toContain('data-type="note-embed"');
+  });
 });
 
 describe("inlineLocalImages", () => {

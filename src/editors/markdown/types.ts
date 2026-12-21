@@ -28,6 +28,8 @@ export interface SlashState {
 
 export interface WikiState {
   open: boolean;
+  /** `link` inserts `[[note]]`; `embed` inserts a standalone `![[note]]`. */
+  mode: "link" | "embed";
   query: string;
   /** Document range of the `[[query` trigger being replaced on accept. */
   from: number;

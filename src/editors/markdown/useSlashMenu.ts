@@ -167,6 +167,7 @@ export function useSlashCommands(
   editor: EditorInstance | null,
   editorRef: MutableRefObject<EditorInstance | null>,
   slash: SlashMenuStateApi,
+  onRequestEmbed?: () => void,
 ) {
   const {
     slashState,
@@ -194,9 +195,17 @@ export function useSlashCommands(
     cmd.run();
   };
 
+  const onRequestEmbedRef = useRef(onRequestEmbed);
+  onRequestEmbedRef.current = onRequestEmbed;
+
   const slashCommands = useMemo<SlashCommandItem[]>(() => {
     if (!editor) return [];
-    return createSlashCommands(editor, slashQueryRef, setSlashState);
+    return createSlashCommands(
+      editor,
+      slashQueryRef,
+      setSlashState,
+      () => onRequestEmbedRef.current?.(),
+    );
   }, [editor, slashQueryRef, setSlashState]);
 
   const filteredCommands = useMemo(() => {

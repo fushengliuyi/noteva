@@ -140,6 +140,10 @@ const tauriClient: NotevaIpcClient = {
     return invoke<string | null>("authorize_document_image", { docPath, src });
   },
 
+  readNoteSummary(path) {
+    return invoke<string | null>("read_note_summary", { path });
+  },
+
   renamePath(oldPath, newPath) {
     return invoke<string>("rename_path", { oldPath, newPath });
   },
@@ -631,6 +635,10 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async authorizeDocumentImage() {
+      return null;
+    },
+
+    async readNoteSummary() {
       return null;
     },
 

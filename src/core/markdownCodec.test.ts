@@ -959,7 +959,7 @@ describe("markdownCodec Obsidian images", () => {
     ).toBe("![alt|300x200](img.png?lastModify=1)\n");
   });
 
-  it("parses wiki image embeds while leaving note embeds as text", () => {
+  it("parses wiki image embeds while leaving inline note embeds as text", () => {
     const html = markdownToHtml("![[img.png|300]] 与 ![[笔记]]");
     expect(html).toContain('data-md-syntax="wiki"');
     expect(html).toContain('width="300"');
@@ -987,6 +987,28 @@ describe("markdownCodec Obsidian images", () => {
         ],
       }),
     ).toBe("![[img.png?x=1|300]]\n");
+  });
+
+  it("parses standalone note embeds as block nodes only", () => {
+    const block = markdownToHtml("![[周报]]");
+    expect(block).toContain('data-type="note-embed"');
+    expect(block).toContain('data-note-embed-target="周报"');
+
+    const inline = markdownToHtml("前 ![[周报]] 后");
+    expect(inline).not.toContain('data-type="note-embed"');
+    expect(inline).toContain("![[周报]]");
+
+    const image = markdownToHtml("![[图片.png]]");
+    expect(image).not.toContain('data-type="note-embed"');
+    expect(image).toContain('data-md-syntax="wiki"');
+  });
+
+  it("degrades note embeds to their source text for export", () => {
+    const html = markdownToHtml("![[周报]]", undefined, {
+      noteEmbedsAsText: true,
+    });
+    expect(html).toContain("![[周报]]");
+    expect(html).not.toContain('data-type="note-embed"');
   });
 
   it("keeps query/hash in mdSrc while passing the original reference to the resolver", () => {

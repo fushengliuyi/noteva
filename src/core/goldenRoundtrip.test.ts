@@ -19,6 +19,7 @@ import {
   FootnoteDef,
   FootnoteRef,
   MarkdownImage,
+  NoteEmbed,
   NotevaHardBreak,
   NotevaTableCell,
   NotevaTableHeader,
@@ -28,6 +29,7 @@ import {
 import goldenMd from "./fixtures/golden.md?raw";
 import htmlCompatMd from "./fixtures/htmlCompat.md?raw";
 import footnoteImageCompatMd from "./fixtures/footnoteImageCompat.md?raw";
+import noteEmbedCompatMd from "./fixtures/noteEmbedCompat.md?raw";
 
 // Same content schema as MarkdownEditor, built without a live view so the
 // golden round-trip runs headlessly in jsdom.
@@ -57,6 +59,7 @@ const schema = getSchema([
   TocBlock,
   RawHtmlBlock,
   RawHtmlInline,
+  NoteEmbed,
   FootnoteDef,
   FootnoteRef,
 ]);
@@ -240,5 +243,80 @@ describe("footnotes and Obsidian images round trip", () => {
     const once = roundTrip(footnoteImageCompatMd);
     const twice = roundTrip(once);
     expect(twice).toBe(once);
+  });
+});
+
+describe("Obsidian note embeds round trip", () => {
+  it("parses standalone note embeds and leaves inline/code/image embeds alone", () => {
+    const json = htmlToJson(markdownToHtml(noteEmbedCompatMd));
+    const types = new Set<string>();
+    const embeds: Array<Record<string, unknown>> = [];
+    const walk = (node: {
+      type?: string;
+      attrs?: Record<string, unknown>;
+      content?: unknown[];
+    }) => {
+      if (node.type) types.add(node.type);
+      if (node.type === "noteEmbed") embeds.push(node.attrs ?? {});
+      (node.content ?? []).forEach((child) =>
+        walk(
+          child as {
+            type?: string;
+            attrs?: Record<string, unknown>;
+            content?: unknown[];
+          },
+        ),
+      );
+    };
+    walk(
+      json as {
+        type?: string;
+        attrs?: Record<string, unknown>;
+        content?: unknown[];
+      },
+    );
+
+    expect(types.has("noteEmbed")).toBe(true);
+    expect(types.has("image")).toBe(true);
+    expect(types.has("codeBlock")).toBe(true);
+    expect(embeds.map((attrs) => attrs.source)).toEqual([
+      "![[周报]]",
+      "![[周报|本周摘要]]",
+      "![[周报#本周进展]]",
+      "![[周报#本周进展|进展摘要]]",
+    ]);
+    expect(embeds.map((attrs) => attrs.target)).toEqual([
+      "周报",
+      "周报",
+      "周报",
+      "周报",
+    ]);
+    expect(embeds.map((attrs) => attrs.label)).toEqual([
+      null,
+      "本周摘要",
+      null,
+      "进展摘要",
+    ]);
+    expect(embeds.map((attrs) => attrs.heading)).toEqual([
+      null,
+      null,
+      "本周进展",
+      "本周进展",
+    ]);
+  });
+
+  it("serializes the note-embed fixture byte-for-byte", () => {
+    expect(roundTrip(noteEmbedCompatMd)).toBe(noteEmbedCompatMd);
+  });
+
+  it("is idempotent on the second serialization", () => {
+    const once = roundTrip(noteEmbedCompatMd);
+    const twice = roundTrip(once);
+    expect(twice).toBe(once);
+  });
+
+  it("preserves surrounding spaces on a standalone embed line", () => {
+    const markdown = "  ![[周报]]  \n";
+    expect(roundTrip(markdown)).toBe(markdown);
   });
 });

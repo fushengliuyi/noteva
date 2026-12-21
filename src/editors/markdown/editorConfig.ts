@@ -28,6 +28,8 @@ import { MathBlock, MathInline } from "../extensions/MathNode";
 import { TocBlock } from "../extensions/TocBlock";
 import { RawHtmlBlock, RawHtmlInline } from "../extensions/RawHtml";
 import { FootnoteDef, FootnoteRef } from "../extensions/Footnote";
+import { NoteEmbed } from "../extensions/NoteEmbed";
+import type { WorkspaceNote } from "../../types/workspace";
 import {
   BUBBLE_TOP_SAFE,
   SLASH_TRIGGER_RE,
@@ -59,6 +61,7 @@ export interface EditorConfigContext {
   readingModeRef: MutableRefObject<boolean>;
   editorRef: MutableRefObject<EditorInstance | null>;
   docPathRef: MutableRefObject<string | null>;
+  workspaceNotesRef: MutableRefObject<WorkspaceNote[]>;
   onOpenLocalLinkRef: MutableRefObject<((href: string) => void) | undefined>;
   onOpenWikiLinkRef: MutableRefObject<
     ((target: string, heading?: string | null) => void) | undefined
@@ -107,6 +110,7 @@ export function buildEditorConfig(
     readingModeRef,
     editorRef,
     docPathRef,
+    workspaceNotesRef,
     onOpenLocalLinkRef,
     onOpenWikiLinkRef,
     isComposingRef,
@@ -156,6 +160,12 @@ export function buildEditorConfig(
       TocBlock,
       RawHtmlBlock,
       RawHtmlInline,
+      NoteEmbed.configure({
+        getWorkspaceNotes: () => workspaceNotesRef.current,
+        getDocPath: () => docPathRef.current,
+        onOpenWikiLink: (target, heading) =>
+          onOpenWikiLinkRef.current?.(target, heading),
+      }),
       FootnoteDef,
       FootnoteRef,
       Placeholder.configure({

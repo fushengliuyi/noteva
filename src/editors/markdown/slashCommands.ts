@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   CheckSquare,
   Code2,
+  FileText,
   Heading1,
   Heading2,
   Heading3,
@@ -32,6 +33,7 @@ export function createSlashCommands(
   editor: EditorInstance,
   slashQueryRef: { current: string },
   setSlashState: Dispatch<SetStateAction<SlashState>>,
+  onRequestEmbed?: () => void,
 ): SlashCommandItem[] {
   const deleteTrigger = () => {
     const { $from } = editor.state.selection;
@@ -237,6 +239,15 @@ export function createSlashCommands(
       run: wrap(() =>
         editor.chain().focus().insertContent({ type: "toc" }).run(),
       ),
+    },
+    {
+      id: "embed",
+      label: "嵌入文档",
+      hint: "Embed",
+      keywords:
+        "embed transclude synced block page qianru 嵌入 同步块 文档 引用",
+      icon: FileText,
+      run: wrap(() => onRequestEmbed?.()),
     },
   ];
 }

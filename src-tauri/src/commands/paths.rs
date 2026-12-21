@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::Path;
 
 use serde::Serialize;
@@ -15,6 +16,68 @@ use crate::storage::db::RecentFileRecord;
 use crate::AppState;
 
 use super::run_blocking;
+
+/// Only a small prefix is read: a card summary is a preview, never the whole
+/// note, and a huge/malformed file must not cross the IPC boundary.
+const NOTE_SUMMARY_BYTE_CAP: usize = 16 * 1024;
+const NOTE_SUMMARY_MAX_LINES: usize = 8;
+const NOTE_SUMMARY_MAX_CHARS: usize = 400;
+
+fn is_markdown_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown"))
+        .unwrap_or(false)
+}
+
+/**
+ * Turn a raw prefix into a calm card summary. Any invalid UTF-8 (including a
+ * multi-byte character cut by the byte cap) yields `None` instead of a
+ * replacement-character string.
+ */
+fn summarize_note_prefix(bytes: &[u8]) -> Option<String> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) if err.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let picked: Vec<&str> = normalized
+        .lines()
+        .skip_while(|line| line.trim().is_empty())
+        .take(NOTE_SUMMARY_MAX_LINES)
+        .collect();
+    let joined = picked.join("\n");
+    let trimmed = joined.trim_end();
+    if trimmed.trim().is_empty() {
+        return None;
+    }
+    let limited: String = trimmed.chars().take(NOTE_SUMMARY_MAX_CHARS).collect();
+    let limited = limited.trim_end();
+    if limited.is_empty() {
+        None
+    } else {
+        Some(limited.to_string())
+    }
+}
+
+fn read_note_summary_file(target: &Path) -> Option<String> {
+    if !is_markdown_name(target) {
+        return None;
+    }
+    let file = std::fs::File::open(target).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(NOTE_SUMMARY_BYTE_CAP as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    summarize_note_prefix(&bytes)
+}
 
 /// Let the asset protocol serve images from the document's own folder.
 /// `tauri.conf.json` ships an empty asset scope; every folder becomes loadable
@@ -519,6 +582,31 @@ pub async fn authorize_document_image(
     .await
 }
 
+/**
+ * Read a short, read-only summary prefix for a note embed card. The target
+ * must already be inside the session allow-list; every failure (denied,
+ * missing, not a file, unreadable, invalid UTF-8) is a quiet `None`, never an
+ * error the UI has to surface.
+ */
+#[tauri::command]
+pub async fn read_note_summary(
+    app: AppHandle,
+    path: String,
+) -> Result<Option<String>, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = match state.allowed.lock() {
+            Ok(allowed) => match allowed.ensure(Path::new(&path)) {
+                Ok(target) => target,
+                Err(_) => return Ok(None),
+            },
+            Err(_) => return Ok(None),
+        };
+        Ok(read_note_summary_file(&target))
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn rename_path(
     app: AppHandle,
@@ -771,7 +859,15 @@ pub async fn trash_unused_assets(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_entry_name;
+    use std::path::PathBuf;
+
+    use super::{read_note_summary_file, summarize_note_prefix, validate_entry_name};
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("noteva-summary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn entry_names_are_trimmed_and_kept() {
@@ -791,5 +887,70 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn note_summary_strips_bom_crlf_and_leading_blank_lines() {
+        let text = "\u{feff}\r\n\r\n  \r\n# 周报\r\n进展\r\n";
+        assert_eq!(
+            summarize_note_prefix(text.as_bytes()).as_deref(),
+            Some("# 周报\n进展")
+        );
+    }
+
+    #[test]
+    fn note_summary_caps_lines_and_characters() {
+        let many_lines = (1..=20)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let summary = summarize_note_prefix(many_lines.as_bytes()).unwrap();
+        assert_eq!(summary.lines().count(), 8);
+
+        let long = "中".repeat(600);
+        let summary = summarize_note_prefix(long.as_bytes()).unwrap();
+        assert_eq!(summary.chars().count(), 400);
+    }
+
+    #[test]
+    fn note_summary_handles_a_byte_cap_inside_a_multibyte_character() {
+        let bytes = "你好".as_bytes();
+        assert_eq!(summarize_note_prefix(&bytes[..4]).as_deref(), Some("你"));
+        assert_eq!(summarize_note_prefix(&bytes[..1]), None);
+    }
+
+    #[test]
+    fn note_summary_returns_none_for_empty_or_invalid_input() {
+        assert_eq!(summarize_note_prefix(b""), None);
+        assert_eq!(summarize_note_prefix(b" \r\n\t"), None);
+        assert_eq!(summarize_note_prefix(&[0xff, 0xfe, 0x00]), None);
+    }
+
+    #[test]
+    fn note_summary_file_reads_only_markdown_files_and_prefixes() {
+        let dir = temp_dir();
+        let note = dir.join("周报.md");
+        std::fs::write(&note, "# 周报\n\n正文").unwrap();
+        assert_eq!(
+            read_note_summary_file(&note).as_deref(),
+            Some("# 周报\n\n正文")
+        );
+
+        let text = dir.join("notes.txt");
+        std::fs::write(&text, "not markdown").unwrap();
+        assert_eq!(read_note_summary_file(&text), None);
+        assert_eq!(read_note_summary_file(&dir.join("missing.md")), None);
+
+        let folder = dir.join("folder.md");
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(read_note_summary_file(&folder), None);
+
+        let big = dir.join("big.md");
+        let body = format!("first line\n{}", "x".repeat(64 * 1024));
+        std::fs::write(&big, body).unwrap();
+        let summary = read_note_summary_file(&big).unwrap();
+        assert!(summary.starts_with("first line\n"));
+        assert!(summary.chars().count() <= 400);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

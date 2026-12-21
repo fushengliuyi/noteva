@@ -30,7 +30,9 @@ export function WikiMenu({
           maxHeight: state.maxHeight,
         }}
       >
-        <div className="wiki-menu-title">链接到笔记</div>
+        <div className="wiki-menu-title">
+          {state.mode === "embed" ? "嵌入文档" : "链接到笔记"}
+        </div>
         {notes.length === 0 ? (
           <div className="wiki-menu-empty">没有匹配的笔记</div>
         ) : (
