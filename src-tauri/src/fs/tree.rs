@@ -192,4 +192,46 @@ mod tests {
         assert_eq!(names(&nodes), vec!["visible.md"]);
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn scan_shows_root_even_when_parent_gitignore_matches_its_name() {
+        let parent = temp_dir();
+        fs::write(parent.join(".gitignore"), "out/\n").unwrap();
+        let root = parent.join("out");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("note.md"), "x").unwrap();
+
+        // Rules above the opened root are never read and the root itself is never skipped.
+        let nodes = scan_any_tree(&root).unwrap();
+        assert_eq!(names(&nodes), vec!["note.md"]);
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn scan_respects_git_exclude_and_nested_gitignore() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".git/info/exclude"), "excluded-by-git/\n").unwrap();
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        fs::create_dir_all(root.join("excluded-by-git")).unwrap();
+        fs::write(root.join("excluded-by-git/hidden.md"), "x").unwrap();
+        fs::write(root.join("debug.log"), "x").unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/.gitignore"), "generated/\n").unwrap();
+        fs::create_dir_all(root.join("sub/generated")).unwrap();
+        fs::write(root.join("sub/generated/hidden.md"), "x").unwrap();
+        fs::write(root.join("sub/note.md"), "x").unwrap();
+
+        let nodes = scan_any_tree(&root).unwrap();
+        let top = names(&nodes);
+        assert!(top.contains(&"sub"), "{top:?}");
+        assert!(!top.contains(&"excluded-by-git"), "{top:?}");
+        assert!(!top.contains(&"debug.log"), "{top:?}");
+        let sub_node = nodes.iter().find(|node| node.name == "sub").unwrap();
+        assert_eq!(
+            names(sub_node.children.as_ref().unwrap()),
+            vec![".gitignore", "note.md"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
