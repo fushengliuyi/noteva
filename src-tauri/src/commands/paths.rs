@@ -310,16 +310,14 @@ pub async fn save_image_asset_for_path(
     base64_data: String,
     state: State<'_, AppState>,
 ) -> Result<crate::fs::assets::SavedImageAsset, AppError> {
-    let target = {
+    let (target, attachment) = {
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.ensure(Path::new(&doc_path))?
+        let target = allowed.ensure(Path::new(&doc_path))?;
+        let attachment = crate::fs::assets::resolve_attachment_target(&target, &allowed)?;
+        (target, attachment)
     };
-    let folder = target
-        .parent()
-        .ok_or_else(|| AppError::InvalidPath(doc_path.clone()))?
-        .to_path_buf();
     let saved = run_blocking(move || {
-        crate::fs::assets::save_image_asset_to_folder(&folder, &original_name, &base64_data)
+        crate::fs::assets::save_image_asset_to_folder(&attachment, &original_name, &base64_data)
     })
     .await?;
     allow_asset_dir(&app, &target);
@@ -337,22 +335,18 @@ pub async fn archive_image_asset_for_path(
     source_path: String,
     state: State<'_, AppState>,
 ) -> Result<crate::fs::assets::SavedImageAsset, AppError> {
-    let (doc_target, source_target) = {
+    let (doc_target, source_target, attachment) = {
         let allowed = state
             .allowed
             .lock()
             .map_err(|_| AppError::LockPoisoned)?;
-        (
-            allowed.ensure(Path::new(&doc_path))?,
-            allowed.ensure(Path::new(&source_path))?,
-        )
+        let doc_target = allowed.ensure(Path::new(&doc_path))?;
+        let source_target = allowed.ensure(Path::new(&source_path))?;
+        let attachment = crate::fs::assets::resolve_attachment_target(&doc_target, &allowed)?;
+        (doc_target, source_target, attachment)
     };
-    let folder = doc_target
-        .parent()
-        .ok_or_else(|| AppError::InvalidPath(doc_path.clone()))?
-        .to_path_buf();
     let saved = run_blocking(move || {
-        crate::fs::assets::archive_image_asset_from_path(&source_target, &folder)
+        crate::fs::assets::archive_image_asset_from_path(&source_target, &attachment)
     })
     .await?;
     allow_asset_dir(&app, &doc_target);
@@ -697,7 +691,8 @@ pub async fn find_unused_assets(
 
 /// Move explicitly confirmed image files to the OS recycle bin. Every path is
 /// re-validated against the opened root and must be an image inside an
-/// `assets/` folder; there is deliberately no permanent-delete path.
+/// `assets/` folder or an Obsidian-configured attachment folder; there is
+/// deliberately no permanent-delete path.
 #[tauri::command]
 pub async fn trash_unused_assets(
     root_path: String,
@@ -708,6 +703,9 @@ pub async fn trash_unused_assets(
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
         allowed.ensure(Path::new(&root_path))?
     };
+    let scan_root = root.clone();
+    let configured_dirs =
+        run_blocking(move || crate::fs::assets::configured_attachment_dirs(&scan_root)).await?;
     let mut viewed = std::collections::HashSet::new();
     let mut targets: Vec<(String, std::path::PathBuf)> = Vec::new();
     for rel in rel_paths {
@@ -731,14 +729,10 @@ pub async fn trash_unused_assets(
         let relative = target
             .strip_prefix(&root)
             .map_err(|_| AppError::PathOutsideWorkspace(rel.clone()))?;
-        let in_assets = relative.components().any(|part| {
-            part.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case("assets")
-        });
-        if !in_assets {
+        let relative_str = relative.to_string_lossy().replace('\\', "/");
+        if !crate::fs::assets::is_asset_rel_path(&relative_str, &configured_dirs) {
             return Err(AppError::InvalidPath(format!(
-                "Not inside an assets folder: {rel}"
+                "Not inside an assets or attachment folder: {rel}"
             )));
         }
         targets.push((rel, target));

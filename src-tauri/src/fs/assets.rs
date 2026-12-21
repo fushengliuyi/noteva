@@ -6,8 +6,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::Serialize;
 
+use crate::allowed::AllowedPaths;
 use crate::error::AppError;
 use crate::fs::atomic::write_binary_atomic;
+use crate::fs::obsidian::{
+    parse_attachment_folder_path, resolve_attachment_dir, AttachmentFolderSetting,
+    DEFAULT_ATTACHMENT_DIR,
+};
 use crate::fs::tree::IGNORED_DIRS;
 use crate::security::resolve_new_within;
 
@@ -23,6 +28,176 @@ pub struct SavedImageAsset {
     pub absolute_path: String,
 }
 
+/// Where a new image asset should be written, resolved from the document's
+/// vault configuration when one exists and falling back to `<doc dir>/assets/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentTarget {
+    /// Base directory for `resolve_new_within` (vault root, or the document's
+    /// own folder for default and doc-relative attachment locations).
+    pub root: PathBuf,
+    /// Attachment directory relative to `root`, `/`-joined; empty means `root`.
+    pub rel_dir: String,
+    /// Directory of the attachment folder relative to the document's folder:
+    /// `assets`, `attachments`, `../attachments`, or `.` for the same folder.
+    pub markdown_prefix: String,
+}
+
+impl AttachmentTarget {
+    fn relative_path(&self, file_name: &str) -> String {
+        if self.rel_dir.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("{}/{file_name}", self.rel_dir)
+        }
+    }
+
+    fn markdown_path(&self, file_name: &str) -> String {
+        if self.markdown_prefix == "." {
+            format!("./{file_name}")
+        } else {
+            format!("{}/{file_name}", self.markdown_prefix)
+        }
+    }
+}
+
+fn rel_path_to_path(rel_dir: &str) -> PathBuf {
+    let mut path = PathBuf::new();
+    for part in rel_dir.split('/') {
+        if !part.is_empty() {
+            path.push(part);
+        }
+    }
+    path
+}
+
+fn path_segments(path: &Path) -> Vec<String> {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = raw.strip_prefix("//?/").unwrap_or(&raw).to_string();
+    raw.split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(|part| part.to_string())
+        .collect()
+}
+
+fn segments_equal(left: &str, right: &str) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+/// Relative `/`-joined directory path from `from` to `to`, `.` when equal.
+/// Both paths must share the same root (vault root or document folder).
+fn relative_dir(from: &Path, to: &Path) -> Option<String> {
+    let from_parts = path_segments(from);
+    let to_parts = path_segments(to);
+    let mut common = 0;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && segments_equal(&from_parts[common], &to_parts[common])
+    {
+        common += 1;
+    }
+    if common == 0 {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for _ in common..from_parts.len() {
+        out.push("..".to_string());
+    }
+    for part in &to_parts[common..] {
+        out.push(part.clone());
+    }
+    if out.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(out.join("/"))
+    }
+}
+
+/// Find the nearest `.obsidian/app.json` at or above `doc_dir`, walking up
+/// only while the directory stays inside the session allow-list. The config
+/// is read-only and must itself be authorized; anything missing, malformed or
+/// outside the allow-list returns `None` so callers fall back to `assets/`.
+fn find_authorized_vault_config(
+    doc_dir: &Path,
+    allowed: &AllowedPaths,
+) -> Option<(PathBuf, AttachmentFolderSetting)> {
+    let mut dir = doc_dir.to_path_buf();
+    loop {
+        if !allowed.is_allowed(&dir) {
+            return None;
+        }
+        let obsidian_dir = dir.join(".obsidian");
+        if obsidian_dir.is_dir() {
+            let app_json = obsidian_dir.join("app.json");
+            if !app_json.is_file() {
+                return None;
+            }
+            allowed.ensure(&app_json).ok()?;
+            let text = fs::read_to_string(&app_json).ok()?;
+            let setting = parse_attachment_folder_path(&text)?;
+            return Some((dir, setting));
+        }
+        let parent = dir.parent()?;
+        if parent == dir {
+            return None;
+        }
+        dir = parent.to_path_buf();
+    }
+}
+
+/// Resolve the attachment directory for `doc_path`. Without an authorized
+/// Obsidian vault config this is `<doc dir>/assets/`, identical to Noteva's
+/// previous behavior. Out-of-bounds or `.obsidian` targets fall back silently.
+pub fn resolve_attachment_target(
+    doc_path: &Path,
+    allowed: &AllowedPaths,
+) -> Result<AttachmentTarget, AppError> {
+    let doc = allowed.ensure(doc_path)?;
+    let doc_dir = doc
+        .parent()
+        .ok_or_else(|| AppError::InvalidPath(doc_path.display().to_string()))?
+        .to_path_buf();
+    let fallback = AttachmentTarget {
+        root: doc_dir.clone(),
+        rel_dir: DEFAULT_ATTACHMENT_DIR.to_string(),
+        markdown_prefix: DEFAULT_ATTACHMENT_DIR.to_string(),
+    };
+
+    let Some((vault_root, setting)) = find_authorized_vault_config(&doc_dir, allowed) else {
+        return Ok(fallback);
+    };
+
+    let doc_dir_from_vault = relative_dir(&vault_root, &doc_dir).unwrap_or_else(|| ".".to_string());
+    let resolved_dir = resolve_attachment_dir(&doc_dir_from_vault, &setting);
+    let rel_dir = if resolved_dir == "." {
+        String::new()
+    } else {
+        resolved_dir
+    };
+    let target_dir = if rel_dir.is_empty() {
+        vault_root.clone()
+    } else {
+        vault_root.join(rel_path_to_path(&rel_dir))
+    };
+
+    // Junctions/symlinks inside an otherwise allowed folder must not point the
+    // attachment write outside the authorized tree.
+    if !allowed.is_allowed(&target_dir) {
+        return Ok(fallback);
+    }
+    let Some(markdown_prefix) = relative_dir(&doc_dir, &target_dir) else {
+        return Ok(fallback);
+    };
+    Ok(AttachmentTarget {
+        root: vault_root,
+        rel_dir,
+        markdown_prefix,
+    })
+}
+
 /// Lowercased extension when it names a supported image type.
 pub(crate) fn image_ext(original_name: &str) -> Option<String> {
     Path::new(original_name)
@@ -32,9 +207,13 @@ pub(crate) fn image_ext(original_name: &str) -> Option<String> {
         .filter(|s| ALLOWED_IMAGE_EXTS.contains(&s.as_str()))
 }
 
-/// Write image bytes into `<folder>/assets/` under a unique name and return
-/// the document-relative path used in Markdown.
-fn write_asset_bytes(folder: &Path, ext: &str, bytes: &[u8]) -> Result<SavedImageAsset, AppError> {
+/// Write image bytes into the resolved attachment directory under a unique
+/// name and return the document-relative path used in Markdown.
+fn write_asset_bytes(
+    target: &AttachmentTarget,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<SavedImageAsset, AppError> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(AppError::AssetTooLarge(format!(
             "image is {} bytes (limit {} bytes)",
@@ -50,23 +229,24 @@ fn write_asset_bytes(folder: &Path, ext: &str, bytes: &[u8]) -> Result<SavedImag
     let short_id = &uuid::Uuid::new_v4().to_string()[..6];
     let generated_name = format!("img-{ts}-{short_id}.{ext}");
 
-    let rel_path = format!("assets/{generated_name}");
-    let target = resolve_new_within(folder, &rel_path)?;
-    if let Some(parent) = target.parent() {
+    let rel_inside_root = target.relative_path(&generated_name);
+    let path = resolve_new_within(&target.root, &rel_inside_root)?;
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    write_binary_atomic(&target, bytes)?;
+    write_binary_atomic(&path, bytes)?;
 
+    let markdown_path = target.markdown_path(&generated_name);
     Ok(SavedImageAsset {
-        rel_path,
-        markdown_path: format!("assets/{generated_name}"),
-        absolute_path: target.to_string_lossy().into_owned(),
+        rel_path: markdown_path.clone(),
+        markdown_path,
+        absolute_path: path.to_string_lossy().into_owned(),
     })
 }
 
-/// Write a pasted image into `<document folder>/assets/` atomically.
+/// Write a pasted image into the resolved attachment directory atomically.
 pub fn save_image_asset_to_folder(
-    folder: &Path,
+    target: &AttachmentTarget,
     original_name: &str,
     base64_data: &str,
 ) -> Result<SavedImageAsset, AppError> {
@@ -74,15 +254,15 @@ pub fn save_image_asset_to_folder(
     let bytes = BASE64
         .decode(base64_data.trim())
         .map_err(|e| AppError::InvalidPath(format!("Invalid base64 image: {e}")))?;
-    write_asset_bytes(folder, &ext, &bytes)
+    write_asset_bytes(target, &ext, &bytes)
 }
 
-/// Copy a dragged local image into `<document folder>/assets/` atomically.
+/// Copy a dragged local image into the resolved attachment directory atomically.
 /// Both paths are validated by the caller against the session allow-list; this
 /// helper only checks the source really is a supported image within the size cap.
 pub fn archive_image_asset_from_path(
     source: &Path,
-    folder: &Path,
+    target: &AttachmentTarget,
 ) -> Result<SavedImageAsset, AppError> {
     let original_name = source
         .file_name()
@@ -107,7 +287,7 @@ pub fn archive_image_asset_from_path(
     }
     // Re-check after reading: the file may have grown between stat and read.
     let bytes = fs::read(source)?;
-    write_asset_bytes(folder, &ext, &bytes)
+    write_asset_bytes(target, &ext, &bytes)
 }
 
 fn image_mime(ext: &str) -> &'static str {
@@ -176,6 +356,14 @@ struct AssetEntry {
     used: bool,
 }
 
+struct VaultMarker {
+    /// Vault root relative to the scan root, `/`-joined; empty for the root itself.
+    rel_dir: String,
+    /// None when `.obsidian` exists but the config is missing/malformed/unsafe,
+    /// which blocks any outer vault config from applying to documents inside it.
+    setting: Option<AttachmentFolderSetting>,
+}
+
 fn is_markdown_name(name: &str) -> bool {
     matches!(
         Path::new(name).extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
@@ -183,16 +371,44 @@ fn is_markdown_name(name: &str) -> bool {
     )
 }
 
+fn read_vault_marker(dir: &Path, canon_root: &Path) -> Option<Option<AttachmentFolderSetting>> {
+    let obsidian_dir = dir.join(".obsidian");
+    if !obsidian_dir.exists() {
+        return None;
+    }
+    let setting = (|| {
+        let canon_obsidian = fs::canonicalize(&obsidian_dir).ok()?;
+        if !canon_obsidian.starts_with(canon_root) {
+            return None;
+        }
+        let canon_app = fs::canonicalize(canon_obsidian.join("app.json")).ok()?;
+        if !canon_app.starts_with(canon_root) {
+            return None;
+        }
+        let text = fs::read_to_string(&canon_app).ok()?;
+        parse_attachment_folder_path(&text)
+    })();
+    Some(setting)
+}
+
 fn walk_for_assets(
     root: &Path,
     dir: &Path,
     visited: &mut HashSet<PathBuf>,
-    assets: &mut Vec<AssetEntry>,
+    images: &mut Vec<AssetEntry>,
     markdowns: &mut Vec<(String, PathBuf)>,
+    vaults: &mut Vec<VaultMarker>,
     depth: usize,
 ) -> Result<(), AppError> {
     if depth > 24 {
         return Ok(());
+    }
+    if let Some(setting) = read_vault_marker(dir, root) {
+        let rel_dir = dir
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        vaults.push(VaultMarker { rel_dir, setting });
     }
     for entry_res in fs::read_dir(dir)? {
         let Ok(entry) = entry_res else { continue };
@@ -203,7 +419,7 @@ fn walk_for_assets(
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
-            if IGNORED_DIRS.contains(&name.as_str()) {
+            if IGNORED_DIRS.contains(&name.as_str()) || name == ".obsidian" {
                 continue;
             }
             if let Ok(canon) = fs::canonicalize(&path) {
@@ -211,7 +427,7 @@ fn walk_for_assets(
                     continue;
                 }
             }
-            walk_for_assets(root, &path, visited, assets, markdowns, depth + 1)?;
+            walk_for_assets(root, &path, visited, images, markdowns, vaults, depth + 1)?;
             continue;
         }
         if !meta.is_file() {
@@ -223,12 +439,8 @@ fn walk_for_assets(
             .unwrap_or_else(|_| name.clone());
         if is_markdown_name(&name) {
             markdowns.push((rel_path, path));
-        } else if image_ext(&name).is_some()
-            && rel_path
-                .split('/')
-                .any(|part| part.eq_ignore_ascii_case("assets"))
-        {
-            assets.push(AssetEntry {
+        } else if image_ext(&name).is_some() {
+            images.push(AssetEntry {
                 name: name.clone(),
                 rel_path,
                 size_bytes: meta.len(),
@@ -237,6 +449,99 @@ fn walk_for_assets(
         }
     }
     Ok(())
+}
+
+fn join_rel_lower(base: &str, sub: &str) -> String {
+    let base = base.trim_matches('/');
+    let sub = sub.trim_matches('/');
+    let joined = match (base.is_empty(), sub.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => sub.to_string(),
+        (false, true) => base.to_string(),
+        (false, false) => format!("{base}/{sub}"),
+    };
+    joined.to_lowercase()
+}
+
+fn is_dir_under(dir_lower: &str, base_lower: &str) -> bool {
+    base_lower.is_empty()
+        || dir_lower == base_lower
+        || dir_lower.starts_with(&format!("{base_lower}/"))
+}
+
+fn nearest_vault<'a>(md_dir: &str, vaults: &'a [VaultMarker]) -> Option<&'a VaultMarker> {
+    let md_dir_lower = md_dir.trim_matches('/').to_lowercase();
+    vaults
+        .iter()
+        .filter(|vault| is_dir_under(&md_dir_lower, &vault.rel_dir.to_lowercase()))
+        .max_by_key(|vault| vault.rel_dir.len())
+}
+
+fn configured_attachment_dirs_from(
+    markdowns: &[(String, PathBuf)],
+    vaults: &[VaultMarker],
+) -> HashSet<String> {
+    let mut dirs: HashSet<String> = HashSet::new();
+    for vault in vaults {
+        if let Some(AttachmentFolderSetting::VaultRelative(sub)) = &vault.setting {
+            dirs.insert(join_rel_lower(&vault.rel_dir, sub));
+        }
+    }
+    for (md_rel, _) in markdowns {
+        let md_dir = md_rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+        let Some(vault) = nearest_vault(md_dir, vaults) else {
+            continue;
+        };
+        match &vault.setting {
+            Some(AttachmentFolderSetting::SameFolder) => {
+                dirs.insert(md_dir.to_lowercase());
+            }
+            Some(AttachmentFolderSetting::DocRelative(sub)) => {
+                dirs.insert(join_rel_lower(md_dir, sub));
+            }
+            _ => {}
+        }
+    }
+    dirs
+}
+
+/// Directory paths (relative to `root`, lowercased, `/`-joined) that Obsidian
+/// vault configs under `root` treat as attachment folders. An empty string
+/// means the scan root itself.
+pub fn configured_attachment_dirs(root: &Path) -> Result<HashSet<String>, AppError> {
+    let canon = fs::canonicalize(root)?;
+    let mut visited = HashSet::new();
+    visited.insert(canon.clone());
+    let mut images: Vec<AssetEntry> = Vec::new();
+    let mut markdowns: Vec<(String, PathBuf)> = Vec::new();
+    let mut vaults: Vec<VaultMarker> = Vec::new();
+    walk_for_assets(
+        &canon,
+        &canon,
+        &mut visited,
+        &mut images,
+        &mut markdowns,
+        &mut vaults,
+        0,
+    )?;
+    Ok(configured_attachment_dirs_from(&markdowns, &vaults))
+}
+
+/// Whether an image at `rel_path` lives in a cleanup-eligible asset location:
+/// any folder named `assets`, or a directory configured by an Obsidian vault.
+pub fn is_asset_rel_path(rel_path: &str, configured_dirs: &HashSet<String>) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parent = trimmed.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+    if configured_dirs.contains(&parent.to_lowercase()) {
+        return true;
+    }
+    trimmed
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case("assets"))
 }
 
 fn percent_decode_ref(input: &str) -> String {
@@ -508,16 +813,32 @@ fn extract_references(text: &str) -> Vec<(String, bool)> {
     refs
 }
 
-/// Find supported image files under any `assets/` folder in the opened folder
-/// that no Markdown document references. Only files — the command validates
-/// every returned relative path again before moving it to the system trash.
+/// Find supported image files under any `assets/` folder or Obsidian-configured
+/// attachment folder in the opened folder that no Markdown document references.
+/// Only files — the command validates every returned relative path again
+/// before moving it to the system trash.
 pub fn find_unused_assets(root: &Path) -> Result<Vec<UnusedAsset>, AppError> {
     let canon = fs::canonicalize(root)?;
     let mut visited = HashSet::new();
     visited.insert(canon.clone());
-    let mut assets: Vec<AssetEntry> = Vec::new();
+    let mut images: Vec<AssetEntry> = Vec::new();
     let mut markdowns: Vec<(String, PathBuf)> = Vec::new();
-    walk_for_assets(&canon, &canon, &mut visited, &mut assets, &mut markdowns, 0)?;
+    let mut vaults: Vec<VaultMarker> = Vec::new();
+    walk_for_assets(
+        &canon,
+        &canon,
+        &mut visited,
+        &mut images,
+        &mut markdowns,
+        &mut vaults,
+        0,
+    )?;
+
+    let configured = configured_attachment_dirs_from(&markdowns, &vaults);
+    let mut assets: Vec<AssetEntry> = images
+        .into_iter()
+        .filter(|image| is_asset_rel_path(&image.rel_path, &configured))
+        .collect();
 
     let mut asset_by_path: HashMap<String, Vec<usize>> = HashMap::new();
     let mut asset_by_name: HashMap<String, Vec<usize>> = HashMap::new();
@@ -694,6 +1015,346 @@ mod tests {
             clean_asset_ref("assets/used%20space.png?x=1#frag"),
             Some(("assets/used space.png".to_string(), false))
         );
+    }
+
+    fn write_vault_config(vault: &Path, contents: &str) {
+        let dir = vault.join(".obsidian");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("app.json"), contents).unwrap();
+    }
+
+    fn png_base64() -> String {
+        BASE64.encode([0x89, b'P', b'N', b'G'])
+    }
+
+    fn create_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn attachment_target_follows_obsidian_vault_config() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let doc_dir = vault.join("sub");
+        let doc = doc_dir.join("doc.md");
+        fs::create_dir_all(&doc_dir).unwrap();
+        fs::write(&doc, "# note\n").unwrap();
+        let canon_vault = fs::canonicalize(&vault).unwrap();
+        let canon_doc_dir = fs::canonicalize(&doc_dir).unwrap();
+
+        let cases: [(&str, &Path, &str, &str, &Path, &str); 5] = [
+            (
+                r#"{"attachmentFolderPath":"attachments"}"#,
+                &canon_vault,
+                "attachments",
+                "../attachments",
+                &canon_vault.join("attachments"),
+                "../attachments/img-",
+            ),
+            (
+                r#"{"attachmentFolderPath":"./"}"#,
+                &canon_vault,
+                "sub",
+                ".",
+                &canon_doc_dir,
+                "./img-",
+            ),
+            (
+                r#"{"attachmentFolderPath":"./pics"}"#,
+                &canon_vault,
+                "sub/pics",
+                "pics",
+                &canon_doc_dir.join("pics"),
+                "pics/img-",
+            ),
+            (
+                r#"{"attachmentFolderPath":"/"}"#,
+                &canon_vault,
+                "",
+                "..",
+                &canon_vault,
+                "../img-",
+            ),
+            (
+                r#"{"attachmentFolderPath":"/files/images"}"#,
+                &canon_vault,
+                "files/images",
+                "../files/images",
+                &canon_vault.join("files").join("images"),
+                "../files/images/img-",
+            ),
+        ];
+
+        for (config, expected_root, rel_dir, markdown_prefix, expected_dir, md_prefix) in cases {
+            write_vault_config(&vault, config);
+            let mut allowed = AllowedPaths::default();
+            allowed.grant(&vault).unwrap();
+            let target = resolve_attachment_target(&doc, &allowed).unwrap();
+            assert_eq!(target.root, expected_root, "root for {config}");
+            assert_eq!(target.rel_dir, rel_dir, "rel_dir for {config}");
+            assert_eq!(
+                target.markdown_prefix, markdown_prefix,
+                "markdown prefix for {config}"
+            );
+
+            let saved = save_image_asset_to_folder(&target, "shot.png", &png_base64()).unwrap();
+            assert!(
+                saved.markdown_path.starts_with(md_prefix),
+                "markdown path {} for {config}",
+                saved.markdown_path
+            );
+            assert!(saved.markdown_path.ends_with(".png"));
+            assert_eq!(saved.rel_path, saved.markdown_path);
+            let expected_abs = expected_dir.join(saved.markdown_path.rsplit('/').next().unwrap());
+            assert_eq!(PathBuf::from(&saved.absolute_path), expected_abs);
+            assert_eq!(fs::read(&expected_abs).unwrap(), [0x89, b'P', b'N', b'G']);
+
+            // #47's resolver must be able to read/export the image back.
+            assert_eq!(
+                allowed
+                    .resolve_image_for_document(&doc, &saved.markdown_path)
+                    .unwrap(),
+                Some(expected_abs)
+            );
+            // Atomic writes leave no temp files behind and never touch `.obsidian`.
+            assert!(!fs::read_dir(expected_dir).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".noteva-tmp-")
+            }));
+            assert_eq!(
+                fs::read_to_string(vault.join(".obsidian").join("app.json")).unwrap(),
+                config
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn attachment_target_falls_back_without_authorized_valid_config() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let doc_dir = vault.join("sub");
+        let doc = doc_dir.join("doc.md");
+        fs::create_dir_all(&doc_dir).unwrap();
+        fs::write(&doc, "note").unwrap();
+        let canon_doc_dir = fs::canonicalize(&doc_dir).unwrap();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+
+        // No `.obsidian` at all: default `<doc dir>/assets/`.
+        let target = resolve_attachment_target(&doc, &allowed).unwrap();
+        assert_eq!(target.root, canon_doc_dir);
+        assert_eq!(target.rel_dir, "assets");
+        assert_eq!(target.markdown_prefix, "assets");
+        let saved = save_image_asset_to_folder(&target, "shot.png", &png_base64()).unwrap();
+        assert!(saved.markdown_path.starts_with("assets/img-"));
+        assert_eq!(
+            PathBuf::from(&saved.absolute_path).parent().unwrap(),
+            canon_doc_dir.join("assets")
+        );
+
+        for config in [
+            "not json",
+            "{}",
+            r#"{"attachmentFolderPath":""}"#,
+            r#"{"attachmentFolderPath":"../escape"}"#,
+            r#"{"attachmentFolderPath":".obsidian"}"#,
+            r#"{"attachmentFolderPath":"C:/Windows"}"#,
+        ] {
+            write_vault_config(&vault, config);
+            let target = resolve_attachment_target(&doc, &allowed).unwrap();
+            assert_eq!(target.root, canon_doc_dir, "root for {config}");
+            assert_eq!(target.rel_dir, "assets", "rel_dir for {config}");
+            assert_eq!(target.markdown_prefix, "assets", "prefix for {config}");
+        }
+
+        // A valid vault config above the document must not be read when only
+        // the document file (not its folder) was granted.
+        write_vault_config(&vault, r#"{"attachmentFolderPath":"attachments"}"#);
+        let mut single_file = AllowedPaths::default();
+        single_file.grant(&doc).unwrap();
+        let target = resolve_attachment_target(&doc, &single_file).unwrap();
+        assert_eq!(target.rel_dir, "assets");
+        assert_eq!(target.markdown_prefix, "assets");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn asset_writer_enforces_size_cap_and_archives_dragged_images() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let doc = vault.join("doc.md");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(&doc, "note").unwrap();
+        write_vault_config(&vault, r#"{"attachmentFolderPath":"attachments"}"#);
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        let target = resolve_attachment_target(&doc, &allowed).unwrap();
+
+        let oversized = vec![0u8; MAX_IMAGE_BYTES + 1];
+        let err = write_asset_bytes(&target, "png", &oversized).unwrap_err();
+        assert!(matches!(err, AppError::AssetTooLarge(_)));
+        assert!(!vault.join("attachments").exists());
+
+        let source = root.join("drop.jpg");
+        fs::write(&source, [0xff, 0xd8, 0xff]).unwrap();
+        let saved = archive_image_asset_from_path(&source, &target).unwrap();
+        assert!(saved.markdown_path.starts_with("attachments/img-"));
+        assert!(saved.markdown_path.ends_with(".jpg"));
+        assert_eq!(saved.rel_path, saved.markdown_path);
+        assert_eq!(fs::read(&saved.absolute_path).unwrap(), [0xff, 0xd8, 0xff]);
+        // Archiving copies the image; the dropped original stays untouched.
+        assert!(source.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn attachment_target_falls_back_when_configured_dir_escapes_through_link() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let doc = vault.join("doc.md");
+        fs::write(&doc, "note").unwrap();
+        write_vault_config(&vault, r#"{"attachmentFolderPath":"attachments"}"#);
+        let link = vault.join("attachments");
+        if !create_dir_link(&link, &outside) {
+            eprintln!(
+                "skipping attachment link escape test: could not create link at {}",
+                link.display()
+            );
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        let target = resolve_attachment_target(&doc, &allowed).unwrap();
+        assert_eq!(target.rel_dir, "assets");
+        assert_eq!(target.markdown_prefix, "assets");
+        assert_eq!(target.root, fs::canonicalize(&vault).unwrap());
+        let saved = save_image_asset_to_folder(&target, "shot.png", &png_base64()).unwrap();
+        let file_name = saved.markdown_path.rsplit('/').next().unwrap();
+        assert!(!outside.join(file_name).exists());
+        assert!(fs::canonicalize(saved.absolute_path).unwrap().starts_with(fs::canonicalize(&vault).unwrap()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unused_assets_scan_includes_configured_attachment_dirs() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let sub = vault.join("sub");
+        let attachments = vault.join("attachments");
+        let ordinary = vault.join("blog").join("attachments");
+        let legacy_assets = vault.join("assets");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&attachments).unwrap();
+        fs::create_dir_all(&ordinary).unwrap();
+        fs::create_dir_all(&legacy_assets).unwrap();
+        write_vault_config(&vault, r#"{"attachmentFolderPath":"attachments"}"#);
+        for (dir, name) in [
+            (&attachments, "used.png"),
+            (&attachments, "unused.png"),
+            (&ordinary, "ordinary-unused.png"),
+            (&legacy_assets, "legacy-unused.png"),
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        fs::write(sub.join("doc.md"), "![x](../attachments/used.png)\n").unwrap();
+        fs::write(vault.join("blog").join("note.md"), "no images\n").unwrap();
+
+        let configured = configured_attachment_dirs(&vault).unwrap();
+        assert!(configured.contains("attachments"));
+        assert!(!configured.contains("blog/attachments"));
+        assert!(is_asset_rel_path("attachments/unused.png", &configured));
+        assert!(!is_asset_rel_path("blog/attachments/ordinary-unused.png", &configured));
+
+        let unused = find_unused_assets(&vault).unwrap();
+        let mut rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
+        rels.sort();
+        assert_eq!(
+            rels,
+            vec!["assets/legacy-unused.png", "attachments/unused.png"]
+        );
+
+        // The same authorization rules keep `../attachments` readable/exportable.
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        assert_eq!(
+            allowed
+                .resolve_image_for_document(&sub.join("doc.md"), "../attachments/used.png")
+                .unwrap(),
+            Some(fs::canonicalize(attachments.join("used.png")).unwrap())
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unused_assets_scan_supports_doc_relative_attachment_dirs() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        write_vault_config(&vault, r#"{"attachmentFolderPath":"./pics"}"#);
+        let sub = vault.join("sub");
+        fs::create_dir_all(vault.join("pics")).unwrap();
+        fs::create_dir_all(sub.join("pics")).unwrap();
+        fs::create_dir_all(vault.join("other").join("pics")).unwrap();
+        fs::write(vault.join("pics").join("used.png"), b"x").unwrap();
+        fs::write(vault.join("pics").join("unused.png"), b"x").unwrap();
+        fs::write(sub.join("pics").join("unused-sub.png"), b"x").unwrap();
+        fs::write(
+            vault.join("other").join("pics").join("ordinary.png"),
+            b"x",
+        )
+        .unwrap();
+        fs::write(vault.join("a.md"), "![x](pics/used.png)\n").unwrap();
+        fs::write(sub.join("b.md"), "no images\n").unwrap();
+
+        let unused = find_unused_assets(&vault).unwrap();
+        let mut rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
+        rels.sort();
+        assert_eq!(rels, vec!["pics/unused.png", "sub/pics/unused-sub.png"]);
+
+        // Same-folder config `./`: each document's own folder is the attachment dir.
+        write_vault_config(&vault, r#"{"attachmentFolderPath":"./"}"#);
+        fs::remove_file(vault.join("pics").join("unused.png")).unwrap();
+        fs::remove_file(sub.join("pics").join("unused-sub.png")).unwrap();
+        fs::write(sub.join("used-same.png"), b"x").unwrap();
+        fs::write(sub.join("unused-same.png"), b"x").unwrap();
+        fs::write(sub.join("c.md"), "![x](used-same.png)\n").unwrap();
+        fs::create_dir_all(sub.join("deep")).unwrap();
+        fs::write(sub.join("deep").join("orphan.png"), b"x").unwrap();
+        let unused = find_unused_assets(&vault).unwrap();
+        let rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["sub/unused-same.png"]);
+
+        // Broken config falls back to `assets/` only.
+        write_vault_config(&vault, "not json");
+        fs::create_dir_all(vault.join("attachments")).unwrap();
+        fs::write(vault.join("attachments").join("ignored.png"), b"x").unwrap();
+        fs::create_dir_all(vault.join("assets")).unwrap();
+        fs::write(vault.join("assets").join("legacy.png"), b"x").unwrap();
+        let unused = find_unused_assets(&vault).unwrap();
+        let rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["assets/legacy.png"]);
+        fs::remove_dir_all(&root).unwrap();
     }
 
 }

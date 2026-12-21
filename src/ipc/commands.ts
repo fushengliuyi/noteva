@@ -55,7 +55,7 @@ export interface NotevaIpcClient {
   /** Sidebar pins, stored only in AppData/state.db. */
   listPinnedFiles(): Promise<string[]>;
   setFilePinned(path: string, pinned: boolean): Promise<void>;
-  /** Unreferenced images under `assets/` folders in the opened root. */
+  /** Unreferenced images under `assets/` or Obsidian attachment folders in the opened root. */
   findUnusedAssets(rootPath: string): Promise<UnusedAsset[]>;
   /** Send confirmed unused assets to the OS recycle bin (never permanent). */
   trashUnusedAssets(rootPath: string, relPaths: string[]): Promise<string[]>;
@@ -64,7 +64,7 @@ export interface NotevaIpcClient {
     originalName: string;
     base64Data: string;
   }): Promise<SavedImageAsset>;
-  /** Copy a dragged local image from an authorized path into assets/. */
+  /** Copy a dragged local image from an authorized path into the resolved attachment folder. */
   saveImageAssetFromSource(params: {
     docPath: string;
     sourcePath: string;

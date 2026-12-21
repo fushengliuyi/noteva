@@ -43,6 +43,7 @@ import { joinFolderPath, parentDirOf, resolveDocumentLink } from "../core/paths"
 import { resolveWikiNote } from "../core/wikiLinks";
 import { editorDocKey } from "../editors/EditorHost";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
+import { attachmentArchiveMessage } from "../core/attachmentPath";
 import type {
   CrashDraftRecord,
   DiskFingerprint,
@@ -1101,6 +1102,10 @@ export function useNotevaApp() {
                   docPath: session.path,
                   sourcePath: path,
                 });
+                const archiveNotice = attachmentArchiveMessage(saved.markdownPath);
+                if (archiveNotice) {
+                  showToast(archiveNotice);
+                }
                 const src = ipc.isDesktopRuntime
                   ? resolveLocalImageUrl(saved.absolutePath)
                   : saved.markdownPath;

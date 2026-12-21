@@ -12,6 +12,8 @@ import TableRow from "@tiptap/extension-table-row";
 import { shouldExitTrailingCodeBlock } from "../../core/editorKeys";
 import { isRelativeMarkdownLink } from "../../core/paths";
 import { looksLikeMarkdown } from "../../core/markdownPaste";
+import { attachmentArchiveMessage } from "../../core/attachmentPath";
+import { pushToast } from "../../core/toastStore";
 import { markdownToHtml } from "../../core/markdownCodec";
 import { findWikiLinkAtOffset } from "../../core/wikiLinks";
 import { ipc, resolveLocalImageUrl } from "../../ipc/bridge";
@@ -560,6 +562,10 @@ export function buildEditorConfig(
                 originalName: imageFile.name || "clipboard.png",
                 base64Data: b64,
               });
+              const archiveNotice = attachmentArchiveMessage(saved.markdownPath);
+              if (archiveNotice) {
+                pushToast({ message: archiveNotice, type: "success" });
+              }
               // Keep the relative path in the document; only the DOM `src` uses
               // the asset:// display URL.
               mdSrc = saved.markdownPath;
