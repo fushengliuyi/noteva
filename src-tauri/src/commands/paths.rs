@@ -224,26 +224,34 @@ pub async fn remove_recent_file(app: AppHandle, path: String) -> Result<(), AppE
 }
 
 #[tauri::command]
-pub fn list_pinned_files(state: State<'_, AppState>) -> Result<Vec<String>, AppError> {
-    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-    db.list_pinned_files()
+pub async fn list_pinned_files(app: AppHandle) -> Result<Vec<String>, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.list_pinned_files()
+    })
+    .await
 }
 
 /// Pin or unpin a document inside the opened folder. Pins are stored only in
 /// AppData (`state.db`); nothing is written into the user's folder.
 #[tauri::command]
-pub fn set_file_pinned(
+pub async fn set_file_pinned(
+    app: AppHandle,
     path: String,
     pinned: bool,
-    state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    let target = {
-        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.ensure(Path::new(&path))?
-    };
-    let display = display_root_path(&target);
-    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-    db.set_file_pinned(&display, pinned)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            allowed.ensure(Path::new(&path))?
+        };
+        let display = display_root_path(&target);
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.set_file_pinned(&display, pinned)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -577,73 +585,77 @@ pub async fn trash_path(app: AppHandle, path: String) -> Result<(), AppError> {
 /// so a drag can never overwrite another file. Open tabs, recents, and pins
 /// are migrated by the caller/frontend after this returns the new path.
 #[tauri::command]
-pub fn move_path_entry(
+pub async fn move_path_entry(
+    app: AppHandle,
     source_path: String,
     dest_dir: String,
-    state: State<'_, AppState>,
 ) -> Result<String, AppError> {
-    let (src, dest) = {
-        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        (
-            allowed.ensure(Path::new(&source_path))?,
-            allowed.ensure(Path::new(&dest_dir))?,
-        )
-    };
-    if !src.exists() {
-        return Err(AppError::InvalidPath(format!(
-            "Source does not exist: {source_path}"
-        )));
-    }
-    if !src.is_file() {
-        return Err(AppError::InvalidPath(format!(
-            "Only files can be moved: {source_path}"
-        )));
-    }
-    if !dest.is_dir() {
-        return Err(AppError::InvalidPath(format!(
-            "Not a folder: {dest_dir}"
-        )));
-    }
-    let file_name = src
-        .file_name()
-        .ok_or_else(|| AppError::InvalidPath(source_path.clone()))?
-        .to_os_string();
-    let src_parent = src
-        .parent()
-        .and_then(|parent| std::fs::canonicalize(parent).ok());
-    let dest_canon = std::fs::canonicalize(&dest)?;
-    if let Some(parent) = &src_parent {
-        if crate::allowed::same_path(parent, &dest_canon) {
-            return Err(AppError::InvalidPath(
-                "Source is already in the target folder".to_string(),
-            ));
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let (src, dest) = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            (
+                allowed.ensure(Path::new(&source_path))?,
+                allowed.ensure(Path::new(&dest_dir))?,
+            )
+        };
+        if !src.exists() {
+            return Err(AppError::InvalidPath(format!(
+                "Source does not exist: {source_path}"
+            )));
         }
-    }
-    let target = dest_canon.join(&file_name);
-    if target.exists() {
-        return Err(AppError::InvalidPath(format!(
-            "Target already exists: {}",
-            target.display()
-        )));
-    }
-    std::fs::rename(&src, &target)?;
-    if let Ok(mut allowed) = state.allowed.lock() {
-        allowed.revoke(&src);
-        let _ = allowed.grant(&target);
-    }
-    let display_src = display_root_path(&src);
-    let display = display_root_path(&target);
-    let name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    if let Ok(db) = state.db.lock() {
-        let _ = db.remove_recent_file(&display_src);
-        let _ = db.record_recent_file(&display, &name);
-        let _ = db.rename_pinned_under(&display_src, &display);
-    }
-    Ok(display)
+        if !src.is_file() {
+            return Err(AppError::InvalidPath(format!(
+                "Only files can be moved: {source_path}"
+            )));
+        }
+        if !dest.is_dir() {
+            return Err(AppError::InvalidPath(format!(
+                "Not a folder: {dest_dir}"
+            )));
+        }
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| AppError::InvalidPath(source_path.clone()))?
+            .to_os_string();
+        let src_parent = src
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok());
+        let dest_canon = std::fs::canonicalize(&dest)?;
+        if let Some(parent) = &src_parent {
+            if crate::allowed::same_path(parent, &dest_canon) {
+                return Err(AppError::InvalidPath(
+                    "Source is already in the target folder".to_string(),
+                ));
+            }
+        }
+        let target = dest_canon.join(&file_name);
+        if target.exists() {
+            return Err(AppError::InvalidPath(format!(
+                "Target already exists: {}",
+                target.display()
+            )));
+        }
+        std::fs::rename(&src, &target)?;
+        if let Ok(mut allowed) = state.allowed.lock() {
+            allowed.revoke(&src);
+            let _ = allowed.grant(&target);
+        }
+        let display_src = display_root_path(&src);
+        let display = display_root_path(&target);
+        let name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        if let Ok(db) = state.db.lock() {
+            let _ = db.remove_recent_file(&display_src);
+            let _ = db.record_recent_file(&display, &name);
+            let _ = db.rename_pinned_under(&display_src, &display);
+        }
+        Ok(display)
+    })
+    .await
 }
 
 /// Scan the opened folder's `assets/` images and return only those that no
