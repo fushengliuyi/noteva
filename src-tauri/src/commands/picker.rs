@@ -4,6 +4,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::allowed::AllowedPaths;
 use crate::error::AppError;
 use crate::security::display_root_path;
 use crate::AppState;
@@ -28,6 +29,75 @@ fn authorized_from(canon: &Path) -> AuthorizedPath {
             .unwrap_or("")
             .to_string(),
     }
+}
+
+/// Whether the final path component is a symbolic link (including Windows
+/// Junctions, classified via non-following metadata). Missing paths return
+/// `false` and keep the existing save/recent flow.
+fn final_is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Authorized result for a symbolic link that stays on the link path itself so
+/// the frontend tab, recent list and crash-draft keys all use `link.md`.
+fn authorized_from_link(link_path: &Path) -> AuthorizedPath {
+    AuthorizedPath {
+        path: display_root_path(link_path),
+        is_dir: false,
+        name: link_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+/// Authorize an existing final symbolic link without dereferencing it into the
+/// returned document key. The allow-list still validates the resolved target:
+/// escaping links stay `PATH_OUTSIDE_WORKSPACE`, broken links report
+/// `BROKEN_SYMLINK`, and directory links/Junctions are refused as non-files.
+fn authorize_symlink_request(
+    allowed: &AllowedPaths,
+    requested: &Path,
+) -> Result<AuthorizedPath, AppError> {
+    let checked = allowed.ensure_no_follow_final(requested)?;
+    if checked.is_broken || checked.canonical_target.is_none() {
+        return Err(AppError::BrokenSymlink(display_root_path(
+            &checked.link_path,
+        )));
+    }
+    if checked.target_is_dir {
+        return Err(AppError::InvalidPath(format!(
+            "Not a file: {}",
+            requested.display()
+        )));
+    }
+    Ok(authorized_from_link(&checked.link_path))
+}
+
+/// Shared decision for non-symlink requests: use the existing allow-list or
+/// re-grant a path from the trusted recent-files table. Returns the result plus
+/// whether it should be recorded as recently opened.
+fn authorize_regular_request(
+    allowed: &mut AllowedPaths,
+    requested: &Path,
+    path_label: &str,
+    already_allowed: bool,
+    trusted_recent: bool,
+) -> Result<(AuthorizedPath, bool), AppError> {
+    let canon = if already_allowed {
+        allowed.ensure(requested)?
+    } else {
+        if !trusted_recent {
+            return Err(AppError::PathOutsideWorkspace(path_label.to_string()));
+        }
+        allowed.grant(requested)?
+    };
+    let result = authorized_from(&canon);
+    let should_record = !result.is_dir && canon.exists();
+    Ok((result, should_record))
 }
 
 /// Run a blocking native dialog on a blocking-pool thread. Called directly
@@ -225,30 +295,45 @@ pub async fn authorize_path(
         let state = app.state::<AppState>();
         let requested = PathBuf::from(&path);
 
+        // Keep final symbolic links on their own link path so tab paths,
+        // recent entries and crash-draft keys all stay `link.md`. The target
+        // is still validated against the session allow-list.
+        if final_is_symlink(&requested) {
+            let result = {
+                let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+                authorize_symlink_request(&allowed, &requested)?
+            };
+            if let Ok(db) = state.db.lock() {
+                let _ = db.record_recent_file(&result.path, &result.name);
+            }
+            return Ok(result);
+        }
+
         let already_allowed = {
             let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
             allowed.is_allowed(&requested)
         };
-
-        let canon = if already_allowed {
-            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-            allowed.ensure(&requested)?
+        let trusted_recent = if already_allowed {
+            false
         } else {
-            let trusted_recent = {
-                let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-                db.list_recent_files()?
-                    .iter()
-                    .any(|r| crate::allowed::same_path(Path::new(&r.path), &requested))
-            };
-            if !trusted_recent {
-                return Err(AppError::PathOutsideWorkspace(path));
-            }
-            let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-            allowed.grant(&requested)?
+            let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+            db.list_recent_files()?
+                .iter()
+                .any(|r| crate::allowed::same_path(Path::new(&r.path), &requested))
         };
 
-        let result = authorized_from(&canon);
-        if !result.is_dir && canon.exists() {
+        let (result, should_record) = {
+            let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            authorize_regular_request(
+                &mut allowed,
+                &requested,
+                &path,
+                already_allowed,
+                trusted_recent,
+            )?
+        };
+
+        if should_record {
             if let Ok(db) = state.db.lock() {
                 // Re-recording also bumps the timestamp, keeping a re-opened
                 // recent entry at the top of the list.
@@ -258,4 +343,232 @@ pub async fn authorize_path(
         Ok(result)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        authorize_regular_request, authorize_symlink_request, final_is_symlink,
+    };
+    use crate::allowed::AllowedPaths;
+    use crate::error::AppError;
+    use crate::security::display_root_path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("noteva-picker-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn remove_link(path: &Path) {
+        let _ = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+    }
+
+    #[test]
+    fn authorize_regular_file_uses_allow_list_or_trusted_recent_only() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let note = vault.join("note.md");
+        fs::write(&note, "hello").unwrap();
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+
+        assert!(!final_is_symlink(&note));
+        let already_allowed = allowed.is_allowed(&note);
+        assert!(already_allowed);
+        let (result, should_record) = authorize_regular_request(
+            &mut allowed,
+            &note,
+            note.to_str().unwrap(),
+            already_allowed,
+            false,
+        )
+        .unwrap();
+        let canon = fs::canonicalize(&note).unwrap();
+        assert_eq!(result.path, display_root_path(&canon));
+        assert_eq!(result.name, "note.md");
+        assert!(!result.is_dir);
+        assert!(should_record);
+
+        // A regular file outside every grant is refused without trusted recent.
+        let outside = root.join("outside.md");
+        fs::write(&outside, "secret").unwrap();
+        let err = authorize_regular_request(
+            &mut allowed,
+            &outside,
+            outside.to_str().unwrap(),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::PathOutsideWorkspace(_)), "{err:?}");
+
+        // A missing save target can still be granted from the trusted recent table.
+        let future = vault.join("future.md");
+        let (future_result, should_record_future) = authorize_regular_request(
+            &mut allowed,
+            &future,
+            future.to_str().unwrap(),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(future_result.name, "future.md");
+        assert!(!future_result.is_dir);
+        assert!(!should_record_future);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authorize_symlink_preserves_link_path_and_single_file_grants() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let real = vault.join("real.md");
+        fs::write(&real, "original").unwrap();
+        let link = vault.join("link.md");
+        if !crate::allowed::test_support::try_create_file_symlink(&link, &real) {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        assert!(final_is_symlink(&link));
+
+        let result = authorize_symlink_request(&allowed, &link).unwrap();
+        let canon_vault = fs::canonicalize(&vault).unwrap();
+        let canon_real = fs::canonicalize(&real).unwrap();
+        let expected_link = display_root_path(&canon_vault.join("link.md"));
+        assert_eq!(result.path, expected_link);
+        assert_ne!(result.path, display_root_path(&canon_real));
+        assert_eq!(result.name, "link.md");
+        assert!(!result.is_dir);
+
+        // The resolved target stays authorized for content read/write while the
+        // returned document key remains the link path.
+        let checked = allowed
+            .ensure_no_follow_final(Path::new(&result.path))
+            .unwrap();
+        assert_eq!(checked.link_path, canon_vault.join("link.md"));
+        assert_eq!(checked.canonical_target.as_deref(), Some(canon_real.as_path()));
+
+        // Explicit single-file authorization (the target was granted by path)
+        // also authorizes the link without replacing its link path.
+        let mut single_file = AllowedPaths::default();
+        single_file.grant(&real).unwrap();
+        let single_result = authorize_symlink_request(&single_file, &link).unwrap();
+        assert_eq!(single_result.path, expected_link);
+        assert_eq!(single_result.name, "link.md");
+
+        remove_link(&link);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authorize_symlink_rejects_escaping_links() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.md"), "secret").unwrap();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+
+        // Escaping directory link/Junction: target outside the allow-list.
+        let escape_dir_link = vault.join("escape-dir");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &escape_dir_link,
+            &outside
+        ));
+        assert!(final_is_symlink(&escape_dir_link));
+        let err = authorize_symlink_request(&allowed, &escape_dir_link).unwrap_err();
+        assert!(matches!(err, AppError::PathOutsideWorkspace(_)), "{err:?}");
+        remove_link(&escape_dir_link);
+
+        // Escaping file symlink when the platform allows creating one.
+        let escape_file_link = vault.join("escape.md");
+        if crate::allowed::test_support::try_create_file_symlink(
+            &escape_file_link,
+            &outside.join("secret.md"),
+        ) {
+            let err = authorize_symlink_request(&allowed, &escape_file_link).unwrap_err();
+            assert!(matches!(err, AppError::PathOutsideWorkspace(_)), "{err:?}");
+            remove_link(&escape_file_link);
+        } else {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authorize_symlink_reports_broken_links() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let gone = vault.join("gone-dir");
+        fs::create_dir_all(&gone).unwrap();
+        let dead_dir_link = vault.join("dead-dir-link");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &dead_dir_link,
+            &gone
+        ));
+        fs::remove_dir(&gone).unwrap();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        assert!(final_is_symlink(&dead_dir_link));
+        let err = authorize_symlink_request(&allowed, &dead_dir_link).unwrap_err();
+        match err {
+            AppError::BrokenSymlink(message) => {
+                assert!(message.contains("dead-dir-link"), "{message}");
+            }
+            other => panic!("expected BrokenSymlink, got {other:?}"),
+        }
+        remove_link(&dead_dir_link);
+
+        let dead_file_link = vault.join("dead.md");
+        if crate::allowed::test_support::try_create_file_symlink(
+            &dead_file_link,
+            &vault.join("missing.md"),
+        ) {
+            let err = authorize_symlink_request(&allowed, &dead_file_link).unwrap_err();
+            assert!(matches!(err, AppError::BrokenSymlink(_)), "{err:?}");
+            remove_link(&dead_file_link);
+        } else {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authorize_symlink_rejects_directory_links_inside_grants() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let sub = vault.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let dir_link = vault.join("dir-link");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &dir_link,
+            &sub
+        ));
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        assert!(final_is_symlink(&dir_link));
+        let err = authorize_symlink_request(&allowed, &dir_link).unwrap_err();
+        assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+
+        remove_link(&dir_link);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
