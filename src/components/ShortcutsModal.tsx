@@ -41,6 +41,12 @@ const SHORTCUTS = [
   { keys: "Ctrl / Cmd + Enter", desc: "从代码块或表格中跳出，在其下方新建段落" },
   { keys: "/", desc: "Markdown 行内唤出飞书式块插入菜单" },
   { keys: "Esc", desc: "关闭浮层菜单或退出弹窗" },
+  { keys: "Ctrl / Cmd + D", desc: "源码 / 代码视图：选中下一处相同词（连续按下追加多光标）" },
+  { keys: "Alt + 点击", desc: "源码 / 代码视图：增删光标" },
+  { keys: "Alt + Shift + 拖动", desc: "源码 / 代码视图：列选区（每行一个光标）" },
+  { keys: "Alt + Shift + I", desc: "源码 / 代码视图：将多行选区按行拆为多光标" },
+  { keys: "Ctrl / Cmd + Alt + ↑ / ↓", desc: "源码 / 代码视图：在上方 / 下方添加光标" },
+  { keys: "Esc", desc: "源码 / 代码视图：把多光标收回为单个主选区" },
 ];
 
 export function ShortcutsModal({ onClose }: ShortcutsModalProps) {
@@ -61,8 +67,8 @@ export function ShortcutsModal({ onClose }: ShortcutsModalProps) {
         </div>
 
         <div className="shortcut-list">
-          {SHORTCUTS.map((s) => (
-            <div key={s.keys} className="shortcut-row">
+          {SHORTCUTS.map((s, index) => (
+            <div key={`${s.keys}-${index}`} className="shortcut-row">
               <span>{s.desc}</span>
               <kbd>{s.keys}</kbd>
             </div>

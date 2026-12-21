@@ -1,18 +1,27 @@
 import { useEffect, useRef } from "react";
-import { EditorState, type Extension } from "@codemirror/state";
 import {
+  EditorSelection,
+  EditorState,
+  type Extension,
+} from "@codemirror/state";
+import {
+  crosshairCursor,
   drawSelection,
   EditorView,
   highlightActiveLine,
   highlightActiveLineGutter,
   keymap,
   lineNumbers,
+  rectangularSelection,
 } from "@codemirror/view";
 import {
+  addCursorAbove,
+  addCursorBelow,
   defaultKeymap,
   history,
   historyKeymap,
   indentWithTab,
+  simplifySelection,
 } from "@codemirror/commands";
 import {
   bracketMatching,
@@ -22,9 +31,21 @@ import {
   HighlightStyle,
   syntaxHighlighting,
 } from "@codemirror/language";
-import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
+import {
+  openSearchPanel,
+  search,
+  searchKeymap,
+  selectNextOccurrence,
+  selectSelectionMatches,
+} from "@codemirror/search";
 import { tags as t } from "@lezer/highlight";
 import type { EditorKind } from "../types/document";
+import {
+  formatSelectionCount,
+  planMultiCursorPaste,
+  splitSelectionByLine,
+  type TextRange,
+} from "../core/multiCursor";
 
 export interface CodeTextEditorProps {
   docKey: string;
@@ -168,6 +189,139 @@ function applyJumpToLine(
   view.focus();
 }
 
+/**
+ * `Alt+Shift+I`: turn the current selection(s) into one caret at the end of
+ * every touched line (issue #72, stage 1). Selection-only transaction, so it
+ * never dirties a read-only document or adds an undo step.
+ */
+function splitSelectionIntoLines(view: EditorView): boolean {
+  const { state } = view;
+  const ranges: TextRange[] = state.selection.ranges.map((range) => ({
+    from: range.from,
+    to: range.to,
+  }));
+  const positions = splitSelectionByLine(state.doc.toString(), ranges);
+  if (!positions.length) return false;
+  const selection = EditorSelection.create(
+    positions.map((position) => EditorSelection.cursor(position)),
+    positions.length - 1,
+  );
+  if (selection.eq(state.selection)) return true;
+  view.dispatch({ selection, userEvent: "select" });
+  return true;
+}
+
+const ALT_CLICK_DRAG_TOLERANCE_PX = 4;
+
+interface PendingAltClick {
+  position: number;
+  x: number;
+  y: number;
+  onExistingCursor: boolean;
+}
+
+const pendingAltClicks = new WeakMap<EditorView, PendingAltClick>();
+
+function isCursorAt(
+  range: { empty: boolean; from: number },
+  position: number,
+): boolean {
+  return range.empty && range.from === position;
+}
+
+/**
+ * `Alt+click` adds a cursor through CodeMirror's `clickAddsSelectionRange` +
+ * `rectangularSelection`. Clicking exactly on an existing cursor would just
+ * merge into that cursor, so the matching mouseup removes it after
+ * CodeMirror's own selection update (yielding toggle behavior).
+ */
+const altClickToggleHandlers = EditorView.domEventHandlers({
+  mousedown(event, view) {
+    if (event.button !== 0 || !event.altKey || event.shiftKey) {
+      pendingAltClicks.delete(view);
+      return false;
+    }
+    const position = view.posAtCoords({ x: event.clientX, y: event.clientY });
+    if (position === null) {
+      pendingAltClicks.delete(view);
+      return false;
+    }
+    pendingAltClicks.set(view, {
+      position,
+      x: event.clientX,
+      y: event.clientY,
+      onExistingCursor: view.state.selection.ranges.some((range) =>
+        isCursorAt(range, position),
+      ),
+    });
+    return false;
+  },
+  mouseup(event, view) {
+    const pending = pendingAltClicks.get(view);
+    if (!pending) return false;
+    pendingAltClicks.delete(view);
+    if (!pending.onExistingCursor) return false;
+    const moved =
+      Math.abs(event.clientX - pending.x) > ALT_CLICK_DRAG_TOLERANCE_PX ||
+      Math.abs(event.clientY - pending.y) > ALT_CLICK_DRAG_TOLERANCE_PX;
+    if (moved) {
+      // Alt+drag is a rectangular selection, never a cursor toggle.
+      return false;
+    }
+    queueMicrotask(() => {
+      const selection = view.state.selection;
+      const clicked = selection.ranges.findIndex((range) =>
+        isCursorAt(range, pending.position),
+      );
+      if (clicked < 0 || selection.ranges.length <= 1) return;
+      const mainRange = selection.ranges[selection.mainIndex];
+      const remaining = selection.ranges.filter(
+        (_, index) => index !== clicked,
+      );
+      let mainIndex = remaining.indexOf(mainRange);
+      if (mainIndex < 0) mainIndex = Math.min(clicked, remaining.length - 1);
+      view.dispatch({
+        selection: EditorSelection.create(remaining, mainIndex),
+        userEvent: "select.pointer",
+      });
+    });
+    return false;
+  },
+});
+
+/**
+ * Multi-cursor paste: when the clipboard holds one line per cursor, insert one
+ * line at each cursor in document order (single transaction). Every other
+ * case (single cursor, mismatched line count, read-only) falls through to
+ * CodeMirror's native paste handler.
+ */
+const multiCursorPasteHandlers = EditorView.domEventHandlers({
+  paste(event, view) {
+    if (view.state.readOnly) return false;
+    const { state } = view;
+    const ranges = state.selection.ranges;
+    if (ranges.length < 2) return false;
+    const data = event.clipboardData;
+    if (!data) return false;
+    const plan = planMultiCursorPaste(
+      ranges.map((range) => ({ from: range.from, to: range.to })),
+      data.getData("text/plain"),
+      state.selection.mainIndex,
+    );
+    if (!plan) return false;
+    view.dispatch({
+      changes: state.changes(plan.edits),
+      selection: EditorSelection.create(
+        plan.carets.map((position) => EditorSelection.cursor(position)),
+        plan.mainIndex,
+      ),
+      userEvent: "input.paste",
+      scrollIntoView: true,
+    });
+    return true;
+  },
+});
+
 export function CodeTextEditor({
   docKey,
   editorKind,
@@ -212,6 +366,8 @@ export function CodeTextEditor({
     let scrollDom: HTMLElement | null = null;
     let releaseTimer: number | undefined;
     let fallbackTimer: number | undefined;
+    let liveRegion: HTMLDivElement | null = null;
+    let lastSelectionAnnouncement = "";
 
     let headingFrame = 0;
     const reportScrollHeading = () => {
@@ -250,10 +406,28 @@ export function CodeTextEditor({
         history(),
         drawSelection(),
         EditorView.lineWrapping,
+        // Multi-cursor editing (issue #72, stage 1): reuse CodeMirror's own
+        // multi-selection support instead of a custom layer.
+        EditorState.allowMultipleSelections.of(true),
+        EditorView.clickAddsSelectionRange.of(
+          (event) => event.altKey && !event.shiftKey,
+        ),
+        rectangularSelection(),
+        crosshairCursor(),
         search({ top: true }),
+        altClickToggleHandlers,
+        multiCursorPasteHandlers,
         keymap.of([
           // Ctrl+H opens the same panel, which carries the replace controls.
           { key: "Mod-h", run: openSearchPanel },
+          // Multi-cursor shortcuts are listed explicitly so they stay ahead
+          // of the default/search keymaps.
+          { key: "Mod-d", run: selectNextOccurrence, preventDefault: true },
+          { key: "Mod-Shift-l", run: selectSelectionMatches },
+          { key: "Mod-Alt-ArrowUp", run: addCursorAbove },
+          { key: "Mod-Alt-ArrowDown", run: addCursorBelow },
+          { key: "Alt-Shift-i", run: splitSelectionIntoLines },
+          { key: "Escape", run: simplifySelection },
           ...defaultKeymap,
           ...historyKeymap,
           ...foldKeymap,
@@ -263,10 +437,20 @@ export function CodeTextEditor({
         EditorState.readOnly.of(readOnly),
         EditorView.updateListener.of((update) => {
           if (update.selectionSet || update.docChanged) {
-            const { from, to } = update.state.selection.main;
+            const selection = update.state.selection;
+            const { from, to } = selection.main;
             onSelectionTextChangeRef.current?.(
               from === to ? "" : update.state.sliceDoc(from, to),
             );
+            if (liveRegion) {
+              const announcement = formatSelectionCount(
+                selection.ranges.length,
+              );
+              if (announcement !== lastSelectionAnnouncement) {
+                lastSelectionAnnouncement = announcement;
+                liveRegion.textContent = announcement;
+              }
+            }
             if (update.selectionSet) {
               const line = update.state.doc.lineAt(from).number;
               onActiveHeadingChangeRef.current?.(
@@ -310,6 +494,14 @@ export function CodeTextEditor({
 
       view = new EditorView({ state, parent });
       viewRef.current = view;
+      // Screen-reader hint for multi-cursor editing; visually hidden and
+      // removed together with the view.
+      liveRegion = document.createElement("div");
+      liveRegion.setAttribute("aria-live", "polite");
+      liveRegion.setAttribute("aria-atomic", "true");
+      liveRegion.style.cssText =
+        "position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0;";
+      parent.appendChild(liveRegion);
       const pending = pendingJumpRef.current;
       if (pending) {
         pendingJumpRef.current = null;
@@ -353,6 +545,9 @@ export function CodeTextEditor({
       if (releaseTimer !== undefined) window.clearTimeout(releaseTimer);
       if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
       if (scrollDom) scrollDom.removeEventListener("scroll", onScroll);
+      liveRegion?.remove();
+      liveRegion = null;
+      lastSelectionAnnouncement = "";
       view?.destroy();
       if (viewRef.current === view) viewRef.current = null;
       restoringScrollRef.current = false;
