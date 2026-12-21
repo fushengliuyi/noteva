@@ -7,7 +7,13 @@ import {
   isMarkdownPath,
 } from "../core/fileKind";
 import { extractOutline, outlineOccurrence } from "../core/outline";
-import { confirmAction } from "../components/ConfirmDialog";
+import { chooseAction, confirmAction } from "../components/ConfirmDialog";
+import {
+  prepareSessionForClose,
+  prepareWindowClose,
+  type UnsavedChoice,
+} from "../core/closeGuard";
+import type { SaveOutcome } from "../core/saveQueue";
 import {
   inferToastType,
   pushToast,
@@ -81,6 +87,65 @@ import { useAutoSave } from "./useAutoSave";
 import { useExternalSync } from "./useExternalSync";
 import { useHotExit } from "./useHotExit";
 import { useGlobalShortcuts } from "./useGlobalShortcuts";
+
+async function chooseUnsavedCloseAction(
+  session: DocumentSession,
+  outcome: SaveOutcome,
+): Promise<UnsavedChoice> {
+  if (outcome.status === "saved" || outcome.status === "skipped") {
+    return "cancel";
+  }
+  const conflict = outcome.status === "conflict";
+  const reason = conflict
+    ? "该文件已被外部程序修改，保存已暂停以避免覆盖。"
+    : "保存失败，修改尚未写入磁盘。";
+  const message = outcome.message;
+  const choice = await chooseAction<UnsavedChoice>({
+    title: conflict ? "外部变更冲突" : "保存失败",
+    message: `「${session.fileName}」${reason}${message ? `\n${message}` : ""}\n\n请选择处理方式：`,
+    actions: [
+      { value: "retry", label: "重试保存" },
+      { value: "overwrite", label: "强制覆盖", tone: "danger" },
+      { value: "save-as", label: "另存为…" },
+      { value: "discard", label: "丢弃修改", tone: "danger" },
+      { value: "cancel", label: "取消", tone: "primary" },
+    ],
+  });
+  return choice ?? "cancel";
+}
+
+async function confirmDiscardClose(session: DocumentSession): Promise<boolean> {
+  return confirmAction({
+    title: "丢弃未保存的修改？",
+    message: `「${session.fileName}」的更改尚未保存，丢弃后无法恢复。`,
+    confirmLabel: "丢弃并关闭",
+    cancelLabel: "取消",
+    destructive: true,
+  });
+}
+
+async function confirmUntitledClose(session: DocumentSession): Promise<boolean> {
+  return confirmAction({
+    title: "关闭未保存的文档？",
+    message: `「${session.fileName}」尚未保存，关闭后将丢失内容。`,
+    confirmLabel: "关闭",
+    cancelLabel: "继续编辑",
+    destructive: true,
+  });
+}
+
+async function confirmUntitledWindowClose(
+  sessions: DocumentSession[],
+): Promise<boolean> {
+  const names = sessions.map((session) => `「${session.fileName}」`).join("、");
+  return confirmAction({
+    title: "关闭窗口？",
+    message: `以下未命名文档尚未保存，关闭窗口将丢失内容：\n${names}\n\n确定仍要关闭吗？`,
+    confirmLabel: "关闭窗口",
+    cancelLabel: "继续编辑",
+    destructive: true,
+  });
+}
 
 export function useNotevaApp() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -1177,29 +1242,34 @@ export function useNotevaApp() {
 
   // Closing the OS window must not drop pending writes. Tauri awaits this
   // handler and only destroys the window when preventDefault() was not called.
-  // Dirty named files are flushed to disk; everything else (untitled buffers,
-  // tabs, folder, active tab) is covered by the Hot Exit session, so no
-  // confirmation dialog is needed.
+  // Dirty named files are flushed to disk; untitled buffers are confirmed,
+  // and failed/conflicting saves ask the user how to proceed instead of
+  // silently dropping edits.
   useEffect(() => {
     if (!ipc.isDesktopRuntime) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void import("@tauri-apps/api/window")
       .then(({ getCurrentWindow }) =>
-        getCurrentWindow().onCloseRequested(async () => {
+        getCurrentWindow().onCloseRequested(async (event) => {
           // Startup restore is still in flight: the tab list is not the real
           // session yet, so persisting now would overwrite the saved session
           // with an empty one. Nothing has been edited, so closing is safe.
           if (!sessionReadyRef.current) return;
-          const dirtyNamed = tabsRef.current.filter(
-            (t) => t.path && t.isDirty && t.saveState !== "external_conflict",
-          );
-          await Promise.all(
-            dirtyNamed.map((tab) => {
-              clearTabTimers(tab.key);
-              return persistPathSession(tab);
-            }),
-          );
+          const prepared = await prepareWindowClose(tabsRef.current, {
+            persist: (tab) => persistPathSession(tab),
+            forceOverwrite: (tab) =>
+              persistPathSession(tab, { forceOverwrite: true }),
+            saveAs: saveAsSession,
+            chooseUnsavedAction: chooseUnsavedCloseAction,
+            confirmDiscard: confirmDiscardClose,
+            confirmUntitledMany: confirmUntitledWindowClose,
+          });
+          if (!prepared.canClose) {
+            event.preventDefault();
+            return;
+          }
+          for (const tab of tabsRef.current) clearTabTimers(tab.key);
           await persistSessionNow();
         }),
       )
@@ -1212,7 +1282,12 @@ export function useNotevaApp() {
       disposed = true;
       unlisten?.();
     };
-  }, [clearTabTimers, persistPathSession, persistSessionNow]);
+  }, [
+    clearTabTimers,
+    persistPathSession,
+    persistSessionNow,
+    saveAsSession,
+  ]);
 
   useGlobalShortcuts({
     setParagraphFocus,
@@ -1263,22 +1338,35 @@ export function useNotevaApp() {
         nextLayout.left.keys.includes(key) ||
         nextLayout.right.keys.includes(key);
       if (!stillReferenced && session) {
-        if (session.isDirty) {
-          if (session.path && session.saveState !== "external_conflict") {
-            await persistPathSession(session);
-          } else if (!session.path) {
-            const ok = await confirmAction({
-              title: "关闭未保存的文档？",
-              message: `「${session.fileName}」尚未保存，关闭后将丢失内容。`,
-              confirmLabel: "关闭",
-              cancelLabel: "继续编辑",
-              destructive: true,
-            });
-            if (!ok) continue;
+        clearSaveTimer(key);
+        const decision = await prepareSessionForClose(session, {
+          persist: (target) => persistPathSession(target),
+          forceOverwrite: (target) =>
+            persistPathSession(target, { forceOverwrite: true }),
+          saveAs: saveAsSession,
+          chooseUnsavedAction: chooseUnsavedCloseAction,
+          confirmDiscard: confirmDiscardClose,
+          confirmUntitled: confirmUntitledClose,
+        });
+        if (!decision.close) continue;
+        const closeKey = decision.session.key;
+        if (closeKey !== key) {
+          // Save As replaced the tab key; close the newly named tab.
+          layout = paneLayoutRef.current;
+          const replacedLayout = removeKeyFromPane(layout, paneId, closeKey);
+          const replacedStillReferenced =
+            replacedLayout.left.keys.includes(closeKey) ||
+            replacedLayout.right.keys.includes(closeKey);
+          if (!replacedStillReferenced) {
+            clearTabTimers(closeKey);
+            closedList.push(decision.session);
+            removedKeys.add(closeKey);
           }
+          layout = replacedLayout;
+          continue;
         }
         clearTabTimers(key);
-        closedList.push(session);
+        closedList.push(decision.session);
         removedKeys.add(key);
       }
       layout = nextLayout;
@@ -1424,7 +1512,13 @@ export function useNotevaApp() {
     };
     updateTab(current.key, () => updated);
     if (updated.path) {
-      await persistPathSession(updated, { forceOverwrite: true });
+      const result = await persistPathSession(updated, { forceOverwrite: true });
+      if (result.status !== "saved") {
+        const message =
+          result.status === "skipped" ? "保存未完成" : result.message;
+        showToast(`保存失败：${message}`, undefined, { type: "error" });
+        return;
+      }
     }
     showToast(`已转换保存编码为 ${nextEncoding.toUpperCase()}`);
   };
@@ -1439,7 +1533,13 @@ export function useNotevaApp() {
     };
     updateTab(current.key, () => updated);
     if (updated.path) {
-      await persistPathSession(updated, { forceOverwrite: true });
+      const result = await persistPathSession(updated, { forceOverwrite: true });
+      if (result.status !== "saved") {
+        const message =
+          result.status === "skipped" ? "保存未完成" : result.message;
+        showToast(`保存失败：${message}`, undefined, { type: "error" });
+        return;
+      }
     }
     showToast(`已切换换行符为 ${nextEol.toUpperCase()}`);
   };

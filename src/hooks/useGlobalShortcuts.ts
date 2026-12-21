@@ -8,6 +8,8 @@ import {
 import { EDITOR_ZOOM_STEP } from "../app/appSupport";
 import type { AuthorizedPath } from "../types/workspace";
 import type { DocumentSession } from "../types/document";
+import type { ToastType } from "../core/toastStore";
+import type { SaveOutcome } from "../core/saveQueue";
 
 interface GlobalShortcutDeps {
   setParagraphFocus: React.Dispatch<React.SetStateAction<boolean>>;
@@ -20,8 +22,12 @@ interface GlobalShortcutDeps {
   resetEditorZoom: () => void;
   activeSessionRef: MutableRefObject<DocumentSession | null>;
   saveAsSession: (target: DocumentSession) => Promise<DocumentSession | null>;
-  flushActiveSave: () => Promise<void>;
-  showToast: (msg: string) => void;
+  flushActiveSave: () => Promise<SaveOutcome>;
+  showToast: (
+    msg: string,
+    action?: { label: string; onClick: () => void } | null,
+    options?: { type?: ToastType; detail?: string; duration?: number },
+  ) => void;
   handleOpenFolderDialog: () => Promise<void>;
   handleOpenFileDialog: () => Promise<void>;
   handleNewUntitled: () => void;
@@ -138,7 +144,29 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
         if (!current.path) {
           void saveAsSession(current);
         } else {
-          void flushActiveSave().then(() => showToast("已保存"));
+          void flushActiveSave().then((result) => {
+            if (result.status === "saved") {
+              showToast("已保存");
+              return;
+            }
+            if (result.status === "skipped") {
+              if (result.reason === "clean") {
+                showToast("没有需要保存的更改");
+              }
+              return;
+            }
+            if (result.status === "conflict") {
+              showToast(
+                "保存失败：文件已在外部修改，未覆盖磁盘",
+                undefined,
+                { type: "error" },
+              );
+              return;
+            }
+            showToast(`保存失败：${result.message}`, undefined, {
+              type: "error",
+            });
+          });
         }
       } else if (key === "o" && e.shiftKey) {
         e.preventDefault();

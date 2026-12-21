@@ -1,8 +1,14 @@
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import type { MutableRefObject } from "react";
 import { ipc } from "../ipc/bridge";
 import type { CrashDraftRecord, DiskFingerprint, DocumentSession } from "../types/document";
-import { AUTO_SAVE_DEBOUNCE_MS, CRASH_WAL_DEBOUNCE_MS, normalizePath } from "../app/appSupport";
+import { AUTO_SAVE_DEBOUNCE_MS, CRASH_WAL_DEBOUNCE_MS } from "../app/appSupport";
+import {
+  SaveCoordinator,
+  snapshotForSave,
+  type SaveCoordinatorDeps,
+  type SaveOutcome,
+} from "../core/saveQueue";
 
 interface AutoSaveDeps {
   recordDiskFingerprint: (path: string | null | undefined, fingerprint: DiskFingerprint) => void;
@@ -25,62 +31,83 @@ export function useAutoSave({
   walTimersRef,
   saveTimersRef,
 }: AutoSaveDeps) {
+  const coordinatorDepsRef = useRef<SaveCoordinatorDeps | null>(null);
+  coordinatorDepsRef.current = {
+    execute: (request, expectedDiskSha256) =>
+      ipc.saveDocument({
+        path: request.path,
+        content: request.content,
+        eol: request.eol,
+        encoding: request.encoding,
+        expectedDiskSha256,
+      }),
+    onStart: (request) => {
+      updateTab(request.key, (t) => ({
+        ...t,
+        saveState: "saving",
+        errorMessage: undefined,
+      }));
+    },
+    onSaved: (request, completion, hasPending) => {
+      const now = Date.now();
+      recordDiskFingerprint(request.path, {
+        exists: true,
+        modifiedMs: completion.modifiedMs,
+        sizeBytes: completion.sizeBytes,
+      });
+      setCrashDrafts((prev) => prev.filter((d) => d.path !== request.path));
+      updateTab(request.key, (t) => {
+        const stillMatching =
+          t.content === request.content &&
+          t.encoding === request.encoding &&
+          t.eol === request.eol;
+        return {
+          ...t,
+          diskSha256: completion.sha256,
+          sizeBytes: completion.sizeBytes,
+          isDirty: !stillMatching,
+          saveState: stillMatching && !hasPending ? "saved" : "dirty",
+          lastSavedAt: now,
+          errorMessage: undefined,
+        };
+      });
+    },
+    onFailed: (request, failure) => {
+      updateTab(request.key, (t) => ({
+        ...t,
+        saveState:
+          failure.status === "conflict" ? "external_conflict" : "error",
+        errorMessage: failure.message,
+      }));
+    },
+    onSavingChange: (pathKey, saving) => {
+      if (saving) savingPathsRef.current.add(pathKey);
+      else savingPathsRef.current.delete(pathKey);
+    },
+  };
+
+  const coordinatorRef = useRef<SaveCoordinator | null>(null);
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = new SaveCoordinator({
+      execute: (request, expected) =>
+        coordinatorDepsRef.current!.execute(request, expected),
+      onStart: (request) => coordinatorDepsRef.current!.onStart(request),
+      onSaved: (request, completion, hasPending) =>
+        coordinatorDepsRef.current!.onSaved(request, completion, hasPending),
+      onFailed: (request, failure, hasPending) =>
+        coordinatorDepsRef.current!.onFailed(request, failure, hasPending),
+      onSavingChange: (pathKey, saving) =>
+        coordinatorDepsRef.current!.onSavingChange(pathKey, saving),
+    });
+  }
+
   const persistPathSession = useCallback(
-    async (
+    (
       target: DocumentSession,
       options?: { forceOverwrite?: boolean },
-    ) => {
-      if (!target.path) return;
-      if (!target.isDirty && !options?.forceOverwrite) {
-        return;
-      }
-      const key = target.key;
-      const pathKey = normalizePath(target.path);
-      savingPathsRef.current.add(pathKey);
-      updateTab(key, (t) => ({ ...t, saveState: "saving" }));
-      try {
-        const saved = await ipc.saveDocument({
-          path: target.path,
-          content: target.content,
-          eol: target.eol,
-          encoding: target.encoding,
-          expectedDiskSha256: options?.forceOverwrite
-            ? undefined
-            : target.diskSha256 || undefined,
-        });
-
-        const now = Date.now();
-        recordDiskFingerprint(target.path, {
-          exists: true,
-          modifiedMs: saved.modifiedMs,
-          sizeBytes: saved.sizeBytes,
-        });
-        setCrashDrafts((prev) => prev.filter((d) => d.path !== target.path));
-        updateTab(key, (t) => {
-          const stillMatching = t.content === target.content;
-          return {
-            ...t,
-            diskSha256: saved.sha256,
-            sizeBytes: saved.sizeBytes,
-            isDirty: !stillMatching,
-            saveState: stillMatching ? "saved" : "dirty",
-            lastSavedAt: now,
-            errorMessage: undefined,
-          };
-        });
-      } catch (err) {
-        const raw = err as { code?: string; message?: string };
-        const isConflict = raw?.code === "EXTERNAL_CONFLICT";
-        updateTab(key, (t) => ({
-          ...t,
-          saveState: isConflict ? "external_conflict" : "error",
-          errorMessage: raw?.message ?? "保存失败",
-        }));
-      } finally {
-        savingPathsRef.current.delete(pathKey);
-      }
-    },
-    [recordDiskFingerprint, updateTab],
+    ): Promise<SaveOutcome> =>
+      coordinatorRef.current!.save(target, options),
+    [],
   );
 
   const clearSaveTimer = useCallback((key: string) => {
@@ -103,19 +130,28 @@ export function useAutoSave({
     [clearSaveTimer],
   );
 
-  const flushActiveSave = useCallback(async () => {
+  const flushActiveSave = useCallback(async (): Promise<SaveOutcome> => {
     const current = activeSessionRef.current;
     // Clear only the save timer: if this explicit save fails, the pending WAL
     // draft is still written and protects the unsaved edits.
     if (current) clearSaveTimer(current.key);
-    if (
-      current &&
-      current.path &&
-      current.isDirty &&
-      current.saveState !== "external_conflict"
-    ) {
-      await persistPathSession(current);
+    if (!current) {
+      return { status: "skipped", reason: "untitled", request: null };
     }
+    if (!current.path) {
+      return { status: "skipped", reason: "untitled", request: null };
+    }
+    if (!current.isDirty) {
+      return { status: "skipped", reason: "clean", request: null };
+    }
+    if (current.saveState === "external_conflict") {
+      return {
+        status: "conflict",
+        message: current.errorMessage ?? "文件已被外部程序修改",
+        request: snapshotForSave(current),
+      };
+    }
+    return persistPathSession(current);
   }, [clearSaveTimer, persistPathSession]);
 
   const handleContentChange = (key: string, nextContent: string) => {
