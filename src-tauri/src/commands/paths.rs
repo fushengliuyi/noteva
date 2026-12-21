@@ -14,17 +14,7 @@ use crate::security::display_root_path;
 use crate::storage::db::RecentFileRecord;
 use crate::AppState;
 
-/// Run blocking filesystem work off Tauri's async runtime threads so a large
-/// folder scan, full-text search, or write-retry sleep cannot stall the UI.
-async fn run_blocking<T, F>(work: F) -> Result<T, AppError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, AppError> + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))?
-}
+use super::run_blocking;
 
 /// Let the asset protocol serve images from the document's own folder.
 /// `tauri.conf.json` ships an empty asset scope; every folder becomes loadable
@@ -214,15 +204,23 @@ pub async fn search_folder_text(
 }
 
 #[tauri::command]
-pub fn list_recent_files(state: State<'_, AppState>) -> Result<Vec<RecentFileRecord>, AppError> {
-    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-    db.list_recent_files()
+pub async fn list_recent_files(app: AppHandle) -> Result<Vec<RecentFileRecord>, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.list_recent_files()
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn remove_recent_file(path: String, state: State<'_, AppState>) -> Result<(), AppError> {
-    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-    db.remove_recent_file(&path)
+pub async fn remove_recent_file(app: AppHandle, path: String) -> Result<(), AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.remove_recent_file(&path)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -249,35 +247,47 @@ pub fn set_file_pinned(
 }
 
 #[tauri::command]
-pub fn write_path_crash_draft(
+pub async fn write_path_crash_draft(
+    app: AppHandle,
     path: String,
     content: String,
     base_disk_sha256: String,
-    state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-    db.write_path_crash_draft(&path, &content, &base_disk_sha256)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.write_path_crash_draft(&path, &content, &base_disk_sha256)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn list_path_crash_drafts(
-    state: State<'_, AppState>,
+pub async fn list_path_crash_drafts(
+    app: AppHandle,
 ) -> Result<Vec<serde_json::Value>, AppError> {
-    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-    db.list_path_crash_drafts()
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.list_path_crash_drafts()
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn clear_path_crash_draft(
+pub async fn clear_path_crash_draft(
+    app: AppHandle,
     path: String,
-    state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-    db.clear_path_crash_draft(&path)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.clear_path_crash_draft(&path)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn save_image_asset_for_path(
+pub async fn save_image_asset_for_path(
     app: AppHandle,
     doc_path: String,
     original_name: String,
@@ -290,8 +300,12 @@ pub fn save_image_asset_for_path(
     };
     let folder = target
         .parent()
-        .ok_or_else(|| AppError::InvalidPath(doc_path.clone()))?;
-    let saved = crate::fs::assets::save_image_asset_to_folder(folder, &original_name, &base64_data)?;
+        .ok_or_else(|| AppError::InvalidPath(doc_path.clone()))?
+        .to_path_buf();
+    let saved = run_blocking(move || {
+        crate::fs::assets::save_image_asset_to_folder(&folder, &original_name, &base64_data)
+    })
+    .await?;
     allow_asset_dir(&app, &target);
     Ok(saved)
 }
@@ -374,7 +388,7 @@ fn validate_entry_name(name: &str) -> Result<String, AppError> {
 /// Files are created with `create_new` so an existing path can never be
 /// truncated; extension-less names become Markdown documents.
 #[tauri::command]
-pub fn create_path_entry(
+pub async fn create_path_entry(
     parent_dir: String,
     name: String,
     kind: String,
@@ -384,52 +398,55 @@ pub fn create_path_entry(
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
         allowed.ensure(Path::new(&parent_dir))?
     };
-    if !parent.is_dir() {
-        return Err(AppError::InvalidPath(format!(
-            "Not a folder: {}",
-            parent.display()
-        )));
-    }
-    match kind.as_str() {
-        "file" => {
-            let mut file_name = validate_entry_name(&name)?;
-            if Path::new(&file_name).extension().is_none() {
-                file_name.push_str(".md");
-            }
-            let target = parent.join(&file_name);
-            if target.exists() {
-                return Err(AppError::InvalidPath(format!(
-                    "Target already exists: {}",
-                    target.display()
-                )));
-            }
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)?;
-            Ok(display_root_path(&target))
+    run_blocking(move || {
+        if !parent.is_dir() {
+            return Err(AppError::InvalidPath(format!(
+                "Not a folder: {}",
+                parent.display()
+            )));
         }
-        "folder" => {
-            let dir_name = validate_entry_name(&name)?;
-            let target = parent.join(&dir_name);
-            if target.exists() {
-                return Err(AppError::InvalidPath(format!(
-                    "Target already exists: {}",
-                    target.display()
-                )));
+        match kind.as_str() {
+            "file" => {
+                let mut file_name = validate_entry_name(&name)?;
+                if Path::new(&file_name).extension().is_none() {
+                    file_name.push_str(".md");
+                }
+                let target = parent.join(&file_name);
+                if target.exists() {
+                    return Err(AppError::InvalidPath(format!(
+                        "Target already exists: {}",
+                        target.display()
+                    )));
+                }
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)?;
+                Ok(display_root_path(&target))
             }
-            std::fs::create_dir(&target)?;
-            Ok(display_root_path(&target))
+            "folder" => {
+                let dir_name = validate_entry_name(&name)?;
+                let target = parent.join(&dir_name);
+                if target.exists() {
+                    return Err(AppError::InvalidPath(format!(
+                        "Target already exists: {}",
+                        target.display()
+                    )));
+                }
+                std::fs::create_dir(&target)?;
+                Ok(display_root_path(&target))
+            }
+            other => Err(AppError::InvalidPath(format!(
+                "Unknown entry kind: {other}"
+            ))),
         }
-        other => Err(AppError::InvalidPath(format!(
-            "Unknown entry kind: {other}"
-        ))),
-    }
+    })
+    .await
 }
 
 /// Reveal an authorized file or folder in the OS file manager.
 #[tauri::command]
-pub fn reveal_in_file_manager(
+pub async fn reveal_in_file_manager(
     app: AppHandle,
     path: String,
     state: State<'_, AppState>,
@@ -438,10 +455,13 @@ pub fn reveal_in_file_manager(
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
         allowed.ensure(Path::new(&path))?
     };
-    use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .reveal_item_in_dir(&target)
-        .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))
+    run_blocking(move || {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .reveal_item_in_dir(&target)
+            .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))
+    })
+    .await
 }
 
 /// Read a local image referenced by an open document as a `data:` URI for the
@@ -467,80 +487,89 @@ pub async fn read_image_data_url(
 }
 
 #[tauri::command]
-pub fn rename_path(
+pub async fn rename_path(
+    app: AppHandle,
     old_path: String,
     new_path: String,
-    state: State<'_, AppState>,
 ) -> Result<String, AppError> {
-    let src = {
-        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.ensure(Path::new(&old_path))?
-    };
-    // The destination does not exist yet and, for a file opened on its own, its
-    // parent folder was never granted (only the file itself was). Renames in the
-    // UI are always in-place, so require the source's own directory and grant
-    // the new path below once it exists. This also stops a rename from becoming
-    // a way to move a trusted file outside its directory.
-    let new = Path::new(&new_path);
-    let src_parent = src
-        .parent()
-        .ok_or_else(|| AppError::InvalidPath(old_path.clone()))?;
-    let new_parent = new
-        .parent()
-        .ok_or_else(|| AppError::InvalidPath(new_path.clone()))?;
-    let same_parent = match (
-        std::fs::canonicalize(src_parent),
-        std::fs::canonicalize(new_parent),
-    ) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    };
-    if !same_parent {
-        return Err(AppError::PathOutsideWorkspace(new_path.clone()));
-    }
-    let file_name = new
-        .file_name()
-        .ok_or_else(|| AppError::InvalidPath(new_path.clone()))?;
-    let dst = src_parent.join(file_name);
-    if dst.exists() {
-        return Err(AppError::InvalidPath(format!(
-            "Target already exists: {}",
-            new_path
-        )));
-    }
-    std::fs::rename(&src, &dst)?;
-    if let Ok(mut allowed) = state.allowed.lock() {
-        allowed.revoke(&src);
-        let _ = allowed.grant(&dst);
-    }
-    let old_display = crate::security::display_root_path(&src);
-    let display = crate::security::display_root_path(&dst);
-    if let Ok(db) = state.db.lock() {
-        let name = dst
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let src = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            allowed.ensure(Path::new(&old_path))?
+        };
+        // The destination does not exist yet and, for a file opened on its own,
+        // its parent folder was never granted (only the file itself was).
+        // Renames in the UI are always in-place, so require the source's own
+        // directory and grant the new path below once it exists. This also
+        // stops a rename from becoming a way to move a trusted file outside
+        // its directory.
+        let new = Path::new(&new_path);
+        let src_parent = src
+            .parent()
+            .ok_or_else(|| AppError::InvalidPath(old_path.clone()))?;
+        let new_parent = new
+            .parent()
+            .ok_or_else(|| AppError::InvalidPath(new_path.clone()))?;
+        let same_parent = match (
+            std::fs::canonicalize(src_parent),
+            std::fs::canonicalize(new_parent),
+        ) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        };
+        if !same_parent {
+            return Err(AppError::PathOutsideWorkspace(new_path.clone()));
+        }
+        let file_name = new
             .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let _ = db.remove_recent_file(&old_display);
-        let _ = db.record_recent_file(&display, &name);
-        let _ = db.rename_pinned_under(&old_display, &display);
-    }
-    Ok(display)
+            .ok_or_else(|| AppError::InvalidPath(new_path.clone()))?;
+        let dst = src_parent.join(file_name);
+        if dst.exists() {
+            return Err(AppError::InvalidPath(format!(
+                "Target already exists: {}",
+                new_path
+            )));
+        }
+        std::fs::rename(&src, &dst)?;
+        if let Ok(mut allowed) = state.allowed.lock() {
+            allowed.revoke(&src);
+            let _ = allowed.grant(&dst);
+        }
+        let old_display = crate::security::display_root_path(&src);
+        let display = crate::security::display_root_path(&dst);
+        if let Ok(db) = state.db.lock() {
+            let name = dst
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let _ = db.remove_recent_file(&old_display);
+            let _ = db.record_recent_file(&display, &name);
+            let _ = db.rename_pinned_under(&old_display, &display);
+        }
+        Ok(display)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn trash_path(path: String, state: State<'_, AppState>) -> Result<(), AppError> {
-    let target = {
-        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.ensure(Path::new(&path))?
-    };
-    trash::delete(&target).map_err(|e| AppError::Trash(e.to_string()))?;
-    if let Ok(db) = state.db.lock() {
-        let display = crate::security::display_root_path(&target);
-        let _ = db.remove_recent_file(&display);
-        let _ = db.remove_pinned_under(&display);
-    }
-    Ok(())
+pub async fn trash_path(app: AppHandle, path: String) -> Result<(), AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            allowed.ensure(Path::new(&path))?
+        };
+        trash::delete(&target).map_err(|e| AppError::Trash(e.to_string()))?;
+        if let Ok(db) = state.db.lock() {
+            let display = crate::security::display_root_path(&target);
+            let _ = db.remove_recent_file(&display);
+            let _ = db.remove_pinned_under(&display);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Move a document into another (authorized) sub-folder. Both endpoints are

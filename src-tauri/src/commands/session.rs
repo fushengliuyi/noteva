@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tauri::{State, Window};
+use tauri::{AppHandle, Manager, Window};
 
 /// Only the main window owns the global session row; secondary windows
 /// ("noteva-…") must never read or overwrite it.
@@ -9,6 +9,8 @@ const MAIN_WINDOW_LABEL: &str = "main";
 
 use crate::error::AppError;
 use crate::AppState;
+
+use super::run_blocking;
 
 /// One tab in the Hot Exit snapshot. Content is only meaningful for unsaved
 /// buffers (untitled drafts and dirty files); clean file tabs can be reopened
@@ -89,72 +91,80 @@ fn default_sidebar_open() -> bool {
 /// trusted this session: the snapshot is written by our own frontend, but it
 /// must never become a way to grant arbitrary paths on the next launch.
 #[tauri::command]
-pub fn save_session(
+pub async fn save_session(
     window: Window,
+    app: AppHandle,
     snapshot: SessionSnapshot,
-    state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     if window.label() != MAIN_WINDOW_LABEL {
         return Ok(());
     }
-    {
-        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        if let Some(folder) = snapshot.folder.as_deref() {
-            if !allowed.is_allowed(Path::new(folder)) {
-                return Err(AppError::PathOutsideWorkspace(folder.to_string()));
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            if let Some(folder) = snapshot.folder.as_deref() {
+                if !allowed.is_allowed(Path::new(folder)) {
+                    return Err(AppError::PathOutsideWorkspace(folder.to_string()));
+                }
             }
-        }
-        for tab in &snapshot.tabs {
-            if let Some(path) = tab.path.as_deref() {
-                if !allowed.is_allowed(Path::new(path)) {
-                    return Err(AppError::PathOutsideWorkspace(path.to_string()));
+            for tab in &snapshot.tabs {
+                if let Some(path) = tab.path.as_deref() {
+                    if !allowed.is_allowed(Path::new(path)) {
+                        return Err(AppError::PathOutsideWorkspace(path.to_string()));
+                    }
                 }
             }
         }
-    }
 
-    let payload = serde_json::to_string(&snapshot)
-        .map_err(|err| AppError::InvalidPath(format!("Serialize session: {err}")))?;
-    let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-    db.save_session(&payload)
+        let payload = serde_json::to_string(&snapshot)
+            .map_err(|err| AppError::InvalidPath(format!("Serialize session: {err}")))?;
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.save_session(&payload)
+    })
+    .await
 }
 
 /// Read the previous session and re-grant the paths it names. Only paths that
 /// Noteva itself recorded are granted, and only while they still exist; a
 /// deleted file is silently skipped later by the frontend.
 #[tauri::command]
-pub fn load_session(
+pub async fn load_session(
     window: Window,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<Option<SessionSnapshot>, AppError> {
     if window.label() != MAIN_WINDOW_LABEL {
         return Ok(None);
     }
-    let raw = {
-        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-        db.load_session()?
-    };
-    let Some(raw) = raw else { return Ok(None) };
-    let Ok(snapshot) = serde_json::from_str::<SessionSnapshot>(&raw) else {
-        return Ok(None);
-    };
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let raw = {
+            let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+            db.load_session()?
+        };
+        let Some(raw) = raw else { return Ok(None) };
+        let Ok(snapshot) = serde_json::from_str::<SessionSnapshot>(&raw) else {
+            return Ok(None);
+        };
 
-    let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-    if let Some(folder) = snapshot.folder.as_deref() {
-        if Path::new(folder).is_dir() {
-            let _ = allowed.grant(Path::new(folder));
-        }
-    }
-    for tab in &snapshot.tabs {
-        if let Some(path) = tab.path.as_deref() {
-            if Path::new(path).is_file() {
-                let _ = allowed.grant(Path::new(path));
+        let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        if let Some(folder) = snapshot.folder.as_deref() {
+            if Path::new(folder).is_dir() {
+                let _ = allowed.grant(Path::new(folder));
             }
         }
-    }
-    drop(allowed);
+        for tab in &snapshot.tabs {
+            if let Some(path) = tab.path.as_deref() {
+                if Path::new(path).is_file() {
+                    let _ = allowed.grant(Path::new(path));
+                }
+            }
+        }
+        drop(allowed);
 
-    Ok(Some(snapshot))
+        Ok(Some(snapshot))
+    })
+    .await
 }
 
 #[cfg(test)]

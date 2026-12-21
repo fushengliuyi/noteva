@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::error::AppError;
 use crate::security::display_root_path;
 use crate::AppState;
+
+use super::run_blocking;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -215,38 +217,45 @@ pub async fn pick_export_html_location(
 /// must either already be covered by this session's allow-list or appear in
 /// our own recent-files table. Everything else is refused.
 #[tauri::command]
-pub fn authorize_path(path: String, state: State<'_, AppState>) -> Result<AuthorizedPath, AppError> {
-    let requested = PathBuf::from(&path);
+pub async fn authorize_path(
+    app: AppHandle,
+    path: String,
+) -> Result<AuthorizedPath, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let requested = PathBuf::from(&path);
 
-    let already_allowed = {
-        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.is_allowed(&requested)
-    };
-
-    let canon = if already_allowed {
-        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.ensure(&requested)?
-    } else {
-        let trusted_recent = {
-            let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-            db.list_recent_files()?
-                .iter()
-                .any(|r| crate::allowed::same_path(Path::new(&r.path), &requested))
+        let already_allowed = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            allowed.is_allowed(&requested)
         };
-        if !trusted_recent {
-            return Err(AppError::PathOutsideWorkspace(path));
-        }
-        let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.grant(&requested)?
-    };
 
-    let result = authorized_from(&canon);
-    if !result.is_dir && canon.exists() {
-        if let Ok(db) = state.db.lock() {
-            // Re-recording also bumps the timestamp, keeping a re-opened recent
-            // entry at the top of the list.
-            let _ = db.record_recent_file(&result.path, &result.name);
+        let canon = if already_allowed {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            allowed.ensure(&requested)?
+        } else {
+            let trusted_recent = {
+                let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+                db.list_recent_files()?
+                    .iter()
+                    .any(|r| crate::allowed::same_path(Path::new(&r.path), &requested))
+            };
+            if !trusted_recent {
+                return Err(AppError::PathOutsideWorkspace(path));
+            }
+            let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            allowed.grant(&requested)?
+        };
+
+        let result = authorized_from(&canon);
+        if !result.is_dir && canon.exists() {
+            if let Ok(db) = state.db.lock() {
+                // Re-recording also bumps the timestamp, keeping a re-opened
+                // recent entry at the top of the list.
+                let _ = db.record_recent_file(&result.path, &result.name);
+            }
         }
-    }
-    Ok(result)
+        Ok(result)
+    })
+    .await
 }
