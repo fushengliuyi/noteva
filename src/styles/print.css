@@ -21,7 +21,14 @@
   .wiki-menu,
   .block-handle,
   .block-menu,
+  .block-drop-indicator,
   .image-width-bar,
+  .image-lightbox,
+  .tab-menu,
+  .drop-overlay,
+  .focus-exit-btn,
+  .toast-host,
+  .modal-backdrop,
   .panel-resizer {
     display: none !important;
   }
