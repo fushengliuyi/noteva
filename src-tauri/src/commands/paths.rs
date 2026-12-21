@@ -481,17 +481,21 @@ pub async fn reveal_in_file_manager(
 /// an explicitly authorized legacy absolute path).
 #[tauri::command]
 pub async fn read_image_data_url(
+    app: AppHandle,
     doc_path: String,
     rel_path: String,
-    state: State<'_, AppState>,
 ) -> Result<String, AppError> {
-    let target = {
-        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed
-            .resolve_image_for_document(Path::new(&doc_path), &rel_path)?
-            .ok_or_else(|| AppError::PathOutsideWorkspace(rel_path.clone()))?
-    };
-    run_blocking(move || crate::fs::assets::image_data_url_from_path(&target)).await
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            allowed
+                .resolve_image_for_document(Path::new(&doc_path), &rel_path)?
+                .ok_or_else(|| AppError::PathOutsideWorkspace(rel_path.clone()))?
+        };
+        crate::fs::assets::image_data_url_from_path(&target)
+    })
+    .await
 }
 
 /// Authorize a document's image reference for display. The frontend receives
@@ -500,15 +504,19 @@ pub async fn read_image_data_url(
 /// placeholder without touching the document.
 #[tauri::command]
 pub async fn authorize_document_image(
+    app: AppHandle,
     doc_path: String,
     src: String,
-    state: State<'_, AppState>,
 ) -> Result<Option<String>, AppError> {
-    let resolved = {
-        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.resolve_image_for_document(Path::new(&doc_path), &src)?
-    };
-    Ok(resolved.map(|path| display_root_path(&path)))
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let resolved = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            allowed.resolve_image_for_document(Path::new(&doc_path), &src)?
+        };
+        Ok(resolved.map(|path| display_root_path(&path)))
+    })
+    .await
 }
 
 #[tauri::command]

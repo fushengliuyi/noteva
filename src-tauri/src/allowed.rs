@@ -155,10 +155,22 @@ pub(crate) fn resolve_existing_within(root: &Path, rel_path: &str) -> Result<Pat
     Ok(target)
 }
 
-/// Parse an image reference into a normalized path and whether it is absolute.
-/// Returns None for URLs/data URIs, empty paths, control characters and
-/// malformed `file://` references. `?query` / `#fragment` are dropped.
-fn normalize_image_reference(src: &str) -> Option<(String, bool)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageReferenceKind {
+    Relative,
+    Absolute,
+    Unc,
+}
+
+/// Parse an image reference into a normalized path and its kind. Returns None
+/// for URLs/data URIs, empty paths, control characters, malformed `file://`
+/// references and colon-bearing relative components. `?query` / `#fragment`
+/// are dropped.
+///
+/// Percent-decoding happens before separator normalization so an encoded
+/// backslash (`%5C%5Cnas%5Cshare`) cannot reappear after the path has already
+/// been classified as relative.
+fn normalize_image_reference(src: &str) -> Option<(String, ImageReferenceKind)> {
     let mut raw = src.trim();
     if raw.is_empty() {
         return None;
@@ -182,8 +194,7 @@ fn normalize_image_reference(src: &str) -> Option<(String, bool)> {
         }
     }
 
-    let normalized = raw.replace('\\', "/");
-    let without_suffix = normalized.split(['?', '#']).next().unwrap_or("");
+    let without_suffix = raw.split(['?', '#']).next().unwrap_or("");
     if without_suffix.is_empty() {
         return None;
     }
@@ -191,46 +202,94 @@ fn normalize_image_reference(src: &str) -> Option<(String, bool)> {
     if decoded.is_empty() || decoded.chars().any(char::is_control) {
         return None;
     }
+    let normalized = decoded.replace('\\', "/");
 
     // `file:///C:/...` leaves a leading slash after stripping `file://`.
-    let decoded = if decoded.starts_with('/')
-        && decoded
+    let normalized = if normalized.starts_with('/')
+        && normalized
             .as_bytes()
             .get(1)
             .map(|b| b.is_ascii_alphabetic())
             .unwrap_or(false)
-        && decoded.as_bytes().get(2) == Some(&b':')
-        && decoded.as_bytes().get(3) == Some(&b'/')
+        && normalized.as_bytes().get(2) == Some(&b':')
+        && normalized.as_bytes().get(3) == Some(&b'/')
     {
-        decoded[1..].to_string()
+        normalized[1..].to_string()
     } else {
-        decoded
+        normalized
     };
 
-    let is_drive = decoded.len() >= 3
-        && decoded.as_bytes()[0].is_ascii_alphabetic()
-        && decoded.as_bytes()[1] == b':'
-        && decoded.as_bytes()[2] == b'/';
-    let is_absolute = decoded.starts_with('/') || is_drive;
+    // Protocol-relative and UNC paths (`//host/share`, `\\host\share`, and
+    // `file:////host/share`) must never reach `canonicalize` unless the user
+    // explicitly authorized a matching UNC folder root.
+    if normalized.starts_with("//") {
+        return Some((normalized, ImageReferenceKind::Unc));
+    }
 
-    if from_file_uri && !is_absolute {
+    let is_drive = normalized.len() >= 3
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+        && normalized.as_bytes()[2] == b'/';
+    if normalized.starts_with('/') || is_drive {
+        if from_file_uri && normalized.len() <= 1 {
+            return None;
+        }
+        return Some((normalized, ImageReferenceKind::Absolute));
+    }
+
+    if from_file_uri {
         return None;
     }
-    if !is_absolute {
-        if let Some(colon) = decoded.find(':') {
-            let scheme = &decoded[..colon];
-            let looks_like_scheme = !scheme.is_empty()
-                && scheme.as_bytes()[0].is_ascii_alphabetic()
-                && scheme
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-            if looks_like_scheme {
-                return None;
+    // Reject URL schemes (`https:`), drive-relative paths (`C:foo`) and
+    // colon-bearing components. On Windows `PathBuf::push` treats a component
+    // with a drive prefix as a replacement, which would discard the document
+    // folder we resolved against.
+    if normalized.contains(':') {
+        return None;
+    }
+
+    Some((normalized, ImageReferenceKind::Relative))
+}
+
+/// Lowercase, `/`-separated key for a UNC path. Windows canonicalizes UNC
+/// roots to `\\?\UNC\server\share`, so fold that verbatim prefix back into
+/// `//server/share` and normalize `.`/`..` lexically without touching disk.
+/// Returns None for non-UNC paths or paths that climb above the share root.
+fn unc_path_key(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_end_matches('/');
+    let rest = if trimmed
+        .get(..8)
+        .map(|prefix| prefix.eq_ignore_ascii_case("//?/UNC/"))
+        .unwrap_or(false)
+    {
+        &trimmed[8..]
+    } else {
+        trimmed.strip_prefix("//")?
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                if parts.len() <= 2 {
+                    return None;
+                }
+                parts.pop();
+            }
+            name => {
+                if name.contains(':') {
+                    return None;
+                }
+                parts.push(name.to_lowercase());
             }
         }
     }
-
-    Some((decoded, is_absolute))
+    if parts.len() < 2 {
+        return None;
+    }
+    Some(format!("//{}", parts.join("/")))
 }
 
 impl AllowedPaths {
@@ -308,11 +367,34 @@ impl AllowedPaths {
         Ok(std::fs::canonicalize(&canon).unwrap_or(canon))
     }
 
+    /// Whether a UNC reference falls under a folder the user already granted
+    /// as UNC. Pure string comparison: never canonicalizes or touches the
+    /// network while deciding.
+    fn unc_root_allows(&self, candidate: &str) -> bool {
+        let Some(candidate_key) = unc_path_key(Path::new(candidate)) else {
+            return false;
+        };
+        self.folders.iter().any(|folder| {
+            let Some(folder_key) = unc_path_key(folder) else {
+                return false;
+            };
+            candidate_key == folder_key
+                || candidate_key
+                    .strip_prefix(&folder_key)
+                    .map(|rest| rest.starts_with('/'))
+                    .unwrap_or(false)
+        })
+    }
+
     /// Resolve an image reference used by `doc_path`. Relative paths resolve
     /// against the document's folder and may use `..` only while the result
     /// stays inside that folder or an allowed folder. Legacy absolute paths and
     /// `file:///` URIs are accepted only when they land inside the document's
     /// folder or an allowed path and actually exist as a file.
+    ///
+    /// UNC / protocol-relative references are rejected before any filesystem
+    /// call unless they fall under a folder the user already granted as UNC,
+    /// so document content can never trigger network filesystem access.
     pub fn resolve_image_for_document(
         &self,
         doc_path: &Path,
@@ -323,26 +405,38 @@ impl AllowedPaths {
             return Ok(None);
         };
         let parent_canon = std::fs::canonicalize(parent).unwrap_or_else(|_| canonicalize_lenient(parent));
-        let Some((reference, is_absolute)) = normalize_image_reference(src) else {
+        let Some((reference, kind)) = normalize_image_reference(src) else {
             return Ok(None);
         };
 
-        let candidate = if is_absolute {
-            PathBuf::from(&reference)
-        } else {
-            let mut target = parent_canon.clone();
-            for part in reference.split('/') {
-                match part {
-                    "" | "." => continue,
-                    ".." => {
-                        if !target.pop() {
-                            return Ok(None);
+        let candidate = match kind {
+            ImageReferenceKind::Relative => {
+                let mut target = parent_canon.clone();
+                for part in reference.split('/') {
+                    match part {
+                        "" | "." => continue,
+                        ".." => {
+                            if !target.pop() {
+                                return Ok(None);
+                            }
+                        }
+                        name => {
+                            if name.contains(':') || name.contains('\\') {
+                                return Ok(None);
+                            }
+                            target.push(name);
                         }
                     }
-                    name => target.push(name),
                 }
+                target
             }
-            target
+            ImageReferenceKind::Absolute => PathBuf::from(&reference),
+            ImageReferenceKind::Unc => {
+                if !self.unc_root_allows(&reference) {
+                    return Ok(None);
+                }
+                PathBuf::from(&reference)
+            }
         };
 
         let Ok(canonical) = std::fs::canonicalize(&candidate) else {
@@ -553,6 +647,7 @@ mod tests {
         for reference in [
             "../assets/pic.png",
             "..\\assets\\pic.png",
+            "..%5Cassets%5Cpic.png",
             "%2e%2e/assets/pic.png",
             "../assets/pic.png?lastModify=1712#frag",
         ] {
@@ -627,6 +722,88 @@ mod tests {
                 .unwrap(),
             None
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unc_path_keys_fold_verbatim_prefix_and_reject_escapes() {
+        assert_eq!(
+            unc_path_key(Path::new(r"\\server\share\notes")),
+            Some("//server/share/notes".to_string())
+        );
+        assert_eq!(
+            unc_path_key(Path::new(r"\\?\UNC\Server\Share\Notes")),
+            Some("//server/share/notes".to_string())
+        );
+        assert_eq!(
+            unc_path_key(Path::new("//server/share/notes/")),
+            Some("//server/share/notes".to_string())
+        );
+        assert_eq!(
+            unc_path_key(Path::new("//server/share/notes/sub/../a.png")),
+            Some("//server/share/notes/a.png".to_string())
+        );
+        assert_eq!(unc_path_key(Path::new(r"F:\notes")), None);
+        assert_eq!(unc_path_key(Path::new("//server")), None);
+        assert_eq!(unc_path_key(Path::new("//server/share/../../escape")), None);
+        assert_eq!(unc_path_key(Path::new("//server/share/a:b.png")), None);
+    }
+
+    #[test]
+    fn unc_root_allows_only_granted_unc_folders() {
+        let mut allowed = AllowedPaths::default();
+        allowed
+            .folders
+            .insert(PathBuf::from(r"\\?\UNC\noteva-test-host-xyz\share\notes"));
+
+        assert!(allowed.unc_root_allows("//noteva-test-host-xyz/share/notes/a.png"));
+        assert!(allowed.unc_root_allows("//NOTEVA-TEST-HOST-XYZ/SHARE/Notes/a.png"));
+        assert!(allowed.unc_root_allows("//noteva-test-host-xyz/share/notes/sub/../a.png"));
+        assert!(!allowed.unc_root_allows("//noteva-test-host-xyz/share/other/a.png"));
+        assert!(!allowed.unc_root_allows("//noteva-test-host-xyz/share/notes2/a.png"));
+        assert!(!allowed.unc_root_allows("//other-host/share/notes/a.png"));
+        assert!(!allowed.unc_root_allows("//noteva-test-host-xyz/share/notes/../../other/a.png"));
+
+        // A local folder grant never authorizes a UNC path.
+        let mut local = AllowedPaths::default();
+        local.folders.insert(PathBuf::from(r"F:\notes"));
+        assert!(!local.unc_root_allows("//server/share/a.png"));
+    }
+
+    #[test]
+    fn resolve_image_for_document_rejects_unc_before_canonicalize() {
+        let root = temp_dir();
+        let doc = root.join("doc.md");
+        write_file(&doc);
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&root).unwrap();
+
+        for reference in [
+            "//noteva-test-host-xyz.invalid/share/a.png",
+            r"\\noteva-test-host-xyz.invalid\share\a.png",
+            "%5C%5Cnoteva-test-host-xyz.invalid%5Cshare%5Ca.png",
+            "%2F%2Fnoteva-test-host-xyz.invalid%2Fshare%2Fa.png",
+            "file:////noteva-test-host-xyz.invalid/share/a.png",
+            r"file:///\\noteva-test-host-xyz.invalid\share\a.png",
+            "//noteva-test-host-xyz.invalid/share/notes/../../other/a.png",
+            "//noteva-test-host-xyz.invalid/share/a%3Ab.png",
+        ] {
+            assert_eq!(
+                allowed.resolve_image_for_document(&doc, reference).unwrap(),
+                None,
+                "UNC reference must be rejected before canonicalize: {reference}"
+            );
+        }
+
+        // Encoded colons in relative components cannot replace the document
+        // folder via `PathBuf::push` on Windows.
+        for reference in ["assets/c%3Afoo.png", "assets/a%3Ab.png"] {
+            assert_eq!(
+                allowed.resolve_image_for_document(&doc, reference).unwrap(),
+                None,
+                "colon-bearing reference must be rejected: {reference}"
+            );
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
