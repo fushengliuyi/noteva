@@ -12,6 +12,7 @@ import TableRow from "@tiptap/extension-table-row";
 import { shouldExitTrailingCodeBlock } from "../../core/editorKeys";
 import { isRelativeMarkdownLink } from "../../core/paths";
 import { looksLikeMarkdown } from "../../core/markdownPaste";
+import { normalizeClipboardHtml } from "../../core/clipboardHtml";
 import { attachmentArchiveMessage } from "../../core/attachmentPath";
 import { pushToast } from "../../core/toastStore";
 import { markdownToHtml } from "../../core/markdownCodec";
@@ -599,11 +600,44 @@ export function buildEditorConfig(
           return true;
         }
 
-        // 3. Smart Markdown paste: plain-text Markdown from AI chats, READMEs
+        // 3. Rich clipboard HTML: normalize web / AI-chat markup (lazy image
+        // sources, pseudo blank lines, split Notion inline code, split Kimi
+        // table headers) before ProseMirror parses it. Bypassed inside a code
+        // block, inline code mark or math node, and on Ctrl+Shift+V.
+        const richHtml = event.clipboardData?.getData("text/html") ?? "";
+        if (!plainPaste && richHtml.trim().length > 0) {
+          const inCodeMark = [
+            ...$from.marks(),
+            ...(inst.state.storedMarks ?? []),
+            ...($from.nodeBefore?.marks ?? []),
+            ...($from.nodeAfter?.marks ?? []),
+          ].some((mark) => mark.type.name === "code");
+          let inProtectedNode = inCodeMark;
+          for (let depth = $from.depth; depth >= 0 && !inProtectedNode; depth--) {
+            const name = $from.node(depth).type.name;
+            if (
+              name === "codeBlock" ||
+              name === "mathInline" ||
+              name === "mathBlock"
+            ) {
+              inProtectedNode = true;
+            }
+          }
+          if (!inProtectedNode) {
+            const normalized = normalizeClipboardHtml(richHtml);
+            if (normalized) {
+              event.preventDefault();
+              inst.chain().focus().insertContent(normalized).run();
+              return true;
+            }
+          }
+        }
+
+        // 4. Smart Markdown paste: plain-text Markdown from AI chats, READMEs
         // or terminal notes renders as real blocks instead of raw `#` / `**`
         // syntax. Skipped when the clipboard also carries rich HTML (web pages
-        // paste natively), when the caret sits inside a code block (edit raw
-        // text there), and when the user asked for plain text (Ctrl+Shift+V).
+        // are handled above), when the caret sits inside a code block (edit
+        // raw text there), and when the user asked for plain text (Ctrl+Shift+V).
         const clipboardTypes = Array.from(event.clipboardData?.types ?? []);
         if (
           !plainPaste &&
