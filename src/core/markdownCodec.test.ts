@@ -730,3 +730,133 @@ describe("markdownCodec images", () => {
     expect(html).toContain("inner fence");
   });
 });
+
+describe("markdownCodec raw HTML and hard breaks", () => {
+  it("captures raw HTML blocks, comments and inline tags for the editor", () => {
+    const md = [
+      "<details>",
+      "<summary>摘要</summary>",
+      "",
+      "内容",
+      "</details>",
+      "",
+      '<div align="center">居中</div>',
+      "",
+      "<!-- 注释 -->",
+      "",
+      "快捷键 <kbd>Ctrl</kbd>+<kbd>S</kbd>，H<sub>2</sub>O，x<sup>2</sup>。",
+    ].join("\n");
+    const html = markdownToHtml(md);
+
+    expect(html).toContain('data-type="raw-html-block"');
+    expect(html).toContain('data-raw-html-kind="renderable"');
+    expect(html).toContain("<details>");
+    expect(html).toContain("<summary>摘要</summary>");
+    expect(html).toContain('<div align="center">居中</div>');
+    expect(html).toContain('data-raw-html-kind="comment"');
+    expect(html).toContain('data-type="raw-html-inline"');
+    expect(html).toContain("<kbd>Ctrl</kbd>");
+    expect(html).toContain("<sub>2</sub>");
+    expect(html).toContain("<sup>2</sup>");
+  });
+
+  it("keeps unsafe HTML source out of the rendered DOM", () => {
+    const md = [
+      "<script>window.__xss = true</script>",
+      "",
+      '<div onclick="window.__xss = true">安全展示</div>',
+      "",
+      '<img src="x.png" alt="x" onerror="window.__xss = true" />',
+    ].join("\n");
+    const html = markdownToHtml(md);
+
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("onclick");
+    expect(html).not.toContain("onerror");
+    expect(html).not.toContain("window.__xss");
+    expect(html).toContain('data-raw-html-kind="hidden"');
+    expect(html).toContain("安全展示");
+  });
+
+  it("preserves unsafe HTML source verbatim when serialized back", () => {
+    const md = [
+      "<script>window.__xss = true</script>",
+      "",
+      '<div onclick="window.__xss = true">安全展示</div>',
+      "",
+      '<img src="x.png" alt="x" onerror="window.__xss = true" />',
+    ].join("\n");
+    const restored = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "rawHtmlBlock",
+          attrs: { source: "<script>window.__xss = true</script>", kind: "hidden" },
+        },
+        {
+          type: "rawHtmlBlock",
+          attrs: {
+            source: '<div onclick="window.__xss = true">安全展示</div>',
+            kind: "renderable",
+          },
+        },
+        {
+          type: "image",
+          attrs: {
+            src: "x.png",
+            alt: "x",
+            rawSource: '<img src="x.png" alt="x" onerror="window.__xss = true" />',
+          },
+        },
+      ],
+    });
+    expect(restored).toBe(`${md}\n`);
+  });
+
+  it("renders unknown block-level HTML as a read-only monospace fallback", () => {
+    const md = '<custom-widget data-x="1">未知块级 HTML</custom-widget>';
+    const html = markdownToHtml(md);
+    expect(html).toContain('data-raw-html-kind="fallback"');
+    expect(html).toContain('<pre class="noteva-raw-html-source">');
+    expect(html).toContain("&lt;custom-widget");
+  });
+
+  it("distinguishes backslash and two-space hard breaks in parsed HTML", () => {
+    expect(markdownToHtml("第一行\\\n第二行")).toContain(
+      'data-hard-break-style="backslash"',
+    );
+    expect(markdownToHtml("第一行  \n第二行")).toContain(
+      'data-hard-break-style="spaces"',
+    );
+  });
+
+  it("serializes hard breaks according to their original style", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "第一行" },
+            { type: "hardBreak", attrs: { style: "backslash" } },
+            { type: "text", text: "第二行" },
+            { type: "hardBreak", attrs: { style: "spaces" } },
+            { type: "text", text: "第三行" },
+          ],
+        },
+      ],
+    });
+    expect(md).toBe("第一行\\\n第二行  \n第三行\n");
+  });
+
+  it("preserves raw HTML source across multi-blank-line blocks", () => {
+    const source = "<details>\n<summary>摘要</summary>\n\n\n\n内容\n</details>";
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        { type: "rawHtmlBlock", attrs: { source, kind: "renderable" } },
+      ],
+    });
+    expect(md).toBe(`${source}\n`);
+  });
+});

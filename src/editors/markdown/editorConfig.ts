@@ -23,6 +23,7 @@ import { ParagraphFocus } from "../extensions/ParagraphFocus";
 import { EmptyLineHint } from "../extensions/EmptyLineHint";
 import { MathBlock, MathInline } from "../extensions/MathNode";
 import { TocBlock } from "../extensions/TocBlock";
+import { RawHtmlBlock, RawHtmlInline } from "../extensions/RawHtml";
 import {
   BUBBLE_TOP_SAFE,
   SLASH_TRIGGER_RE,
@@ -38,6 +39,7 @@ import {
 import {
   FindHighlightExtension,
   MarkdownImage,
+  NotevaHardBreak,
   NotevaTableCell,
   NotevaTableHeader,
 } from "./extensions";
@@ -129,8 +131,11 @@ export function buildEditorConfig(
         codeBlock: false,
         // Markdown permits headings as the first block of a list item.
         listItem: false,
+        // Backslash / two-space hard breaks need their original style preserved.
+        hardBreak: false,
       }),
       NotevaListItem,
+      NotevaHardBreak,
       NotevaCodeBlock.configure({
         lowlight: mdLowlight,
         defaultLanguage: null,
@@ -143,6 +148,8 @@ export function buildEditorConfig(
       MathInline,
       MathBlock,
       TocBlock,
+      RawHtmlBlock,
+      RawHtmlInline,
       Placeholder.configure({
         placeholder:
           "开始输入，或按 Ctrl+O / 拖入 .md 文件打开预览；键入 / 插入标题、表格、代码块...",

@@ -1,10 +1,15 @@
-import { Extension } from "@tiptap/core";
+import { Extension, mergeAttributes, Node } from "@tiptap/core";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import Image from "@tiptap/extension-image";
 import TableHeader from "@tiptap/extension-table-header";
 import TableCell from "@tiptap/extension-table-cell";
+import {
+  decodeHtmlSource,
+  encodeHtmlSource,
+  RAW_HTML_SOURCE_ATTR,
+} from "../../core/htmlSafety";
 
 const ALIGN_VALUES = new Set(["left", "center", "right"]);
 
@@ -104,6 +109,101 @@ export const MarkdownImage = Image.extend({
           return { "data-width": value, style: `width: ${value};` };
         },
       },
+      rawSource: {
+        default: null,
+        parseHTML: (element: HTMLElement) => {
+          const encoded = element.getAttribute(RAW_HTML_SOURCE_ATTR);
+          return encoded ? decodeHtmlSource(encoded) : null;
+        },
+        renderHTML: (attributes: Record<string, unknown>) => {
+          const value = String(attributes.rawSource ?? "");
+          return value
+            ? { [RAW_HTML_SOURCE_ATTR]: encodeHtmlSource(value) }
+            : {};
+        },
+      },
+    };
+  },
+});
+
+/**
+ * Hard break that remembers whether the source used a trailing backslash
+ * (`\`) or two spaces. The default remains `spaces` for existing documents.
+ */
+declare module "@tiptap/core" {
+  interface Commands<ReturnType> {
+    notevaHardBreak: {
+      setHardBreak: () => ReturnType;
+    };
+  }
+}
+
+export const NotevaHardBreak = Node.create({
+  name: "hardBreak",
+  inline: true,
+  group: "inline",
+  selectable: false,
+  linebreakReplacement: true,
+  addAttributes() {
+    return {
+      style: {
+        default: "spaces",
+        parseHTML: (element: HTMLElement) =>
+          element.getAttribute("data-hard-break-style") === "backslash"
+            ? "backslash"
+            : "spaces",
+        renderHTML: (attributes: Record<string, unknown>) =>
+          attributes.style === "backslash"
+            ? { "data-hard-break-style": "backslash" }
+            : {},
+      },
+    };
+  },
+  parseHTML() {
+    return [{ tag: "br" }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["br", mergeAttributes(HTMLAttributes)];
+  },
+  renderText() {
+    return "\n";
+  },
+  addCommands() {
+    return {
+      setHardBreak:
+        () =>
+        ({ commands, chain, state, editor }) =>
+          commands.first([
+            () => commands.exitCode(),
+            () =>
+              commands.command(() => {
+                const { selection, storedMarks } = state;
+                if (selection.$from.parent.type.spec.isolating) return false;
+                const marks =
+                  storedMarks ||
+                  (selection.$to.parentOffset && selection.$from.marks());
+                return chain()
+                  .insertContent({ type: this.name })
+                  .command(({ tr, dispatch }) => {
+                    if (dispatch && marks) {
+                      const filtered = marks.filter((mark) =>
+                        editor.extensionManager.splittableMarks.includes(
+                          mark.type.name,
+                        ),
+                      );
+                      tr.ensureMarks(filtered);
+                    }
+                    return true;
+                  })
+                  .run();
+              }),
+          ]),
+    };
+  },
+  addKeyboardShortcuts() {
+    return {
+      "Mod-Enter": () => this.editor.commands.setHardBreak(),
+      "Shift-Enter": () => this.editor.commands.setHardBreak(),
     };
   },
 });

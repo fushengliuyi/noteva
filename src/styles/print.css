@@ -14,6 +14,8 @@
   .noteva-codeblock-action,
   .noteva-mermaid-zoom,
   .noteva-math-popover,
+  .noteva-raw-html-comment,
+  .noteva-raw-html-hidden,
   .callout-add-below,
   .callout-toggle,
   .floating-toolbar,
@@ -153,7 +155,8 @@
   .noteva-math-block,
   .noteva-math-inline,
   .noteva-toc,
-  .noteva-mermaid-preview {
+  .noteva-mermaid-preview,
+  .noteva-raw-html-block {
     break-inside: avoid;
   }
 

@@ -1,6 +1,18 @@
 import type { JSONContent } from "@tiptap/react";
 import DOMPurify from "dompurify";
-import { marked, type TokenizerAndRendererExtension } from "marked";
+import {
+  marked,
+  type Tokens,
+  type TokenizerAndRendererExtension,
+} from "marked";
+import {
+  classifyRawHtml,
+  encodeHtmlSource,
+  RAW_HTML_KIND_ATTR,
+  RAW_HTML_SOURCE_ATTR,
+  sanitizeRawHtmlFragment,
+  type RawHtmlKind,
+} from "./htmlSafety";
 
 marked.setOptions({
   gfm: true,
@@ -131,13 +143,344 @@ const tocExtension: TokenizerAndRendererExtension = {
   },
 };
 
+interface RawHtmlToken extends Tokens.Generic {
+  type: "rawHtmlBlock" | "rawHtmlInline";
+  raw: string;
+  source: string;
+  kind: RawHtmlKind;
+}
+
+const VOID_HTML_TAGS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+// `<img>` stays on the MarkdownImage path so the width bar, lightbox and
+// existing `![alt](src)` round-trip behaviour keep working.
+const SKIP_RAW_HTML_TAGS = new Set(["img"]);
+
+// Phrasing tags must stay inline even when they open a line; only block-level
+// or unknown tags are captured by the block extension.
+const INLINE_HTML_TAGS = new Set([
+  "a",
+  "abbr",
+  "b",
+  "bdi",
+  "bdo",
+  "br",
+  "button",
+  "cite",
+  "code",
+  "data",
+  "del",
+  "dfn",
+  "em",
+  "i",
+  "img",
+  "input",
+  "ins",
+  "kbd",
+  "label",
+  "mark",
+  "meter",
+  "output",
+  "picture",
+  "progress",
+  "q",
+  "rp",
+  "rt",
+  "ruby",
+  "s",
+  "samp",
+  "select",
+  "small",
+  "source",
+  "span",
+  "strong",
+  "sub",
+  "sup",
+  "textarea",
+  "time",
+  "u",
+  "var",
+  "wbr",
+]);
+
+function findHtmlTagEnd(src: string, start: number): number {
+  let quote: string | null = null;
+  for (let i = start + 1; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") return i + 1;
+  }
+  return -1;
+}
+
+function findMatchingHtmlClose(
+  src: string,
+  tag: string,
+  from: number,
+): number {
+  let depth = 1;
+  let i = from;
+  while (i < src.length) {
+    const lt = src.indexOf("<", i);
+    if (lt < 0) return -1;
+    if (src.startsWith("<!--", lt)) {
+      const commentEnd = src.indexOf("-->", lt + 4);
+      if (commentEnd < 0) return -1;
+      i = commentEnd + 3;
+      continue;
+    }
+    const closeMatch = new RegExp(
+      `^<\\s*(\\/?)\\s*${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[\\s/>])`,
+      "i",
+    ).exec(src.slice(lt));
+    if (!closeMatch) {
+      i = lt + 1;
+      continue;
+    }
+    const end = findHtmlTagEnd(src, lt);
+    if (end < 0) return -1;
+    const closing = closeMatch[1] === "/";
+    const raw = src.slice(lt, end);
+    if (closing) {
+      depth -= 1;
+      if (depth === 0) return end;
+    } else if (!/\/\s*>$/.test(raw) && !VOID_HTML_TAGS.has(tag)) {
+      depth += 1;
+    }
+    i = end;
+  }
+  return -1;
+}
+
+function leadingBlockTagStart(src: string): number {
+  let i = 0;
+  while (i < 3 && (src[i] === " " || src[i] === "\t")) i += 1;
+  return i;
+}
+
+function rawHtmlDisplay(
+  source: string,
+  kind: RawHtmlKind,
+  inline: boolean,
+): string {
+  if (kind === "renderable") return sanitizeRawHtmlFragment(source);
+  if (kind === "fallback") {
+    const escaped = escapeHtmlText(source);
+    return inline
+      ? `<code class="noteva-raw-html-source">${escaped}</code>`
+      : `<pre class="noteva-raw-html-source">${escaped}</pre>`;
+  }
+  return "";
+}
+
+const rawHtmlBlockExtension: TokenizerAndRendererExtension = {
+  name: "rawHtmlBlock",
+  level: "block",
+  tokenizer(src) {
+    const start = leadingBlockTagStart(src);
+    if (src[start] !== "<") return undefined;
+
+    if (src.startsWith("<!--", start)) {
+      const close = src.indexOf("-->", start + 4);
+      if (close < 0) return undefined;
+      const raw = src.slice(0, close + 3);
+      const source = src.slice(start, close + 3);
+      return {
+        type: "rawHtmlBlock",
+        raw,
+        source,
+        kind: "comment",
+      } satisfies RawHtmlToken;
+    }
+
+    const head = /^<\s*([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])/.exec(src.slice(start));
+    if (!head) return undefined;
+    const tag = head[1].toLowerCase();
+    if (SKIP_RAW_HTML_TAGS.has(tag) || INLINE_HTML_TAGS.has(tag)) {
+      return undefined;
+    }
+
+    const tagEnd = findHtmlTagEnd(src, start);
+    if (tagEnd < 0) return undefined;
+    const openRaw = src.slice(start, tagEnd);
+    const selfClosing =
+      /\/\s*>$/.test(openRaw) || VOID_HTML_TAGS.has(tag);
+    if (selfClosing) {
+      return {
+        type: "rawHtmlBlock",
+        raw: src.slice(0, tagEnd),
+        source: openRaw,
+        kind: classifyRawHtml(openRaw),
+      } satisfies RawHtmlToken;
+    }
+
+    const closeEnd = findMatchingHtmlClose(src, tag, tagEnd);
+    if (closeEnd < 0) {
+      // Malformed / unclosed block: preserve the opening tag and let the rest
+      // of the document continue through the normal Markdown parser.
+      return {
+        type: "rawHtmlBlock",
+        raw: src.slice(0, tagEnd),
+        source: openRaw,
+        kind: "fallback",
+      } satisfies RawHtmlToken;
+    }
+
+    const raw = src.slice(0, closeEnd);
+    const source = src.slice(start, closeEnd);
+    return {
+      type: "rawHtmlBlock",
+      raw,
+      source,
+      kind: classifyRawHtml(source),
+    } satisfies RawHtmlToken;
+  },
+  renderer(token) {
+    const rawToken = token as RawHtmlToken;
+    const display = rawHtmlDisplay(rawToken.source, rawToken.kind, false);
+    return `<div data-type="raw-html-block" ${RAW_HTML_SOURCE_ATTR}="${encodeHtmlSource(rawToken.source)}" ${RAW_HTML_KIND_ATTR}="${rawToken.kind}">${display}</div>\n`;
+  },
+};
+
+const rawHtmlInlineExtension: TokenizerAndRendererExtension = {
+  name: "rawHtmlInline",
+  level: "inline",
+  start(src) {
+    const index = src.indexOf("<");
+    return index >= 0 ? index : undefined;
+  },
+  tokenizer(src) {
+    if (!src.startsWith("<")) return undefined;
+
+    if (src.startsWith("<!--")) {
+      const close = src.indexOf("-->", 4);
+      if (close < 0) return undefined;
+      const source = src.slice(0, close + 3);
+      return {
+        type: "rawHtmlInline",
+        raw: source,
+        source,
+        kind: "comment",
+      } satisfies RawHtmlToken;
+    }
+
+    if (/^<\//.test(src)) {
+      const end = findHtmlTagEnd(src, 0);
+      if (end < 0) return undefined;
+      const source = src.slice(0, end);
+      return {
+        type: "rawHtmlInline",
+        raw: source,
+        source,
+        kind: "fallback",
+      } satisfies RawHtmlToken;
+    }
+
+    const head = /^<\s*([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])/.exec(src);
+    if (!head) return undefined;
+    const tag = head[1].toLowerCase();
+    if (SKIP_RAW_HTML_TAGS.has(tag)) return undefined;
+
+    const tagEnd = findHtmlTagEnd(src, 0);
+    if (tagEnd < 0) return undefined;
+    const openRaw = src.slice(0, tagEnd);
+    const selfClosing =
+      /\/\s*>$/.test(openRaw) || VOID_HTML_TAGS.has(tag);
+    if (selfClosing) {
+      return {
+        type: "rawHtmlInline",
+        raw: openRaw,
+        source: openRaw,
+        kind: classifyRawHtml(openRaw),
+      } satisfies RawHtmlToken;
+    }
+
+    const closeEnd = findMatchingHtmlClose(src, tag, tagEnd);
+    if (closeEnd < 0) {
+      return {
+        type: "rawHtmlInline",
+        raw: openRaw,
+        source: openRaw,
+        kind: "fallback",
+      } satisfies RawHtmlToken;
+    }
+
+    const source = src.slice(0, closeEnd);
+    return {
+      type: "rawHtmlInline",
+      raw: source,
+      source,
+      kind: classifyRawHtml(source),
+    } satisfies RawHtmlToken;
+  },
+  renderer(token) {
+    const rawToken = token as RawHtmlToken;
+    const display = rawHtmlDisplay(rawToken.source, rawToken.kind, true);
+    return `<span data-type="raw-html-inline" ${RAW_HTML_SOURCE_ATTR}="${encodeHtmlSource(rawToken.source)}" ${RAW_HTML_KIND_ATTR}="${rawToken.kind}">${display}</span>`;
+  },
+};
+
+function renderHtmlToken(token: Tokens.HTML | Tokens.Tag): string {
+  const raw = token.text ?? token.raw ?? "";
+  const trimmedStart = raw.search(/\S/);
+  if (trimmedStart < 0) return raw;
+  const trimmed = raw.slice(trimmedStart);
+  if (!/^<img(?=[\s/>])/i.test(trimmed)) return raw;
+  const tagEnd = findHtmlTagEnd(trimmed, 0);
+  if (tagEnd < 0) return raw;
+  const tag = trimmed.slice(0, tagEnd);
+  if (tag.includes(`${RAW_HTML_SOURCE_ATTR}=`)) return raw;
+  const trailing = raw.slice(trimmedStart + tagEnd);
+  const withSource = tag.replace(
+    /\s*\/?>$/,
+    (ending) =>
+      ` ${RAW_HTML_SOURCE_ATTR}="${encodeHtmlSource(tag)}"${ending}`,
+  );
+  return raw.slice(0, trimmedStart) + withSource + trailing;
+}
+
 marked.use({
   extensions: [
     highlightExtension,
     mathInlineExtension,
     mathBlockExtension,
     tocExtension,
+    rawHtmlBlockExtension,
+    rawHtmlInlineExtension,
   ],
+  renderer: {
+    html(token) {
+      return renderHtmlToken(token);
+    },
+    br(token) {
+      const style = (token.raw ?? "").startsWith("\\")
+        ? "backslash"
+        : "spaces";
+      return `<br data-hard-break-style="${style}">`;
+    },
+  },
 });
 
 const CALLOUT_MARKER_RE = /^\s*\[!([A-Za-z]+)\]([+-])?/;
@@ -196,7 +539,16 @@ export function markdownToHtml(
 
   const sanitized = DOMPurify.sanitize(rawHtml, {
     USE_PROFILES: { html: true },
-    ADD_TAGS: ["input", "mark"],
+    ADD_TAGS: [
+      "input",
+      "mark",
+      "details",
+      "summary",
+      "kbd",
+      "sub",
+      "sup",
+      "center",
+    ],
     ADD_ATTR: [
       "type",
       "checked",
@@ -204,11 +556,48 @@ export function markdownToHtml(
       "data-type",
       "data-checked",
       "data-align",
+      "data-hard-break-style",
+      RAW_HTML_SOURCE_ATTR,
+      RAW_HTML_KIND_ATTR,
       "align",
       "width",
+      "height",
+      "colspan",
+      "rowspan",
+      "start",
+      "open",
+      "title",
+      "alt",
+      "target",
+      "rel",
     ],
-    FORBID_TAGS: ["script", "iframe", "object", "embed", "style"],
-    FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
+    FORBID_TAGS: [
+      "script",
+      "iframe",
+      "object",
+      "embed",
+      "style",
+      "form",
+      "button",
+      "textarea",
+      "select",
+      "option",
+      "meta",
+      "link",
+      "base",
+      "svg",
+      "math",
+    ],
+    FORBID_ATTR: [
+      "onerror",
+      "onload",
+      "onclick",
+      "onmouseover",
+      "style",
+      "srcdoc",
+      "formaction",
+      "xlink:href",
+    ],
   });
 
   const parser = new DOMParser();
@@ -229,6 +618,13 @@ export function markdownToHtml(
   // Preserve the original relative image path for serialization, and resolve it
   // to a loadable URL (pasted images live beside the document, not in the WebView).
   doc.querySelectorAll("img").forEach((el) => {
+    if (
+      el.closest(
+        '[data-type="raw-html-block"], [data-type="raw-html-inline"]',
+      )
+    ) {
+      return;
+    }
     const src = el.getAttribute("src") ?? "";
     if (!src || /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//")) return;
     el.setAttribute("data-md-src", src);
@@ -241,6 +637,13 @@ export function markdownToHtml(
   // Normalise GFM column alignment (`<th align="center">`) into `data-align`
   // so the TipTap table cell extension can round-trip it back to `:---:`.
   doc.querySelectorAll("th, td").forEach((el) => {
+    if (
+      el.closest(
+        '[data-type="raw-html-block"], [data-type="raw-html-inline"]',
+      )
+    ) {
+      return;
+    }
     const attr = el.getAttribute("align") ?? el.getAttribute("data-align");
     const styleAlign = (el as HTMLElement).style?.textAlign;
     const raw = (attr ?? styleAlign ?? "").trim().toLowerCase();
@@ -253,6 +656,13 @@ export function markdownToHtml(
   // into blockquotes with data attributes, stripping the marker text so the
   // editor shows a clean callout while the serializer restores the marker.
   doc.querySelectorAll("blockquote").forEach((bq) => {
+    if (
+      bq.closest(
+        '[data-type="raw-html-block"], [data-type="raw-html-inline"]',
+      )
+    ) {
+      return;
+    }
     const first = bq.firstElementChild;
     if (!first) return;
     const match = (first.textContent ?? "").match(CALLOUT_MARKER_RE);
@@ -278,6 +688,13 @@ export function markdownToHtml(
 
   // Transform GFM task lists into TipTap TaskList / TaskItem DOM structure.
   doc.querySelectorAll("ul").forEach((ul) => {
+    if (
+      ul.closest(
+        '[data-type="raw-html-block"], [data-type="raw-html-inline"]',
+      )
+    ) {
+      return;
+    }
     const items = Array.from(ul.children).filter((c) => c.tagName === "LI");
     const isTaskList =
       items.length > 0 &&
@@ -312,6 +729,16 @@ function imageMarkdownSrc(attrs: JSONContent["attrs"]): string {
   return String(attrs?.src ?? "");
 }
 
+function rawImageWidth(rawSource: string): string | null {
+  const match = /\bwidth\s*=\s*["']?([^"'\s>]+)/i.exec(rawSource);
+  if (!match) return null;
+  const raw = match[1].trim();
+  const percent = raw.match(/^(\d{1,3})%$/);
+  if (!percent) return raw;
+  const value = Number(percent[1]);
+  return value > 0 && value < 100 ? `${value}%` : null;
+}
+
 /** A width only counts when it is a sane percentage (25% / 50% / 75% / 100%). */
 export function imageWidthAttr(attrs: JSONContent["attrs"]): string | null {
   const raw = String(attrs?.width ?? "").trim();
@@ -326,8 +753,27 @@ export function imageWidthAttr(attrs: JSONContent["attrs"]): string | null {
  * becomes a small HTML image tag so the percentage survives Markdown round
  * trips without inventing syntax.
  */
-function serializeImage(alt: string, attrs: JSONContent["attrs"]): string {
+interface SerializeContext {
+  rawSources: string[];
+}
+
+function protectRawSource(source: string, ctx?: SerializeContext): string {
+  if (!ctx) return source;
+  const index = ctx.rawSources.push(source) - 1;
+  return `\uE000NOTEVA_RAW_${index}\uE001`;
+}
+
+function serializeImage(
+  alt: string,
+  attrs: JSONContent["attrs"],
+  ctx?: SerializeContext,
+): string {
   const width = imageWidthAttr(attrs);
+  const rawSource =
+    typeof attrs?.rawSource === "string" ? attrs.rawSource : "";
+  if (rawSource && (rawImageWidth(rawSource) ?? null) === (width ?? null)) {
+    return protectRawSource(rawSource, ctx);
+  }
   if (!width) {
     return `![${alt}](${imageMarkdownSrc(attrs)})`;
   }
@@ -387,19 +833,27 @@ function serializeMarks(node: JSONContent): string {
   return out;
 }
 
-function serializeInline(nodes?: JSONContent[]): string {
+function serializeInline(
+  nodes?: JSONContent[],
+  ctx?: SerializeContext,
+): string {
   if (!nodes || nodes.length === 0) return "";
   return nodes
     .map((child) => {
       if (child.type === "text") return serializeMarks(child);
-      if (child.type === "hardBreak") return "  \n";
+      if (child.type === "hardBreak") {
+        return child.attrs?.style === "backslash" ? "\\\n" : "  \n";
+      }
+      if (child.type === "rawHtmlInline") {
+        return protectRawSource(String(child.attrs?.source ?? ""), ctx);
+      }
       if (child.type === "image") {
-        return serializeImage(String(child.attrs?.alt ?? ""), child.attrs);
+        return serializeImage(String(child.attrs?.alt ?? ""), child.attrs, ctx);
       }
       if (child.type === "mathInline") {
         return `$${String(child.attrs?.latex ?? "")}$`;
       }
-      return serializeInline(child.content);
+      return serializeInline(child.content, ctx);
     })
     .join("");
 }
@@ -425,14 +879,14 @@ function alignToSeparator(align: ColumnAlign): string {
   return "---";
 }
 
-function serializeTable(node: JSONContent): string {
+function serializeTable(node: JSONContent, ctx?: SerializeContext): string {
   const rows = node.content ?? [];
   if (rows.length === 0) return "";
 
   const matrix: string[][] = rows.map((row) =>
     (row.content ?? []).map((cell) => {
       const text = (cell.content ?? [])
-        .map((c) => serializeInline(c.content))
+        .map((c) => serializeInline(c.content, ctx))
         .join(" ")
         .replace(/\|/g, "\\|")
         .trim();
@@ -466,17 +920,21 @@ function serializeTable(node: JSONContent): string {
   return lines.join("\n");
 }
 
-function serializeBlock(node: JSONContent, listDepth = 0): string {
+function serializeBlock(
+  node: JSONContent,
+  listDepth = 0,
+  ctx?: SerializeContext,
+): string {
   switch (node.type) {
     case "heading": {
       const level = Math.min(Math.max(Number(node.attrs?.level ?? 1), 1), 6);
-      return `${"#".repeat(level)} ${serializeInline(node.content)}`;
+      return `${"#".repeat(level)} ${serializeInline(node.content, ctx)}`;
     }
     case "paragraph": {
-      return serializeInline(node.content);
+      return serializeInline(node.content, ctx);
     }
     case "image": {
-      return serializeImage(String(node.attrs?.alt ?? ""), node.attrs);
+      return serializeImage(String(node.attrs?.alt ?? ""), node.attrs, ctx);
     }
     case "horizontalRule": {
       return "---";
@@ -487,6 +945,9 @@ function serializeBlock(node: JSONContent, listDepth = 0): string {
     }
     case "toc": {
       return "[TOC]";
+    }
+    case "rawHtmlBlock": {
+      return protectRawSource(String(node.attrs?.source ?? ""), ctx);
     }
     case "codeBlock": {
       const lang = String(node.attrs?.language ?? "").trim();
@@ -507,7 +968,7 @@ function serializeBlock(node: JSONContent, listDepth = 0): string {
     }
     case "blockquote": {
       const inner = (node.content ?? [])
-        .map((c) => serializeBlock(c, listDepth))
+        .map((c) => serializeBlock(c, listDepth, ctx))
         .join("\n\n");
       const callout = String(node.attrs?.callout ?? "").trim();
       if (callout) {
@@ -521,13 +982,15 @@ function serializeBlock(node: JSONContent, listDepth = 0): string {
     }
     case "bulletList": {
       return (node.content ?? [])
-        .map((item) => serializeListItem(item, "-", listDepth))
+        .map((item) => serializeListItem(item, "-", listDepth, ctx))
         .join("\n");
     }
     case "orderedList": {
       const start = Number(node.attrs?.start ?? 1);
       return (node.content ?? [])
-        .map((item, idx) => serializeListItem(item, `${start + idx}.`, listDepth))
+        .map((item, idx) =>
+          serializeListItem(item, `${start + idx}.`, listDepth, ctx),
+        )
         .join("\n");
     }
     case "taskList": {
@@ -538,16 +1001,19 @@ function serializeBlock(node: JSONContent, listDepth = 0): string {
             item,
             checked ? "- [x]" : "- [ ]",
             listDepth,
+            ctx,
           );
         })
         .join("\n");
     }
     case "table": {
-      return serializeTable(node);
+      return serializeTable(node, ctx);
     }
     default: {
       if (node.content) {
-        return node.content.map((c) => serializeBlock(c, listDepth)).join("\n\n");
+        return node.content
+          .map((c) => serializeBlock(c, listDepth, ctx))
+          .join("\n\n");
       }
       return "";
     }
@@ -558,6 +1024,7 @@ function serializeListItem(
   item: JSONContent,
   marker: string,
   listDepth: number,
+  ctx?: SerializeContext,
 ): string {
   const indent = "  ".repeat(listDepth);
   // Continuation blocks must start at the item's content column, otherwise
@@ -578,9 +1045,9 @@ function serializeListItem(
     ) {
       // Serialize the nested list relative to zero, then nest it under this
       // item's content column (2 spaces for `-`, 3 for `1.`, 4 for `10.`).
-      lines.push(indentBlock(serializeBlock(child, 0), contentIndent));
+      lines.push(indentBlock(serializeBlock(child, 0, ctx), contentIndent));
     } else {
-      const rendered = serializeBlock(child, listDepth);
+      const rendered = serializeBlock(child, listDepth, ctx);
       if (idx === 0) {
         lines.push(`${indent}${marker} ${rendered}`);
       } else {
@@ -595,6 +1062,14 @@ function serializeListItem(
  * Deterministically serialize a TipTap/ProseMirror JSON document back to CommonMark + GFM Markdown.
  */
 export function tiptapJsonToMarkdown(doc: JSONContent): string {
-  const blocks = (doc.content ?? []).map((node) => serializeBlock(node, 0));
-  return `${blocks.join("\n\n").replace(/\n{3,}/g, "\n\n")}\n`;
+  const ctx: SerializeContext = { rawSources: [] };
+  const blocks = (doc.content ?? []).map((node) =>
+    serializeBlock(node, 0, ctx),
+  );
+  const joined = blocks.join("\n\n").replace(/\n{3,}/g, "\n\n");
+  const restored = joined.replace(
+    /\uE000NOTEVA_RAW_(\d+)\uE001/g,
+    (_, index: string) => ctx.rawSources[Number(index)] ?? "",
+  );
+  return `${restored}\n`;
 }

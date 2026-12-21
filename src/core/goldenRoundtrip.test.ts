@@ -17,10 +17,14 @@ import { MathBlock, MathInline } from "../editors/extensions/MathNode";
 import { TocBlock } from "../editors/extensions/TocBlock";
 import {
   MarkdownImage,
+  NotevaHardBreak,
   NotevaTableCell,
   NotevaTableHeader,
+  RawHtmlBlock,
+  RawHtmlInline,
 } from "../editors/MarkdownEditor";
 import goldenMd from "./fixtures/golden.md?raw";
+import htmlCompatMd from "./fixtures/htmlCompat.md?raw";
 
 // Same content schema as MarkdownEditor, built without a live view so the
 // golden round-trip runs headlessly in jsdom.
@@ -30,8 +34,10 @@ const schema = getSchema([
     blockquote: false,
     codeBlock: false,
     listItem: false,
+    hardBreak: false,
   }),
   NotevaListItem,
+  NotevaHardBreak,
   NotevaCodeBlock.configure({ lowlight: mdLowlight, defaultLanguage: null }),
   CalloutBlockquote,
   TaskList,
@@ -46,6 +52,8 @@ const schema = getSchema([
   MathInline,
   MathBlock,
   TocBlock,
+  RawHtmlBlock,
+  RawHtmlInline,
 ]);
 
 function htmlToJson(html: string) {
@@ -103,6 +111,58 @@ describe("golden full-block round trip", () => {
 
   it("is idempotent when serialized a second time", () => {
     const once = roundTrip(goldenMd);
+    const twice = roundTrip(once);
+    expect(twice).toBe(once);
+  });
+});
+
+describe("raw HTML and hard-break round trip", () => {
+  it("parses raw HTML blocks/inline tags and preserves hard-break styles", () => {
+    const json = htmlToJson(markdownToHtml(htmlCompatMd));
+    const types = new Set<string>();
+    const rawBlocks: string[] = [];
+    const hardBreaks: string[] = [];
+    const walk = (node: {
+      type?: string;
+      attrs?: Record<string, unknown>;
+      content?: unknown[];
+    }) => {
+      if (node.type) types.add(node.type);
+      if (node.type === "rawHtmlBlock") {
+        rawBlocks.push(String(node.attrs?.source ?? ""));
+      }
+      if (node.type === "hardBreak") {
+        hardBreaks.push(String(node.attrs?.style ?? "spaces"));
+      }
+      (node.content ?? []).forEach((child) =>
+        walk(
+          child as {
+            type?: string;
+            attrs?: Record<string, unknown>;
+            content?: unknown[];
+          },
+        ),
+      );
+    };
+    walk(json as { type?: string; attrs?: Record<string, unknown>; content?: unknown[] });
+
+    expect(types.has("rawHtmlBlock")).toBe(true);
+    expect(types.has("rawHtmlInline")).toBe(true);
+    expect(rawBlocks.some((source) => source.includes("<details>"))).toBe(true);
+    expect(rawBlocks.some((source) => source.includes('align="center"'))).toBe(
+      true,
+    );
+    expect(rawBlocks.some((source) => source.startsWith("<!--"))).toBe(true);
+    expect(hardBreaks).toContain("backslash");
+    expect(hardBreaks).toContain("spaces");
+  });
+
+  it("serializes the HTML compatibility fixture byte-for-byte", () => {
+    expect(roundTrip(htmlCompatMd)).toBe(htmlCompatMd);
+  });
+
+  it("is idempotent on the second serialization", () => {
+    const once = roundTrip(htmlCompatMd);
     const twice = roundTrip(once);
     expect(twice).toBe(once);
   });

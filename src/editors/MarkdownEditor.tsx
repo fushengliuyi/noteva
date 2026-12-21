@@ -40,9 +40,11 @@ import type { BlockAnchor, BlockDropLine } from "./markdown/types";
 
 export {
   MarkdownImage,
+  NotevaHardBreak,
   NotevaTableCell,
   NotevaTableHeader,
 } from "./markdown/extensions";
+export { RawHtmlBlock, RawHtmlInline } from "./extensions/RawHtml";
 
 interface MarkdownEditorProps {
   /** Absolute path of the document, used to place pasted images beside it. */
