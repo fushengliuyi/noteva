@@ -184,7 +184,11 @@ export function buildEditorConfig(
           image.setImageViewer({
             src,
             alt: img.getAttribute("alt") ?? "",
+            mdSrc: img.getAttribute("data-md-src"),
             zoom: 1,
+            mode: "fit",
+            naturalWidth: null,
+            naturalHeight: null,
           });
           return true;
         },

@@ -7,6 +7,10 @@ import {
   type SetStateAction,
 } from "react";
 import { NodeSelection } from "@tiptap/pm/state";
+import { pushToast } from "../../core/toastStore";
+import { loadViewerImageBlob } from "../../core/imageClipboard";
+import { withViewerMode, withZoomStep } from "../../core/imageViewer";
+import { ipc } from "../../ipc/bridge";
 import type { EditorInstance } from "./helpers";
 import type { ImageBarState, ImageViewerState } from "./types";
 
@@ -23,6 +27,7 @@ export interface ImageOverlayApi {
 
 export function useImageOverlay(
   editorRef: MutableRefObject<EditorInstance | null>,
+  docPath?: string | null,
 ): ImageOverlayApi {
   /** Selected image: width bar anchored below it, and the full-screen viewer. */
   const [imageBar, setImageBar] = useState<ImageBarState | null>(null);
@@ -65,6 +70,7 @@ export function useImageOverlay(
         width: (node.attrs.width as string | null) ?? null,
         src: String(node.attrs.src ?? ""),
         alt: String(node.attrs.alt ?? ""),
+        mdSrc: (node.attrs.mdSrc as string | null | undefined) ?? null,
       });
     } catch {
       setImageBar(null);
@@ -77,15 +83,7 @@ export function useImageOverlay(
     const el = lightboxRef.current;
     const bump = (delta: number) => {
       setImageViewer((prev) =>
-        prev
-          ? {
-              ...prev,
-              zoom: Math.min(
-                4,
-                Math.max(0.4, Math.round((prev.zoom + delta) * 100) / 100),
-              ),
-            }
-          : prev,
+        prev ? withZoomStep(prev, delta) : prev,
       );
     };
     const onWheel = (e: WheelEvent) => {
@@ -106,10 +104,30 @@ export function useImageOverlay(
         bump(-0.2);
       }
     };
+    const onResize = () => {
+      setImageViewer((prev) => {
+        if (
+          !prev ||
+          prev.mode !== "fit" ||
+          !prev.naturalWidth ||
+          !prev.naturalHeight
+        ) {
+          return prev;
+        }
+        return withViewerMode(
+          prev,
+          "fit",
+          window.innerWidth,
+          window.innerHeight,
+        );
+      });
+    };
     window.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", onResize);
     return () => {
       el?.removeEventListener("wheel", onWheel);
       window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", onResize);
     };
     // Re-attach only when the viewer opens/closes or the image changes; the
     // zoom button handlers already use functional updates.
@@ -130,16 +148,29 @@ export function useImageOverlay(
 
   const copyViewerImage = async () => {
     if (!imageViewer) return;
+    const viewer = imageViewer;
     try {
-      const response = await fetch(imageViewer.src);
-      const blob = await response.blob();
+      const blob = await loadViewerImageBlob(
+        { src: viewer.src, mdSrc: viewer.mdSrc },
+        docPath ?? null,
+        ipc.isDesktopRuntime,
+        (path, relPath) => ipc.readImageDataUrl(path, relPath),
+      );
       const type = blob.type || "image/png";
-      if (typeof ClipboardItem === "undefined") return;
+      if (!type.startsWith("image/")) {
+        throw new Error(`不支持的图片格式：${type}`);
+      }
+      if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
+        throw new Error("当前环境不支持写入图片到剪贴板");
+      }
       await navigator.clipboard.write([new ClipboardItem({ [type]: blob })]);
-    } catch {
-      // Clipboard image writes need a secure context and permission; ignore.
-    } finally {
-      setImageViewer(null);
+      pushToast({ message: "已复制图片", type: "success" });
+      setImageViewer((prev) =>
+        prev && prev.src === viewer.src ? null : prev,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      pushToast({ message: `复制图片失败：${message}`, type: "error" });
     }
   };
 

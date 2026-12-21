@@ -1,4 +1,5 @@
 import type { Heading1 } from "lucide-react";
+import type { ImageViewerMode } from "../../core/imageViewer";
 
 export interface SlashCommandItem {
   id: string;
@@ -57,12 +58,17 @@ export interface ImageBarState {
   width: string | null;
   src: string;
   alt: string;
+  mdSrc: string | null;
 }
 
 export interface ImageViewerState {
   src: string;
   alt: string;
+  mdSrc: string | null;
   zoom: number;
+  mode: ImageViewerMode;
+  naturalWidth: number | null;
+  naturalHeight: number | null;
 }
 
 export interface BubbleState {

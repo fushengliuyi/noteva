@@ -734,20 +734,21 @@
 
 .image-lightbox-stage {
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: flex-start;
+  justify-content: flex-start;
   width: 100%;
   height: 100%;
   overflow: auto;
 }
 
 .image-lightbox-stage img {
+  display: block;
+  flex: none;
+  margin: auto;
   max-width: min(90vw, 1400px);
   max-height: 82vh;
   border-radius: 6px;
   box-shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
-  transform-origin: center center;
-  transition: transform 0.12s ease-out;
   user-select: none;
 }
 
@@ -782,6 +783,11 @@
 
 .image-lightbox-toolbar button:hover {
   background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.image-lightbox-toolbar button.active {
+  background: rgba(255, 255, 255, 0.16);
   color: #ffffff;
 }
 

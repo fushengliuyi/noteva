@@ -1,6 +1,12 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+import {
+  withNaturalSize,
+  withViewerMode,
+  withZoomStep,
+  zoomPercent,
+} from "../../core/imageViewer";
 import type { ImageBarState, ImageViewerState } from "./types";
 
 interface ImageOverlayProps {
@@ -60,7 +66,11 @@ export function ImageOverlay({
                 setImageViewer({
                   src: imageBar.src,
                   alt: imageBar.alt,
+                  mdSrc: imageBar.mdSrc,
                   zoom: 1,
+                  mode: "fit",
+                  naturalWidth: null,
+                  naturalHeight: null,
                 })
               }
             >
@@ -86,7 +96,31 @@ export function ImageOverlay({
                 src={imageViewer.src}
                 alt={imageViewer.alt}
                 draggable={false}
-                style={{ transform: `scale(${imageViewer.zoom})` }}
+                onLoad={(event) => {
+                  const naturalWidth = event.currentTarget.naturalWidth;
+                  const naturalHeight = event.currentTarget.naturalHeight;
+                  setImageViewer((prev) =>
+                    prev
+                      ? withNaturalSize(
+                          prev,
+                          naturalWidth,
+                          naturalHeight,
+                          window.innerWidth,
+                          window.innerHeight,
+                        )
+                      : prev,
+                  );
+                }}
+                style={
+                  imageViewer.naturalWidth && imageViewer.naturalHeight
+                    ? {
+                        width: imageViewer.naturalWidth * imageViewer.zoom,
+                        height: imageViewer.naturalHeight * imageViewer.zoom,
+                        maxWidth: "none",
+                        maxHeight: "none",
+                      }
+                    : undefined
+                }
               />
             </div>
             <div
@@ -98,41 +132,64 @@ export function ImageOverlay({
                 title="缩小（-）"
                 onClick={() =>
                   setImageViewer((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          zoom: Math.max(
-                            0.4,
-                            Math.round((prev.zoom - 0.2) * 100) / 100,
-                          ),
-                        }
-                      : prev,
+                    prev ? withZoomStep(prev, -0.2) : prev,
                   )
                 }
               >
                 −
               </button>
               <span className="image-lightbox-zoom">
-                {Math.round(imageViewer.zoom * 100)}%
+                {zoomPercent(imageViewer.zoom)}%
               </span>
               <button
                 type="button"
                 title="放大（+）"
                 onClick={() =>
                   setImageViewer((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          zoom: Math.min(
-                            4,
-                            Math.round((prev.zoom + 0.2) * 100) / 100,
-                          ),
-                        }
-                      : prev,
+                    prev ? withZoomStep(prev, 0.2) : prev,
                   )
                 }
               >
                 +
+              </button>
+              <span className="image-lightbox-divider" />
+              <button
+                type="button"
+                className={imageViewer.mode === "fit" ? "active" : ""}
+                aria-pressed={imageViewer.mode === "fit"}
+                onClick={() =>
+                  setImageViewer((prev) =>
+                    prev
+                      ? withViewerMode(
+                          prev,
+                          "fit",
+                          window.innerWidth,
+                          window.innerHeight,
+                        )
+                      : prev,
+                  )
+                }
+              >
+                适应窗口
+              </button>
+              <button
+                type="button"
+                className={imageViewer.mode === "actual" ? "active" : ""}
+                aria-pressed={imageViewer.mode === "actual"}
+                onClick={() =>
+                  setImageViewer((prev) =>
+                    prev
+                      ? withViewerMode(
+                          prev,
+                          "actual",
+                          window.innerWidth,
+                          window.innerHeight,
+                        )
+                      : prev,
+                  )
+                }
+              >
+                1:1
               </button>
               <span className="image-lightbox-divider" />
               <button type="button" onClick={() => void copyViewerImage()}>

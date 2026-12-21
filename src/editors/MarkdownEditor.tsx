@@ -241,7 +241,7 @@ export function MarkdownEditor({
   const find = useFindReplace(editorRef, readOnly);
   const slash = useSlashMenuState();
   const wiki = useWikiMenu(editorRef, workspaceNotes, slash.closeSlash);
-  const image = useImageOverlay(editorRef);
+  const image = useImageOverlay(editorRef, docPath);
   const bubble = useSelectionBubble(editorRef);
   useJumpToMatch(editorRef, lastEmittedRef, jumpToLine, find.findUiRef);
 
