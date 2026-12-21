@@ -45,6 +45,42 @@ pub fn search_workspace(root: &Path, query: &str) -> Result<Vec<SearchMatch>, Ap
     Ok(results)
 }
 
+fn collect_matches(
+    results: &mut Vec<SearchMatch>,
+    root: &Path,
+    path: &Path,
+    file_name: &str,
+    file_type: &str,
+    content: &str,
+    needle: &str,
+) {
+    let rel_path = path
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| file_name.to_string());
+    for (idx, line) in content.lines().enumerate() {
+        let lower = line.to_lowercase();
+        if let Some(byte_col) = lower.find(needle) {
+            // `find` returns a UTF-8 byte offset; report a 1-based
+            // character column so CJK lines don't overshoot 3x.
+            let column = lower[..byte_col].chars().count() + 1;
+            let preview: String = line.trim().chars().take(160).collect();
+            results.push(SearchMatch {
+                root_path: String::new(),
+                rel_path: rel_path.clone(),
+                file_name: file_name.to_string(),
+                file_type: file_type.to_string(),
+                line: idx + 1,
+                column,
+                preview,
+            });
+            if results.len() >= MAX_MATCHES {
+                break;
+            }
+        }
+    }
+}
+
 fn walk_and_search(
     root: &Path,
     dir: &Path,
@@ -68,6 +104,29 @@ fn walk_and_search(
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
+        if meta.file_type().is_symlink() {
+            // Never read broken links, escaping links, or directory links /
+            // Junctions. A valid file link inside the root reads its target
+            // but reports matches under the link's own relative path.
+            let Ok(canon_target) = fs::canonicalize(&path) else { continue };
+            if !canon_target.starts_with(root) {
+                continue;
+            }
+            let Ok(target_meta) = fs::metadata(&canon_target) else { continue };
+            if !target_meta.is_file() || target_meta.len() > 5 * 1024 * 1024 {
+                continue;
+            }
+            let Some(file_type) = file_kind(&path) else {
+                continue;
+            };
+            let Ok(content) = read_text_for_search(&canon_target) else {
+                continue;
+            };
+            collect_matches(
+                results, root, &path, &file_name, &file_type, &content, needle,
+            );
+            continue;
+        }
         if meta.is_dir() {
             if stack.should_skip_dir(&path, &file_name) {
                 continue;
@@ -88,31 +147,9 @@ fn walk_and_search(
             let Ok(content) = read_text_for_search(&path) else {
                 continue;
             };
-            let rel_path = path
-                .strip_prefix(root)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| file_name.clone());
-            for (idx, line) in content.lines().enumerate() {
-                let lower = line.to_lowercase();
-                if let Some(byte_col) = lower.find(needle) {
-                    // `find` returns a UTF-8 byte offset; report a 1-based
-                    // character column so CJK lines don't overshoot 3x.
-                    let column = lower[..byte_col].chars().count() + 1;
-                    let preview: String = line.trim().chars().take(160).collect();
-                    results.push(SearchMatch {
-                        root_path: String::new(),
-                        rel_path: rel_path.clone(),
-                        file_name: file_name.clone(),
-                        file_type: file_type.clone(),
-                        line: idx + 1,
-                        column,
-                        preview,
-                    });
-                    if results.len() >= MAX_MATCHES {
-                        break;
-                    }
-                }
-            }
+            collect_matches(
+                results, root, &path, &file_name, &file_type, &content, needle,
+            );
         }
     }
     Ok(())
@@ -122,6 +159,10 @@ fn walk_and_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn remove_link(path: &Path) {
+        let _ = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+    }
 
     #[test]
     fn reports_character_column_for_cjk_lines() {
@@ -203,5 +244,87 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].rel_path, "notes/ok.md");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn skips_directory_links_junctions_and_escaping_content() {
+        let dir = std::env::temp_dir().join(format!("noteva-search-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("noteva-search-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.md"), "needle outside\n").unwrap();
+
+        let outside_link = dir.join("outside-junction");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &outside_link,
+            &outside
+        ));
+        fs::create_dir_all(dir.join("notes")).unwrap();
+        fs::write(dir.join("notes").join("ok.md"), "needle inside\n").unwrap();
+
+        let gone = dir.join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        let dead_link = dir.join("dead-link");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &dead_link,
+            &gone
+        ));
+        fs::remove_dir(&gone).unwrap();
+
+        let matches = search_workspace(&dir, "needle").unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].rel_path, "notes/ok.md");
+
+        remove_link(&dead_link);
+        remove_link(&outside_link);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn follows_only_authorized_file_links_and_skips_broken_or_escaping_links() {
+        let dir = std::env::temp_dir().join(format!("noteva-search-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("noteva-search-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let real = dir.join("real.md");
+        fs::write(&real, "needle real\n").unwrap();
+        let link = dir.join("alias.md");
+        if !crate::allowed::test_support::try_create_file_symlink(&link, &real) {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&outside);
+            return;
+        }
+
+        let outside_file = outside.join("secret.md");
+        fs::write(&outside_file, "needle outside\n").unwrap();
+        let escape_link = dir.join("escape.md");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &escape_link,
+            &outside_file
+        ));
+        let dead_link = dir.join("dead.md");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &dead_link,
+            &dir.join("missing.md")
+        ));
+
+        let matches = search_workspace(&dir, "needle").unwrap();
+        let mut rels: Vec<&str> = matches.iter().map(|m| m.rel_path.as_str()).collect();
+        rels.sort();
+        assert_eq!(rels, vec!["alias.md", "real.md"]);
+        assert!(matches
+            .iter()
+            .all(|m| m.preview.contains("needle real")));
+        assert!(matches
+            .iter()
+            .all(|m| m.file_name == "alias.md" || m.file_name == "real.md"));
+
+        remove_link(&dead_link);
+        remove_link(&escape_link);
+        remove_link(&link);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

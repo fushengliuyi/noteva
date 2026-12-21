@@ -18,6 +18,8 @@ pub enum AppError {
     Db(#[from] rusqlite::Error),
     #[error("Trash error: {0}")]
     Trash(String),
+    #[error("Symlink target does not exist: {0}")]
+    BrokenSymlink(String),
     #[error("Internal state lock poisoned")]
     LockPoisoned,
 }
@@ -46,6 +48,7 @@ impl Serialize for AppError {
             AppError::Io(_) => ("IO_ERROR", None),
             AppError::Db(_) => ("DB_ERROR", None),
             AppError::Trash(_) => ("TRASH_ERROR", None),
+            AppError::BrokenSymlink(_) => ("BROKEN_SYMLINK", None),
             AppError::LockPoisoned => ("LOCK_POISONED", None),
         };
         let payload = SerializedError {
@@ -54,5 +57,22 @@ impl Serialize for AppError {
             disk_sha256,
         };
         payload.serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppError;
+
+    #[test]
+    fn broken_symlink_serializes_with_stable_code() {
+        let value = serde_json::to_value(AppError::BrokenSymlink("C:/vault/dead.md".into()))
+            .expect("serialize broken symlink error");
+        assert_eq!(value["code"], "BROKEN_SYMLINK");
+        assert_eq!(
+            value["message"],
+            "Symlink target does not exist: C:/vault/dead.md"
+        );
+        assert!(value["diskSha256"].is_null());
     }
 }

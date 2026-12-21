@@ -130,15 +130,20 @@ fn find_authorized_vault_config(
             return None;
         }
         let obsidian_dir = dir.join(".obsidian");
-        if obsidian_dir.is_dir() {
-            let app_json = obsidian_dir.join("app.json");
-            if !app_json.is_file() {
-                return None;
+        match fs::symlink_metadata(&obsidian_dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                let app_json = obsidian_dir.join("app.json");
+                if !app_json.is_file() {
+                    return None;
+                }
+                allowed.ensure(&app_json).ok()?;
+                let text = fs::read_to_string(&app_json).ok()?;
+                let setting = parse_attachment_folder_path(&text)?;
+                return Some((dir, setting));
             }
-            allowed.ensure(&app_json).ok()?;
-            let text = fs::read_to_string(&app_json).ok()?;
-            let setting = parse_attachment_folder_path(&text)?;
-            return Some((dir, setting));
+            // A linked `.obsidian` is never followed or bypassed to an outer vault.
+            Ok(_) => return None,
+            Err(_) => {}
         }
         let parent = dir.parent()?;
         if parent == dir {
@@ -373,8 +378,12 @@ fn is_markdown_name(name: &str) -> bool {
 
 fn read_vault_marker(dir: &Path, canon_root: &Path) -> Option<Option<AttachmentFolderSetting>> {
     let obsidian_dir = dir.join(".obsidian");
-    if !obsidian_dir.exists() {
-        return None;
+    // A `.obsidian` symlink/Junction is never followed; only a real directory
+    // inside the scanned root may contribute a vault marker. A linked
+    // `.obsidian` still blocks outer vault configs from leaking into it.
+    let obsidian_meta = fs::symlink_metadata(&obsidian_dir).ok()?;
+    if !obsidian_meta.is_dir() || obsidian_meta.file_type().is_symlink() {
+        return Some(None);
     }
     let setting = (|| {
         let canon_obsidian = fs::canonicalize(&obsidian_dir).ok()?;
@@ -436,6 +445,38 @@ fn walk_for_assets(
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
+        if meta.file_type().is_symlink() {
+            // Skip broken links and links escaping the root without reading
+            // their target. Valid file links inside the root are handled
+            // below; directory links/Junctions are never followed or recursed.
+            let Ok(canon_target) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_target.starts_with(root) {
+                continue;
+            }
+            let Ok(target_meta) = fs::metadata(&canon_target) else {
+                continue;
+            };
+            if !target_meta.is_file() {
+                continue;
+            }
+            let rel_path = path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            if is_markdown_name(&name) {
+                walk.markdowns.push((rel_path, canon_target));
+            } else if image_ext(&name).is_some() {
+                walk.images.push(AssetEntry {
+                    name: name.clone(),
+                    rel_path,
+                    size_bytes: target_meta.len(),
+                    used: false,
+                });
+            }
+            continue;
+        }
         if meta.is_dir() {
             if stack.should_skip_dir(&path, &name) || name == ".obsidian" {
                 continue;
@@ -891,13 +932,7 @@ mod tests {
     use super::*;
 
     fn temp_dir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "noteva-assets-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = std::env::temp_dir().join(format!("noteva-assets-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1410,5 +1445,160 @@ mod tests {
         let rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
         assert_eq!(rels, vec!["assets/only-obsidian-ref.png"]);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn remove_link(path: &Path) {
+        let _ = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+    }
+
+    #[test]
+    fn unused_assets_scan_skips_directory_links_junctions() {
+        let root = temp_dir();
+        let outside = temp_dir();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::create_dir_all(outside.join("assets")).unwrap();
+        fs::write(root.join("assets").join("root-unused.png"), b"x").unwrap();
+        fs::write(root.join("assets").join("unused.png"), b"x").unwrap();
+        fs::write(outside.join("assets").join("secret.png"), b"x").unwrap();
+        // Escaping content would wrongly mark `root-unused.png` as used if traversed.
+        fs::write(
+            outside.join("secret.md"),
+            "![](assets/root-unused.png)\n![](assets/secret.png)\n",
+        )
+        .unwrap();
+
+        let outside_link = root.join("outside-junction");
+        assert!(create_dir_link(&outside_link, &outside));
+        let internal_link = root.join("alias-assets");
+        assert!(create_dir_link(&internal_link, &root.join("assets")));
+
+        let gone = root.join("gone-dir");
+        fs::create_dir_all(&gone).unwrap();
+        let dead_link = root.join("dead-link");
+        assert!(create_dir_link(&dead_link, &gone));
+        fs::remove_dir(&gone).unwrap();
+
+        let unused = find_unused_assets(&root).unwrap();
+        let mut rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
+        rels.sort();
+        assert_eq!(rels, vec!["assets/root-unused.png", "assets/unused.png"]);
+        let configured = configured_attachment_dirs(&root).unwrap();
+        assert!(
+            configured.is_empty(),
+            "directory links must not contribute vault configs: {configured:?}"
+        );
+
+        remove_link(&dead_link);
+        remove_link(&internal_link);
+        remove_link(&outside_link);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn unused_assets_scan_skips_obsidian_directory_links() {
+        let root = temp_dir();
+        let outside = temp_dir();
+        write_vault_config(&outside, r#"{"attachmentFolderPath":"attachments"}"#);
+        let assets = root.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("unused.png"), b"x").unwrap();
+        let obsidian_link = root.join(".obsidian");
+        if !create_dir_link(&obsidian_link, &outside.join(".obsidian")) {
+            eprintln!("skipping .obsidian link test: could not create link");
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&outside);
+            return;
+        }
+
+        let configured = configured_attachment_dirs(&root).unwrap();
+        assert!(
+            configured.is_empty(),
+            "a linked .obsidian directory must be ignored: {configured:?}"
+        );
+        let unused = find_unused_assets(&root).unwrap();
+        let rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["assets/unused.png"]);
+
+        remove_link(&obsidian_link);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn unused_assets_scan_follows_only_authorized_file_links() {
+        let root = temp_dir();
+        let outside = temp_dir();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for name in ["unused.png", "refs-from-link.png", "refs-from-outside.png"] {
+            fs::write(root.join("assets").join(name), b"x").unwrap();
+        }
+
+        // Target lives in an ignored folder; only the symlink's own markdown
+        // reference can mark `refs-from-link.png` as used.
+        let real_md = root.join(".git").join("real.md");
+        fs::write(&real_md, "![](assets/refs-from-link.png)\n").unwrap();
+        let link_md = root.join("alias.md");
+        if !crate::allowed::test_support::try_create_file_symlink(&link_md, &real_md) {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&outside);
+            return;
+        }
+        let outside_md = outside.join("secret.md");
+        fs::write(&outside_md, "![](assets/refs-from-outside.png)\n").unwrap();
+        let escape_md = root.join("escape.md");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &escape_md,
+            &outside_md
+        ));
+        let dead_md = root.join("dead.md");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &dead_md,
+            &root.join("missing.md")
+        ));
+
+        let real_img = root.join(".git").join("real.png");
+        fs::write(&real_img, b"img").unwrap();
+        let linked_img = root.join("assets").join("linked.png");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &linked_img,
+            &real_img
+        ));
+        fs::write(root.join("note.md"), "![](assets/linked.png)\n").unwrap();
+        let outside_img = outside.join("secret.png");
+        fs::write(&outside_img, b"img").unwrap();
+        let escape_img = root.join("assets").join("escape.png");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &escape_img,
+            &outside_img
+        ));
+        let dead_img = root.join("assets").join("dead.png");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &dead_img,
+            &root.join("assets").join("missing.png")
+        ));
+
+        let unused = find_unused_assets(&root).unwrap();
+        let mut rels: Vec<&str> = unused.iter().map(|a| a.rel_path.as_str()).collect();
+        rels.sort();
+        assert_eq!(
+            rels,
+            vec!["assets/refs-from-outside.png", "assets/unused.png"]
+        );
+        let linked = find_unused_assets(&root).unwrap();
+        assert!(!linked.iter().any(|a| a.rel_path.contains("escape.png")));
+        assert!(!linked.iter().any(|a| a.rel_path.contains("dead.png")));
+
+        remove_link(&dead_img);
+        remove_link(&escape_img);
+        remove_link(&linked_img);
+        remove_link(&dead_md);
+        remove_link(&escape_md);
+        remove_link(&link_md);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

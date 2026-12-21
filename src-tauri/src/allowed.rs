@@ -14,6 +14,38 @@ pub struct AllowedPaths {
     files: HashSet<PathBuf>,
 }
 
+/// Result of authorizing a path without dereferencing its final symbolic link.
+///
+/// `link_path` keeps the final component exactly as the user opened it (only
+/// the parent directory is canonicalized), so path-management operations
+/// (rename/move/trash) act on the link itself. Content-level operations act
+/// on `canonical_target`, which is only populated when the link resolves and
+/// stays inside the session allow-list.
+#[derive(Debug, Clone)]
+pub struct LinkCheckedPath {
+    /// Canonical parent + original final component (never dereferences final symlink).
+    pub link_path: PathBuf,
+    /// Canonical target when it exists and is inside the allow-list; `None` for broken symlinks.
+    pub canonical_target: Option<PathBuf>,
+    pub is_symlink: bool,
+    pub is_broken: bool,
+    pub target_is_dir: bool,
+}
+
+/// Pure allow-list decision for a resolved symlink target. The target must
+/// always be inside the allow-list; additionally the link must live in a
+/// granted folder, be explicitly granted itself, or point at an explicitly
+/// granted file. Exposed to tests as the fallback check when the platform
+/// refuses to create a symbolic link (Windows error 1314).
+fn symlink_target_is_allowed(
+    parent_granted: bool,
+    link_granted: bool,
+    target_allowed: bool,
+    target_explicitly_granted: bool,
+) -> bool {
+    target_allowed && (parent_granted || link_granted || target_explicitly_granted)
+}
+
 /// Case- and separator-insensitive key for path comparison.
 ///
 /// Windows `canonicalize` returns verbatim paths (`\\?\F:\...`) while the paths
@@ -367,6 +399,98 @@ impl AllowedPaths {
         Ok(std::fs::canonicalize(&canon).unwrap_or(canon))
     }
 
+    /// Authorize `path` while keeping the final symbolic link itself distinct
+    /// from its target. The parent directory is canonicalized and checked
+    /// against the allow-list, then:
+    ///
+    /// - non-symlink: resolved leniently and required to be in the allow-list;
+    /// - symlink: resolved with `canonicalize`; a target outside the allow-list
+    ///   is always `PathOutsideWorkspace`, a missing target is reported as
+    ///   broken (`canonical_target = None`), and a directory target sets
+    ///   `target_is_dir`. Broken links only pass when their own location is
+    ///   authorized, since there is no target to read.
+    ///
+    /// The returned `link_path` is canonical parent + original file name, so
+    /// path-management commands operate on the link itself.
+    pub fn ensure_no_follow_final(&self, path: &Path) -> Result<LinkCheckedPath, AppError> {
+        let deny = || AppError::PathOutsideWorkspace(path.display().to_string());
+        let parent = path.parent().ok_or_else(deny)?;
+        let file_name = path.file_name().ok_or_else(deny)?;
+        let canon_parent =
+            std::fs::canonicalize(parent).unwrap_or_else(|_| canonicalize_lenient(parent));
+        let link_path = canon_parent.join(file_name);
+
+        let link_meta = std::fs::symlink_metadata(&link_path).ok();
+        let is_symlink = link_meta
+            .as_ref()
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+
+        let parent_granted = self.folder_allows(&canon_parent);
+        let link_granted = self.file_allowed(&link_path);
+
+        if is_symlink {
+            return match std::fs::canonicalize(&link_path) {
+                Ok(target) => {
+                    let target_allowed =
+                        self.file_allowed(&target) || self.folder_allows(&target);
+                    if !symlink_target_is_allowed(
+                        parent_granted,
+                        link_granted,
+                        target_allowed,
+                        self.file_allowed(&target),
+                    ) {
+                        return Err(deny());
+                    }
+                    let target_is_dir = target.is_dir();
+                    Ok(LinkCheckedPath {
+                        link_path,
+                        canonical_target: Some(target),
+                        is_symlink: true,
+                        is_broken: false,
+                        target_is_dir,
+                    })
+                }
+                Err(err) => {
+                    if !(parent_granted || link_granted) {
+                        return Err(deny());
+                    }
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        Ok(LinkCheckedPath {
+                            link_path,
+                            canonical_target: None,
+                            is_symlink: true,
+                            is_broken: true,
+                            target_is_dir: false,
+                        })
+                    } else {
+                        Err(AppError::InvalidPath(format!(
+                            "Cannot resolve symlink: {}",
+                            path.display()
+                        )))
+                    }
+                }
+            };
+        }
+
+        let canonical = canonicalize_lenient(&link_path);
+        let canonical_allowed = self.file_allowed(&canonical) || self.folder_allows(&canonical);
+        let canonical_explicit = self.file_allowed(&canonical);
+        if !(canonical_allowed
+            && (parent_granted || link_granted || canonical_explicit))
+        {
+            return Err(deny());
+        }
+        let target_is_dir = link_meta.map(|meta| meta.is_dir()).unwrap_or(false);
+        Ok(LinkCheckedPath {
+            link_path,
+            canonical_target: Some(canonical),
+            is_symlink: false,
+            is_broken: false,
+            target_is_dir,
+        })
+    }
+
     /// Whether a UNC reference falls under a folder the user already granted
     /// as UNC. Pure string comparison: never canonicalizes or touches the
     /// network while deciding.
@@ -453,7 +577,72 @@ impl AllowedPaths {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::Path;
+
+    /// Create a directory link: a Windows Junction (no privileges needed) or a
+    /// Unix directory symlink.
+    pub(crate) fn try_create_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    /// Create a file symbolic link. On Windows this needs Developer Mode or
+    /// SeCreateSymbolicLinkPrivilege; when the OS returns
+    /// ERROR_PRIVILEGE_NOT_HELD (os error 1314) the helper prints an explicit
+    /// skip note and returns `false` so tests can fall back to pure-logic checks.
+    pub(crate) fn try_create_file_symlink(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_file(target, link) {
+                Ok(()) => true,
+                Err(err) if err.raw_os_error() == Some(1314) => {
+                    eprintln!(
+                        "skipping file symlink assertions: symlink privilege not held (os error 1314) at {}",
+                        link.display()
+                    );
+                    false
+                }
+                Err(err) => panic!("symlink_file failed: {err}"),
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    /// Pure decision-table assertions mirroring the iron rule in
+    /// `ensure_no_follow_final`: a symlink target outside the allow-list is
+    /// always rejected, and a valid target additionally needs the link's own
+    /// location (or exact target) to be authorized.
+    pub(crate) fn assert_symlink_decision_fallback() {
+        assert!(super::symlink_target_is_allowed(true, false, true, false));
+        assert!(super::symlink_target_is_allowed(false, false, true, true));
+        assert!(super::symlink_target_is_allowed(false, true, true, false));
+        assert!(!super::symlink_target_is_allowed(true, false, false, false));
+        assert!(!super::symlink_target_is_allowed(true, true, false, false));
+        assert!(!super::symlink_target_is_allowed(false, false, true, false));
+        assert!(!super::symlink_target_is_allowed(false, true, false, true));
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn temp_dir() -> PathBuf {
@@ -824,7 +1013,7 @@ mod tests {
         }
     }
 
-    fn assert_outside(result: Result<PathBuf, AppError>, label: &str) {
+    fn assert_outside<T: std::fmt::Debug>(result: Result<T, AppError>, label: &str) {
         assert!(
             matches!(result, Err(AppError::PathOutsideWorkspace(_))),
             "{label} should be rejected as outside the workspace, got {result:?}"
@@ -929,5 +1118,219 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_no_follow_final_classifies_regular_files_and_directories() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("sub")).unwrap();
+        write_file(&vault.join("normal.md"));
+        write_file(&vault.join("other.md"));
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+
+        let normal = allowed
+            .ensure_no_follow_final(&vault.join("normal.md"))
+            .unwrap();
+        assert!(!normal.is_symlink);
+        assert!(!normal.is_broken);
+        assert!(!normal.target_is_dir);
+        assert_eq!(
+            normal.canonical_target,
+            Some(fs::canonicalize(vault.join("normal.md")).unwrap())
+        );
+
+        // A not-yet-created file inside the grant is authorized as a new file.
+        let pending = allowed.ensure_no_follow_final(&vault.join("new.md")).unwrap();
+        assert!(!pending.is_symlink);
+        assert!(!pending.is_broken);
+        assert!(!pending.target_is_dir);
+        assert_eq!(
+            pending.canonical_target,
+            Some(fs::canonicalize(&vault).unwrap().join("new.md"))
+        );
+
+        // Real directories are classified with their directory metadata.
+        let dir = allowed.ensure_no_follow_final(&vault.join("sub")).unwrap();
+        assert!(dir.target_is_dir);
+        assert!(!dir.is_symlink);
+
+        // Outside paths and traversal escapes are rejected.
+        let outside = root.join("outside.md");
+        write_file(&outside);
+        assert_outside(
+            allowed.ensure_no_follow_final(&outside),
+            "outside regular file",
+        );
+        assert_outside(
+            allowed.ensure_no_follow_final(&vault.join("..").join("outside.md")),
+            "traversal escape",
+        );
+
+        // A single-file grant works for that exact file only.
+        let mut single = AllowedPaths::default();
+        single.grant(&vault.join("normal.md")).unwrap();
+        assert!(single
+            .ensure_no_follow_final(&vault.join("normal.md"))
+            .is_ok());
+        assert_outside(
+            single.ensure_no_follow_final(&vault.join("other.md")),
+            "single file grant stays exact",
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_no_follow_final_classifies_junction_targets() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let inner = vault.join("inner");
+        let outside = root.join("outside");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        write_file(&outside.join("nested").join("secret.md"));
+        write_file(&vault.join("normal.md"));
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+
+        // Directory link inside the grant pointing inside the grant.
+        let inner_link = vault.join("inner-link");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &inner_link, &inner
+        ));
+        let checked = allowed.ensure_no_follow_final(&inner_link).unwrap();
+        assert!(checked.is_symlink);
+        assert!(!checked.is_broken);
+        assert!(checked.target_is_dir);
+        assert_eq!(checked.link_path, fs::canonicalize(&vault).unwrap().join("inner-link"));
+        assert_eq!(checked.canonical_target, Some(fs::canonicalize(&inner).unwrap()));
+
+        // A link inside the grant pointing outside the allow-list is always denied.
+        let escape_link = vault.join("escape-link");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &escape_link,
+            &outside
+        ));
+        assert_outside(
+            allowed.ensure_no_follow_final(&escape_link),
+            "escaping directory link",
+        );
+        assert_outside(
+            allowed.ensure_no_follow_final(&escape_link.join("secret.md")),
+            "file reached through escaping link",
+        );
+
+        // A dangling link inside the grant is classified as broken, never an escape.
+        let dangling_target = root.join("dangling-target");
+        fs::create_dir_all(&dangling_target).unwrap();
+        let dangling = vault.join("dangling");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &dangling,
+            &dangling_target
+        ));
+        fs::remove_dir(&dangling_target).unwrap();
+        let broken = allowed.ensure_no_follow_final(&dangling).unwrap();
+        assert!(broken.is_symlink);
+        assert!(broken.is_broken);
+        assert!(!broken.target_is_dir);
+        assert_eq!(broken.canonical_target, None);
+
+        // A broken link outside any grant stays rejected.
+        let ungranted = root.join("ungranted");
+        let ungranted_target = root.join("ungranted-target");
+        fs::create_dir_all(&ungranted).unwrap();
+        fs::create_dir_all(&ungranted_target).unwrap();
+        let ungranted_link = ungranted.join("dead");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &ungranted_link,
+            &ungranted_target
+        ));
+        fs::remove_dir(&ungranted_target).unwrap();
+        assert_outside(
+            allowed.ensure_no_follow_final(&ungranted_link),
+            "broken link outside grants",
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_no_follow_final_handles_file_symlinks_or_falls_back() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let real = vault.join("real.md");
+        let link = vault.join("link.md");
+        write_file(&real);
+        write_file(&outside.join("secret.md"));
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+
+        if !crate::allowed::test_support::try_create_file_symlink(&link, &real) {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let checked = allowed.ensure_no_follow_final(&link).unwrap();
+        assert!(checked.is_symlink);
+        assert!(!checked.is_broken);
+        assert!(!checked.target_is_dir);
+        assert_eq!(checked.link_path, fs::canonicalize(&vault).unwrap().join("link.md"));
+        assert_eq!(checked.canonical_target, Some(fs::canonicalize(&real).unwrap()));
+        assert_ne!(checked.link_path, checked.canonical_target.clone().unwrap());
+
+        // A file symlink inside the grant pointing outside is denied by target.
+        let escape_link = vault.join("escape.md");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &escape_link,
+            &outside.join("secret.md")
+        ));
+        assert_outside(
+            allowed.ensure_no_follow_final(&escape_link),
+            "escaping file symlink",
+        );
+
+        // A dangling file symlink inside the grant is broken, not an escape.
+        let dead = vault.join("dead.md");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &dead,
+            &vault.join("missing.md")
+        ));
+        let broken = allowed.ensure_no_follow_final(&dead).unwrap();
+        assert!(broken.is_symlink);
+        assert!(broken.is_broken);
+        assert_eq!(broken.canonical_target, None);
+
+        // Granting the symlink itself stores its canonical target; the link
+        // stays authorized even though its parent folder was never granted.
+        let single_dir = root.join("single");
+        fs::create_dir_all(&single_dir).unwrap();
+        let single_real = single_dir.join("real.md");
+        let single_link = single_dir.join("link.md");
+        write_file(&single_real);
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &single_link,
+            &single_real
+        ));
+        let mut single = AllowedPaths::default();
+        let granted = single.grant(&single_link).unwrap();
+        assert!(same_path(&granted, &single_real));
+        let checked = single.ensure_no_follow_final(&single_link).unwrap();
+        assert!(checked.is_symlink);
+        assert_eq!(checked.canonical_target, Some(fs::canonicalize(&single_real).unwrap()));
+        write_file(&single_dir.join("other.md"));
+        assert_outside(
+            single.ensure_no_follow_final(&single_dir.join("other.md")),
+            "single file grant stays exact",
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

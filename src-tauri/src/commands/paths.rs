@@ -1,10 +1,10 @@
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
-use crate::allowed::AllowedPaths;
+use crate::allowed::{AllowedPaths, LinkCheckedPath};
 use crate::error::AppError;
 use crate::fs::atomic::{
     modified_ms, read_text_document, write_binary_atomic, write_file_atomic, ReadDocumentPayload,
@@ -13,7 +13,7 @@ use crate::fs::atomic::{
 use crate::fs::search::{search_workspace, SearchMatch};
 use crate::fs::tree::{scan_any_tree, FileNode};
 use crate::security::display_root_path;
-use crate::storage::db::RecentFileRecord;
+use crate::storage::db::{AppDb, RecentFileRecord};
 use crate::AppState;
 
 use super::run_blocking;
@@ -102,6 +102,120 @@ fn allow_asset_dir(app: &AppHandle, file: &Path) {
     }
 }
 
+/// Turn an authorized link into the concrete file content operations act on.
+/// Broken links report `BROKEN_SYMLINK` and directory targets are refused, so
+/// neither can turn into a plain-file write for a dangling link.
+fn resolve_link_target(checked: &LinkCheckedPath, original: &str) -> Result<PathBuf, AppError> {
+    if checked.is_broken {
+        return Err(AppError::BrokenSymlink(display_root_path(
+            &checked.link_path,
+        )));
+    }
+    if checked.target_is_dir {
+        return Err(AppError::InvalidPath(format!("Not a file: {original}")));
+    }
+    checked
+        .canonical_target
+        .clone()
+        .ok_or_else(|| AppError::BrokenSymlink(display_root_path(&checked.link_path)))
+}
+
+fn resolve_document_entry(
+    allowed: &AllowedPaths,
+    path: &str,
+) -> Result<(LinkCheckedPath, PathBuf), AppError> {
+    let checked = allowed.ensure_no_follow_final(Path::new(path))?;
+    let target = resolve_link_target(&checked, path)?;
+    Ok((checked, target))
+}
+
+/// Remove a symlink itself: `remove_file` covers file symlinks and POSIX
+/// links, `remove_dir` covers Windows Junctions. Never dereferences the link.
+fn remove_link_entry(link_path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(link_path) {
+        Ok(()) => Ok(()),
+        Err(file_err) => std::fs::remove_dir(link_path).map_err(|_| file_err),
+    }
+}
+
+#[cfg(windows)]
+fn create_file_link(link: &Path, target: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[cfg(unix)]
+fn create_file_link(link: &Path, target: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+fn record_document_saved(db: &AppDb, link_path: &Path) {
+    let display = display_root_path(link_path);
+    let name = link_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let _ = db.clear_path_crash_draft(&display);
+    let _ = db.record_recent_file(&display, name);
+}
+
+fn migrate_document_path(db: &AppDb, old_link_path: &Path, new_link_path: &Path) {
+    let old_display = display_root_path(old_link_path);
+    let new_display = display_root_path(new_link_path);
+    let name = new_link_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let _ = db.remove_recent_file(&old_display);
+    let _ = db.record_recent_file(&new_display, name);
+    let _ = db.rename_pinned_under(&old_display, &new_display);
+}
+
+fn remove_document_records(db: &AppDb, link_path: &Path) {
+    let display = display_root_path(link_path);
+    let _ = db.remove_recent_file(&display);
+    let _ = db.remove_pinned_under(&display);
+}
+
+fn empty_fingerprint() -> DiskFingerprint {
+    DiskFingerprint {
+        exists: false,
+        modified_ms: 0,
+        size_bytes: 0,
+    }
+}
+
+/// Resolve which concrete path the fingerprint reads: `None` for a broken
+/// link (reported as missing), the canonical target otherwise.
+fn fingerprint_target_path(
+    checked: &LinkCheckedPath,
+    original: &str,
+) -> Result<Option<PathBuf>, AppError> {
+    if checked.is_broken {
+        return Ok(None);
+    }
+    if checked.target_is_dir {
+        return Err(AppError::InvalidPath(format!("Not a file: {original}")));
+    }
+    Ok(Some(
+        checked
+            .canonical_target
+            .clone()
+            .unwrap_or_else(|| checked.link_path.clone()),
+    ))
+}
+
+fn disk_fingerprint_for_target(target: &Path) -> Result<DiskFingerprint, AppError> {
+    match std::fs::metadata(target) {
+        Ok(metadata) => Ok(DiskFingerprint {
+            exists: true,
+            modified_ms: modified_ms(&metadata),
+            size_bytes: metadata.len(),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(empty_fingerprint()),
+        Err(err) => Err(AppError::Io(err)),
+    }
+}
+
 /// Cheap on-disk fingerprint for external-change detection. No file contents
 /// cross the IPC boundary; the frontend compares this against what it last
 /// read or wrote. A missing file reports `exists: false` so a tab whose file
@@ -121,22 +235,13 @@ pub async fn path_disk_fingerprint(
 ) -> Result<DiskFingerprint, AppError> {
     let target = {
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.ensure(Path::new(&path))?
+        let checked = allowed.ensure_no_follow_final(Path::new(&path))?;
+        match fingerprint_target_path(&checked, &path)? {
+            Some(target) => target,
+            None => return Ok(empty_fingerprint()),
+        }
     };
-    run_blocking(move || match std::fs::metadata(&target) {
-        Ok(metadata) => Ok(DiskFingerprint {
-            exists: true,
-            modified_ms: modified_ms(&metadata),
-            size_bytes: metadata.len(),
-        }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(DiskFingerprint {
-            exists: false,
-            modified_ms: 0,
-            size_bytes: 0,
-        }),
-        Err(err) => Err(AppError::Io(err)),
-    })
-    .await
+    run_blocking(move || disk_fingerprint_for_target(&target)).await
 }
 
 /// Files/folders passed on the command line at launch ("Open with Noteva").
@@ -158,11 +263,12 @@ pub async fn read_path_document(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<ReadDocumentPayload, AppError> {
-    let target = {
+    let (checked, target) = {
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.ensure(Path::new(&path))?
+        resolve_document_entry(&allowed, &path)?
     };
-    allow_asset_dir(&app, &target);
+    // The document's own folder is the link's folder, not the target's.
+    allow_asset_dir(&app, &checked.link_path);
     run_blocking(move || read_text_document(&target)).await
 }
 
@@ -176,9 +282,9 @@ pub async fn write_path_document(
     expected_disk_sha256: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<WriteDocumentPayload, AppError> {
-    let target = {
+    let (checked, target) = {
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        allowed.ensure(Path::new(&path))?
+        resolve_document_entry(&allowed, &path)?
     };
 
     // Saving into a folder the user opened is fine; brand-new files get their
@@ -192,13 +298,8 @@ pub async fn write_path_document(
         }
     }
 
-    let display = display_root_path(&target);
-    let name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    let target_for_write = target.clone();
+    let link_path = checked.link_path;
+    let target_for_write = target;
     let result = run_blocking(move || {
         write_file_atomic(
             &target_for_write,
@@ -210,10 +311,9 @@ pub async fn write_path_document(
     })
     .await?;
 
-    allow_asset_dir(&app, &target);
+    allow_asset_dir(&app, &link_path);
     if let Ok(db) = state.db.lock() {
-        let _ = db.clear_path_crash_draft(&display);
-        let _ = db.record_recent_file(&display, &name);
+        record_document_saved(&db, &link_path);
     }
     Ok(result)
 }
@@ -322,13 +422,24 @@ pub async fn set_file_pinned(
         let state = app.state::<AppState>();
         let target = {
             let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-            allowed.ensure(Path::new(&path))?
+            allowed.ensure_no_follow_final(Path::new(&path))?
         };
-        let display = display_root_path(&target);
+        let display = display_root_path(&target.link_path);
         let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
         db.set_file_pinned(&display, pinned)
     })
     .await
+}
+
+/// Crash drafts share the same normalized `link_path` key as recents, pins and
+/// `record_document_saved` clearing, so casing / `\\?\` variants can never
+/// leave a stale draft behind.
+fn normalized_document_key(
+    allowed: &AllowedPaths,
+    path: &str,
+) -> Result<String, AppError> {
+    let checked = allowed.ensure_no_follow_final(Path::new(path))?;
+    Ok(display_root_path(&checked.link_path))
 }
 
 #[tauri::command]
@@ -340,8 +451,12 @@ pub async fn write_path_crash_draft(
 ) -> Result<(), AppError> {
     run_blocking(move || {
         let state = app.state::<AppState>();
+        let key = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            normalized_document_key(&allowed, &path)?
+        };
         let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-        db.write_path_crash_draft(&path, &content, &base_disk_sha256)
+        db.write_path_crash_draft(&key, &content, &base_disk_sha256)
     })
     .await
 }
@@ -365,8 +480,12 @@ pub async fn clear_path_crash_draft(
 ) -> Result<(), AppError> {
     run_blocking(move || {
         let state = app.state::<AppState>();
+        let key = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            normalized_document_key(&allowed, &path)?
+        };
         let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
-        db.clear_path_crash_draft(&path)
+        db.clear_path_crash_draft(&key)
     })
     .await
 }
@@ -610,6 +729,52 @@ pub async fn read_note_summary(
     .await
 }
 
+/// Rename an entry in place. For a symlink only the link name changes; the
+/// target's path and bytes are untouched. The allow-list entry, recents, and
+/// pins migrate the link path, never the resolved target.
+fn rename_entry(
+    allowed: &mut AllowedPaths,
+    old_path: &str,
+    new_path: &str,
+) -> Result<(PathBuf, PathBuf), AppError> {
+    let checked = allowed.ensure_no_follow_final(Path::new(old_path))?;
+    if checked.is_symlink && checked.target_is_dir {
+        return Err(AppError::InvalidPath(format!("Not a file: {old_path}")));
+    }
+    let new = Path::new(new_path);
+    let src_parent = checked
+        .link_path
+        .parent()
+        .ok_or_else(|| AppError::InvalidPath(old_path.to_string()))?;
+    let new_parent = new
+        .parent()
+        .ok_or_else(|| AppError::InvalidPath(new_path.to_string()))?;
+    let same_parent = match (
+        std::fs::canonicalize(src_parent),
+        std::fs::canonicalize(new_parent),
+    ) {
+        (Ok(left), Ok(right)) => crate::allowed::same_path(&left, &right),
+        _ => false,
+    };
+    if !same_parent {
+        return Err(AppError::PathOutsideWorkspace(new_path.to_string()));
+    }
+    let file_name = new
+        .file_name()
+        .ok_or_else(|| AppError::InvalidPath(new_path.to_string()))?;
+    let dst = src_parent.join(file_name);
+    // `symlink_metadata` catches existing dangling links too, where `exists()` is false.
+    if std::fs::symlink_metadata(&dst).is_ok() {
+        return Err(AppError::InvalidPath(format!(
+            "Target already exists: {new_path}"
+        )));
+    }
+    std::fs::rename(&checked.link_path, &dst)?;
+    allowed.revoke(&checked.link_path);
+    let _ = allowed.grant(&dst);
+    Ok((checked.link_path, dst))
+}
+
 #[tauri::command]
 pub async fn rename_path(
     app: AppHandle,
@@ -618,78 +783,184 @@ pub async fn rename_path(
 ) -> Result<String, AppError> {
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let src = {
-            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-            allowed.ensure(Path::new(&old_path))?
+        let (src, dst) = {
+            let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            rename_entry(&mut allowed, &old_path, &new_path)?
         };
-        // The destination does not exist yet and, for a file opened on its own,
-        // its parent folder was never granted (only the file itself was).
-        // Renames in the UI are always in-place, so require the source's own
-        // directory and grant the new path below once it exists. This also
-        // stops a rename from becoming a way to move a trusted file outside
-        // its directory.
-        let new = Path::new(&new_path);
-        let src_parent = src
-            .parent()
-            .ok_or_else(|| AppError::InvalidPath(old_path.clone()))?;
-        let new_parent = new
-            .parent()
-            .ok_or_else(|| AppError::InvalidPath(new_path.clone()))?;
-        let same_parent = match (
-            std::fs::canonicalize(src_parent),
-            std::fs::canonicalize(new_parent),
-        ) {
-            (Ok(left), Ok(right)) => left == right,
-            _ => false,
-        };
-        if !same_parent {
-            return Err(AppError::PathOutsideWorkspace(new_path.clone()));
-        }
-        let file_name = new
-            .file_name()
-            .ok_or_else(|| AppError::InvalidPath(new_path.clone()))?;
-        let dst = src_parent.join(file_name);
-        if dst.exists() {
-            return Err(AppError::InvalidPath(format!(
-                "Target already exists: {}",
-                new_path
-            )));
-        }
-        std::fs::rename(&src, &dst)?;
-        if let Ok(mut allowed) = state.allowed.lock() {
-            allowed.revoke(&src);
-            let _ = allowed.grant(&dst);
-        }
-        let old_display = crate::security::display_root_path(&src);
-        let display = crate::security::display_root_path(&dst);
+        let display = display_root_path(&dst);
         if let Ok(db) = state.db.lock() {
-            let name = dst
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let _ = db.remove_recent_file(&old_display);
-            let _ = db.record_recent_file(&display, &name);
-            let _ = db.rename_pinned_under(&old_display, &display);
+            migrate_document_path(&db, &src, &dst);
         }
         Ok(display)
     })
     .await
 }
 
+/// Move a symlink to `target` without touching its resolved target. Absolute
+/// links (including dangling ones) can simply be renamed. A relative link is
+/// recreated at the destination pointing at its canonical target, because
+/// moving it verbatim to another directory would change what it points to.
+/// The new link is created before the old one is removed, so a platform
+/// without symlink permission leaves the original link untouched.
+fn move_symlink_entry(
+    checked: &LinkCheckedPath,
+    target: &Path,
+    source_path: &str,
+) -> Result<(), AppError> {
+    let raw_link = std::fs::read_link(&checked.link_path)?;
+    if raw_link.is_absolute() {
+        return std::fs::rename(&checked.link_path, target).map_err(AppError::Io);
+    }
+    let Some(resolved) = checked.canonical_target.clone() else {
+        return Err(AppError::InvalidPath(format!(
+            "Cannot move a dangling relative symlink: {source_path}"
+        )));
+    };
+    create_file_link(target, &resolved).map_err(|err| {
+        AppError::InvalidPath(format!(
+            "Cannot recreate symlink at destination: {err}"
+        ))
+    })?;
+    if let Err(err) = remove_link_entry(&checked.link_path) {
+        let _ = remove_link_entry(target);
+        return Err(AppError::Io(err));
+    }
+    Ok(())
+}
+
+/// Move one file (or file symlink) into another authorized folder. For a
+/// symlink only `link_path` moves; the target stays where it is. Returns the
+/// old and new link paths for recent/pin migration.
+fn move_entry_core(
+    allowed: &mut AllowedPaths,
+    source_path: &str,
+    dest_dir: &str,
+) -> Result<(PathBuf, PathBuf), AppError> {
+    let checked = allowed.ensure_no_follow_final(Path::new(source_path))?;
+    let dest = allowed.ensure(Path::new(dest_dir))?;
+    if std::fs::symlink_metadata(&checked.link_path).is_err() {
+        return Err(AppError::InvalidPath(format!(
+            "Source does not exist: {source_path}"
+        )));
+    }
+    if checked.target_is_dir {
+        return Err(AppError::InvalidPath(format!(
+            "Only files can be moved: {source_path}"
+        )));
+    }
+    if !dest.is_dir() {
+        return Err(AppError::InvalidPath(format!(
+            "Not a folder: {dest_dir}"
+        )));
+    }
+    let file_name = checked
+        .link_path
+        .file_name()
+        .ok_or_else(|| AppError::InvalidPath(source_path.to_string()))?
+        .to_os_string();
+    let src_parent = checked
+        .link_path
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok());
+    let dest_canon = std::fs::canonicalize(&dest)?;
+    if let Some(parent) = &src_parent {
+        if crate::allowed::same_path(parent, &dest_canon) {
+            return Err(AppError::InvalidPath(
+                "Source is already in the target folder".to_string(),
+            ));
+        }
+    }
+    let target = dest_canon.join(&file_name);
+    // `symlink_metadata` catches an existing dangling link at the destination.
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(AppError::InvalidPath(format!(
+            "Target already exists: {}",
+            target.display()
+        )));
+    }
+    if checked.is_symlink {
+        move_symlink_entry(&checked, &target, source_path)?;
+    } else {
+        let real_target = checked
+            .canonical_target
+            .clone()
+            .unwrap_or_else(|| checked.link_path.clone());
+        std::fs::rename(&real_target, &target)?;
+    }
+    allowed.revoke(&checked.link_path);
+    let _ = allowed.grant(&target);
+    Ok((checked.link_path, target))
+}
+
+/// Trash one validated filesystem entry. Symlinks are trashed as the link
+/// itself; if the platform trash operation fails or leaves the link behind,
+/// only the link is removed, never its target.
+fn trash_validated_entry(entry_path: &Path, is_symlink: bool) -> Result<(), AppError> {
+    if is_symlink {
+        let trashed_link = match trash::delete(entry_path) {
+            Ok(()) => std::fs::symlink_metadata(entry_path).is_err(),
+            Err(_) => false,
+        };
+        if trashed_link {
+            return Ok(());
+        }
+        return remove_link_entry(entry_path).map_err(|e| AppError::Trash(e.to_string()));
+    }
+    trash::delete(entry_path).map_err(|e| AppError::Trash(e.to_string()))
+}
+
+/// Trash an entry while acting on the link itself for symlinks. Directory
+/// links/Junctions are rejected before anything touches the disk; real
+/// directories keep their previous trash behavior.
+fn trash_entry_core(allowed: &AllowedPaths, path: &str) -> Result<PathBuf, AppError> {
+    let checked = allowed.ensure_no_follow_final(Path::new(path))?;
+    if checked.is_symlink && checked.target_is_dir {
+        return Err(AppError::InvalidPath(format!(
+            "Only files can be trashed: {path}"
+        )));
+    }
+    trash_validated_entry(&checked.link_path, checked.is_symlink)?;
+    Ok(checked.link_path)
+}
+
+/// Map a validated relative asset path back to the directory entry the user
+/// sees, so a symlink asset is trashed as the link itself and never its
+/// target. Falls back to the resolved path when there is no matching link.
+fn asset_link_path(root: &Path, rel: &str, resolved: &Path) -> PathBuf {
+    let normalized = rel.trim().replace('\\', "/");
+    let mut candidate = root.to_path_buf();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if !candidate.pop() || !candidate.starts_with(root) {
+                    return resolved.to_path_buf();
+                }
+            }
+            name => candidate.push(name),
+        }
+    }
+    if candidate.starts_with(root) {
+        let is_link = std::fs::symlink_metadata(&candidate)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_link && std::fs::canonicalize(&candidate).ok().as_deref() == Some(resolved) {
+            return candidate;
+        }
+    }
+    resolved.to_path_buf()
+}
+
 #[tauri::command]
 pub async fn trash_path(app: AppHandle, path: String) -> Result<(), AppError> {
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let target = {
+        let link_path = {
             let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-            allowed.ensure(Path::new(&path))?
+            trash_entry_core(&allowed, &path)?
         };
-        trash::delete(&target).map_err(|e| AppError::Trash(e.to_string()))?;
         if let Ok(db) = state.db.lock() {
-            let display = crate::security::display_root_path(&target);
-            let _ = db.remove_recent_file(&display);
-            let _ = db.remove_pinned_under(&display);
+            remove_document_records(&db, &link_path);
         }
         Ok(())
     })
@@ -708,66 +979,13 @@ pub async fn move_path_entry(
 ) -> Result<String, AppError> {
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let (src, dest) = {
-            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-            (
-                allowed.ensure(Path::new(&source_path))?,
-                allowed.ensure(Path::new(&dest_dir))?,
-            )
+        let (src, target) = {
+            let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            move_entry_core(&mut allowed, &source_path, &dest_dir)?
         };
-        if !src.exists() {
-            return Err(AppError::InvalidPath(format!(
-                "Source does not exist: {source_path}"
-            )));
-        }
-        if !src.is_file() {
-            return Err(AppError::InvalidPath(format!(
-                "Only files can be moved: {source_path}"
-            )));
-        }
-        if !dest.is_dir() {
-            return Err(AppError::InvalidPath(format!(
-                "Not a folder: {dest_dir}"
-            )));
-        }
-        let file_name = src
-            .file_name()
-            .ok_or_else(|| AppError::InvalidPath(source_path.clone()))?
-            .to_os_string();
-        let src_parent = src
-            .parent()
-            .and_then(|parent| std::fs::canonicalize(parent).ok());
-        let dest_canon = std::fs::canonicalize(&dest)?;
-        if let Some(parent) = &src_parent {
-            if crate::allowed::same_path(parent, &dest_canon) {
-                return Err(AppError::InvalidPath(
-                    "Source is already in the target folder".to_string(),
-                ));
-            }
-        }
-        let target = dest_canon.join(&file_name);
-        if target.exists() {
-            return Err(AppError::InvalidPath(format!(
-                "Target already exists: {}",
-                target.display()
-            )));
-        }
-        std::fs::rename(&src, &target)?;
-        if let Ok(mut allowed) = state.allowed.lock() {
-            allowed.revoke(&src);
-            let _ = allowed.grant(&target);
-        }
-        let display_src = display_root_path(&src);
         let display = display_root_path(&target);
-        let name = target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
         if let Ok(db) = state.db.lock() {
-            let _ = db.remove_recent_file(&display_src);
-            let _ = db.record_recent_file(&display, &name);
-            let _ = db.rename_pinned_under(&display_src, &display);
+            migrate_document_path(&db, &src, &target);
         }
         Ok(display)
     })
@@ -812,11 +1030,12 @@ pub async fn trash_unused_assets(
         if !viewed.insert(key) {
             continue;
         }
-        let target = crate::allowed::resolve_existing_within(&root, &rel)?;
-        if !target.is_file() {
+        let resolved = crate::allowed::resolve_existing_within(&root, &rel)?;
+        if !resolved.is_file() {
             return Err(AppError::InvalidPath(format!("Not a file: {rel}")));
         }
-        let name = target
+        let entry_path = asset_link_path(&root, &rel, &resolved);
+        let name = entry_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
@@ -825,7 +1044,7 @@ pub async fn trash_unused_assets(
                 "Not a supported image: {rel}"
             )));
         }
-        let relative = target
+        let relative = entry_path
             .strip_prefix(&root)
             .map_err(|_| AppError::PathOutsideWorkspace(rel.clone()))?;
         let relative_str = relative.to_string_lossy().replace('\\', "/");
@@ -834,7 +1053,7 @@ pub async fn trash_unused_assets(
                 "Not inside an assets or attachment folder: {rel}"
             )));
         }
-        targets.push((rel, target));
+        targets.push((rel, entry_path));
     }
     let displays: Vec<(String, String)> = targets
         .iter()
@@ -843,7 +1062,10 @@ pub async fn trash_unused_assets(
     let trashed = run_blocking(move || -> Result<Vec<String>, AppError> {
         let mut done = Vec::new();
         for (rel, target) in targets {
-            trash::delete(&target).map_err(|e| AppError::Trash(e.to_string()))?;
+            let is_link = std::fs::symlink_metadata(&target)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false);
+            trash_validated_entry(&target, is_link)?;
             done.push(rel);
         }
         Ok(done)
@@ -862,18 +1084,39 @@ pub async fn trash_unused_assets(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     use super::{
-        authorized_note_summary, read_note_summary_file, summarize_note_prefix,
-        validate_entry_name,
+        asset_link_path, authorized_note_summary, disk_fingerprint_for_target, empty_fingerprint,
+        fingerprint_target_path, migrate_document_path, move_entry_core, normalized_document_key,
+        read_note_summary_file, record_document_saved, remove_document_records, remove_link_entry,
+        rename_entry,
+        resolve_document_entry, summarize_note_prefix, trash_entry_core, validate_entry_name,
     };
     use crate::allowed::AllowedPaths;
+    use crate::error::AppError;
+    use crate::fs::atomic::{read_text_document, write_file_atomic};
+    use crate::security::display_root_path;
+    use crate::storage::db::AppDb;
 
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("noteva-summary-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn temp_db(root: &Path) -> AppDb {
+        let dir = root.join("appdata");
+        std::fs::create_dir_all(&dir).unwrap();
+        AppDb::open(&dir).unwrap()
+    }
+
+    fn assert_outside<T: std::fmt::Debug>(result: Result<T, AppError>, label: &str) {
+        assert!(
+            matches!(result, Err(AppError::PathOutsideWorkspace(_))),
+            "{label}: expected PathOutsideWorkspace, got {result:?}"
+        );
     }
 
     #[test]
@@ -1020,5 +1263,475 @@ mod tests {
         assert!(!summary.contains("after cap"));
         assert!(summary.starts_with("line 1\nline 2"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn file_symlink_content_ops_write_target_and_records_use_link_path() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let real = vault.join("real.md");
+        fs::write(&real, "# 原文\n").unwrap();
+        let link = vault.join("link.md");
+        if !crate::allowed::test_support::try_create_file_symlink(&link, &real) {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+
+        let link_str = link.to_str().unwrap();
+        let (checked, target) = resolve_document_entry(&allowed, link_str).unwrap();
+        let canon_vault = fs::canonicalize(&vault).unwrap();
+        let canon_real = fs::canonicalize(&real).unwrap();
+        assert!(checked.is_symlink);
+        assert!(!checked.is_broken);
+        assert!(!checked.target_is_dir);
+        assert_eq!(checked.link_path, canon_vault.join("link.md"));
+        assert_eq!(target, canon_real);
+
+        assert_eq!(read_text_document(&target).unwrap().content, "# 原文\n");
+        write_file_atomic(&target, "更新后的内容\n", "lf", "utf-8", None).unwrap();
+        assert_eq!(fs::read_to_string(&real).unwrap(), "更新后的内容\n");
+        assert_eq!(fs::read_to_string(&link).unwrap(), "更新后的内容\n");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::canonicalize(&link).unwrap(), canon_real);
+
+        // Fingerprint reads the canonical target after the save.
+        let again = allowed.ensure_no_follow_final(&link).unwrap();
+        let fp_target = fingerprint_target_path(&again, link_str).unwrap().unwrap();
+        assert_eq!(fp_target, canon_real);
+        let fp = disk_fingerprint_for_target(&fp_target).unwrap();
+        assert!(fp.exists);
+        assert_eq!(fp.size_bytes, "更新后的内容\n".len() as u64);
+
+        // Crash drafts / recents / pins are keyed by the link path.
+        let link_display = display_root_path(&checked.link_path);
+        let real_display = display_root_path(&canon_real);
+        assert_ne!(link_display, real_display);
+        let draft_key = normalized_document_key(&allowed, link_str).unwrap();
+        assert_eq!(draft_key, link_display);
+        assert_ne!(draft_key, real_display);
+        let db = temp_db(&root);
+        db.write_path_crash_draft(&draft_key, "draft", "base")
+            .unwrap();
+        assert_eq!(db.list_path_crash_drafts().unwrap().len(), 1);
+        // The normalized key matches the one `record_document_saved` clears.
+        let saved_key = normalized_document_key(&allowed, link_str).unwrap();
+        assert_eq!(saved_key, link_display);
+        let pin = allowed.ensure_no_follow_final(Path::new(link_str)).unwrap();
+        db.set_file_pinned(&display_root_path(&pin.link_path), true)
+            .unwrap();
+        record_document_saved(&db, &checked.link_path);
+        assert!(db.list_path_crash_drafts().unwrap().is_empty());
+        let recent = db.list_recent_files().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].path, link_display);
+        assert_eq!(recent[0].file_name, "link.md");
+        let pinned = db.list_pinned_files().unwrap();
+        assert_eq!(pinned, vec![link_display.clone()]);
+        assert!(recent.iter().all(|r| r.path != real_display));
+        assert!(pinned.iter().all(|p| p != &real_display));
+        drop(db);
+
+        remove_link_entry(&link).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn broken_and_directory_links_are_rejected_by_content_and_path_ops() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let sub = vault.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+
+        let dead = vault.join("dead.md");
+        if crate::allowed::test_support::try_create_file_symlink(&dead, &vault.join("missing.md"))
+        {
+            let dead_str = dead.to_str().unwrap();
+            let err = resolve_document_entry(&allowed, dead_str).unwrap_err();
+            assert!(matches!(err, AppError::BrokenSymlink(_)), "{err:?}");
+            let checked = allowed.ensure_no_follow_final(&dead).unwrap();
+            assert!(checked.is_symlink);
+            assert!(checked.is_broken);
+            assert!(!checked.target_is_dir);
+            assert!(fingerprint_target_path(&checked, dead_str)
+                .unwrap()
+                .is_none());
+            assert!(!vault.join("missing.md").exists());
+            assert!(fs::symlink_metadata(&dead).unwrap().file_type().is_symlink());
+            remove_link_entry(&dead).unwrap();
+        } else {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+        }
+
+        // Directory link / Junction: refused as a non-file and left untouched.
+        let dir_link = vault.join("dir-link");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &dir_link, &sub
+        ));
+        let dir_str = dir_link.to_str().unwrap();
+        let checked = allowed.ensure_no_follow_final(&dir_link).unwrap();
+        assert!(checked.is_symlink);
+        assert!(checked.target_is_dir);
+        assert!(matches!(
+            resolve_document_entry(&allowed, dir_str),
+            Err(AppError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            fingerprint_target_path(&checked, dir_str),
+            Err(AppError::InvalidPath(_))
+        ));
+        let renamed = vault.join("dir-renamed");
+        assert!(matches!(
+            rename_entry(&mut allowed, dir_str, renamed.to_str().unwrap()),
+            Err(AppError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            move_entry_core(&mut allowed, dir_str, vault.to_str().unwrap()),
+            Err(AppError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            trash_entry_core(&allowed, dir_str),
+            Err(AppError::InvalidPath(_))
+        ));
+        assert!(fs::symlink_metadata(&dir_link).is_ok());
+        assert!(fs::symlink_metadata(&renamed).is_err());
+        assert!(sub.is_dir());
+
+        remove_link_entry(&dir_link).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn broken_link_reports_broken_symlink_and_trashes_safely() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let sub = vault.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let gone = vault.join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        let dead = vault.join("dead-link");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &dead, &gone
+        ));
+        fs::remove_dir(&gone).unwrap();
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        let dead_str = dead.to_str().unwrap();
+
+        let checked = allowed.ensure_no_follow_final(&dead).unwrap();
+        assert!(checked.is_symlink && checked.is_broken);
+        assert!(matches!(
+            resolve_document_entry(&allowed, dead_str),
+            Err(AppError::BrokenSymlink(_))
+        ));
+        let fp = fingerprint_target_path(&checked, dead_str).unwrap();
+        assert!(fp.is_none());
+        let empty = empty_fingerprint();
+        assert!(!empty.exists);
+        assert_eq!(empty.modified_ms, 0);
+        assert_eq!(empty.size_bytes, 0);
+
+        // A broken link can be renamed in place; only the link itself moves.
+        let renamed_dest = vault.join("dead-renamed");
+        let (old_src, new_dst) =
+            rename_entry(&mut allowed, dead_str, renamed_dest.to_str().unwrap()).unwrap();
+        assert_eq!(old_src, fs::canonicalize(&vault).unwrap().join("dead-link"));
+        assert_eq!(
+            new_dst,
+            fs::canonicalize(&vault).unwrap().join("dead-renamed")
+        );
+        assert!(fs::symlink_metadata(&dead).is_err());
+        assert!(fs::symlink_metadata(&renamed_dest)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(allowed
+            .ensure_no_follow_final(&renamed_dest)
+            .unwrap()
+            .is_broken);
+
+        // Moving a dangling link with an absolute target relocates only the link.
+        let (moved_src, moved_dst) =
+            move_entry_core(&mut allowed, renamed_dest.to_str().unwrap(), sub.to_str().unwrap())
+                .unwrap();
+        assert_eq!(moved_src, new_dst);
+        assert_eq!(moved_dst, fs::canonicalize(&sub).unwrap().join("dead-renamed"));
+        assert!(fs::symlink_metadata(&renamed_dest).is_err());
+        let moved_checked = allowed.ensure_no_follow_final(&moved_dst).unwrap();
+        assert!(moved_checked.is_symlink && moved_checked.is_broken);
+
+        // Trash removes only the broken link.
+        let trashed = trash_entry_core(&allowed, moved_dst.to_str().unwrap()).unwrap();
+        assert_eq!(trashed, moved_dst);
+        assert!(fs::symlink_metadata(&moved_dst).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_symlink_rename_move_and_trash_touch_only_the_link() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let sub = vault.join("sub");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        let real = vault.join("real.md");
+        fs::write(&real, "real bytes").unwrap();
+        let link = vault.join("link.md");
+        if !crate::allowed::test_support::try_create_file_symlink(&link, &real) {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        let canon_vault = fs::canonicalize(&vault).unwrap();
+        let canon_sub = fs::canonicalize(&sub).unwrap();
+        let canon_real = fs::canonicalize(&real).unwrap();
+        let db = temp_db(&root);
+
+        let old_display = display_root_path(&canon_vault.join("link.md"));
+        db.record_recent_file(&old_display, "link.md").unwrap();
+        db.set_file_pinned(&old_display, true).unwrap();
+
+        // Rename only renames the link.
+        let renamed = vault.join("renamed.md");
+        let (old_src, renamed_path) = rename_entry(
+            &mut allowed,
+            link.to_str().unwrap(),
+            renamed.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(old_src, canon_vault.join("link.md"));
+        assert_eq!(renamed_path, canon_vault.join("renamed.md"));
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(fs::symlink_metadata(&renamed)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::canonicalize(&renamed).unwrap(), canon_real);
+        assert_eq!(fs::read_to_string(&real).unwrap(), "real bytes");
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "real bytes");
+        migrate_document_path(&db, &old_src, &renamed_path);
+        let recent = db.list_recent_files().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].path, display_root_path(&renamed_path));
+        assert_eq!(recent[0].file_name, "renamed.md");
+        assert_eq!(
+            db.list_pinned_files().unwrap(),
+            vec![display_root_path(&renamed_path)]
+        );
+
+        // Move only moves the link; real.md stays in the vault root.
+        let (moved_src, moved_dst) = move_entry_core(
+            &mut allowed,
+            renamed.to_str().unwrap(),
+            sub.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(moved_src, canon_vault.join("renamed.md"));
+        assert_eq!(moved_dst, canon_sub.join("renamed.md"));
+        assert!(fs::symlink_metadata(&renamed).is_err());
+        assert!(fs::symlink_metadata(&moved_dst)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::canonicalize(&moved_dst).unwrap(), canon_real);
+        assert_eq!(fs::read_to_string(&real).unwrap(), "real bytes");
+        assert!(!sub.join("real.md").exists());
+        migrate_document_path(&db, &moved_src, &moved_dst);
+        let moved_display = display_root_path(&moved_dst);
+        let recent = db.list_recent_files().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].path, moved_display);
+        assert_eq!(db.list_pinned_files().unwrap(), vec![moved_display.clone()]);
+
+        let (checked, target) =
+            resolve_document_entry(&allowed, moved_dst.to_str().unwrap()).unwrap();
+        assert!(checked.is_symlink);
+        assert_eq!(target, canon_real);
+
+        // Trash only removes the link; the target survives.
+        let removed = trash_entry_core(&allowed, moved_dst.to_str().unwrap()).unwrap();
+        assert_eq!(removed, canon_sub.join("renamed.md"));
+        assert!(fs::symlink_metadata(&moved_dst).is_err());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "real bytes");
+        assert!(real.is_file());
+        remove_document_records(&db, &removed);
+        assert!(db.list_recent_files().unwrap().is_empty());
+        assert!(db.list_pinned_files().unwrap().is_empty());
+        drop(db);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_file_symlink_move_recreates_link_and_broken_relative_fails_cleanly() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let sub = vault.join("sub");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        let real = vault.join("real.md");
+        fs::write(&real, "relative target").unwrap();
+        let link = vault.join("rel-link.md");
+        symlink("real.md", &link).unwrap();
+        let dead = vault.join("dead-rel.md");
+        symlink("missing.md", &dead).unwrap();
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        let canon_real = fs::canonicalize(&real).unwrap();
+        let canon_sub = fs::canonicalize(&sub).unwrap();
+
+        let (_, moved) =
+            move_entry_core(&mut allowed, link.to_str().unwrap(), sub.to_str().unwrap()).unwrap();
+        assert_eq!(moved, canon_sub.join("rel-link.md"));
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(fs::symlink_metadata(&moved)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::canonicalize(&moved).unwrap(), canon_real);
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "relative target");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "relative target");
+
+        let err = move_entry_core(&mut allowed, dead.to_str().unwrap(), sub.to_str().unwrap())
+            .unwrap_err();
+        assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+        assert!(fs::symlink_metadata(&dead).is_ok());
+        assert!(fs::symlink_metadata(&sub.join("dead-rel.md")).is_err());
+
+        remove_link_entry(&moved).unwrap();
+        remove_link_entry(&dead).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trash_delete_does_not_follow_links_to_their_targets() {
+        let root = temp_dir();
+        let target_dir = root.join("target-dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        let real = target_dir.join("real.md");
+        fs::write(&real, "keep me").unwrap();
+        let link = root.join("link-dir");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &link,
+            &target_dir
+        ));
+
+        let result = trash::delete(&link);
+        match &result {
+            Ok(()) => eprintln!("trash::delete moved the link itself; target survived"),
+            Err(err) => eprintln!("trash::delete rejected the link: {err}; fallback removes link only"),
+        }
+        // Whatever the trash crate returns, the target directory and file survive.
+        assert!(target_dir.is_dir(), "target dir removed by trash::delete");
+        assert!(real.is_file(), "target file removed by trash::delete");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "keep me");
+        if result.is_err() || fs::symlink_metadata(&link).is_ok() {
+            remove_link_entry(&link).unwrap();
+        }
+        assert!(fs::symlink_metadata(&link).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn escaping_file_symlinks_are_rejected_by_every_command() {
+        let root = temp_dir();
+        let vault = root.join("vault");
+        let sub = vault.join("sub");
+        let outside = root.join("outside");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.md");
+        fs::write(&secret, "secret").unwrap();
+        let escape_link = vault.join("escape.md");
+        if !crate::allowed::test_support::try_create_file_symlink(&escape_link, &secret) {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+        let escape_str = escape_link.to_str().unwrap();
+
+        assert_outside(
+            allowed.ensure_no_follow_final(&escape_link).map(|_| ()),
+            "ensure_no_follow_final",
+        );
+        assert_outside(
+            resolve_document_entry(&allowed, escape_str),
+            "read/write resolve",
+        );
+        assert_outside(
+            rename_entry(
+                &mut allowed,
+                escape_str,
+                vault.join("renamed.md").to_str().unwrap(),
+            ),
+            "rename",
+        );
+        assert_outside(
+            move_entry_core(&mut allowed, escape_str, sub.to_str().unwrap()),
+            "move",
+        );
+        assert_outside(trash_entry_core(&allowed, escape_str), "trash");
+
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "secret");
+        assert!(fs::symlink_metadata(&escape_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(vault.join("renamed.md")).is_err());
+        assert!(fs::symlink_metadata(sub.join("escape.md")).is_err());
+
+        remove_link_entry(&escape_link).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn asset_link_path_maps_relative_assets_to_the_link_not_its_target() {
+        let root = temp_dir();
+        let canon_root = fs::canonicalize(&root).unwrap();
+        let target_dir = root.join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("real.png"), b"x").unwrap();
+        let link_dir = root.join("assets");
+        fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join("linked.png");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &link,
+            &target_dir
+        ));
+        let resolved = fs::canonicalize(&link).unwrap();
+        let mapped = asset_link_path(&canon_root, "assets/linked.png", &resolved);
+        assert_eq!(mapped, canon_root.join("assets").join("linked.png"));
+
+        let normal = link_dir.join("normal.png");
+        fs::write(&normal, b"x").unwrap();
+        let normal_resolved = fs::canonicalize(&normal).unwrap();
+        assert_eq!(
+            asset_link_path(&canon_root, "assets/normal.png", &normal_resolved),
+            normal_resolved
+        );
+        // Relative traversal never turns a plain target into a link mapping.
+        assert_eq!(
+            asset_link_path(&canon_root, "../normal.png", &normal_resolved),
+            normal_resolved
+        );
+
+        remove_link_entry(&link).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }

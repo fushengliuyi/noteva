@@ -17,6 +17,10 @@ pub struct FileNode {
     pub file_type: Option<String>,
     /// Last-modified timestamp (Unix ms); 0 when the platform reports none.
     pub modified_ms: u64,
+    #[serde(default)]
+    pub is_symlink: bool,
+    #[serde(default)]
+    pub link_broken: bool,
     pub children: Option<Vec<FileNode>>,
 }
 
@@ -27,6 +31,20 @@ pub fn file_kind(path: &Path) -> Option<String> {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| !s.is_empty())
+}
+
+/// True when the link's own non-following metadata identifies it as a
+/// directory symlink or NTFS Junction (Windows sets the directory attribute on
+/// the reparse metadata itself). Never touches the link's target.
+#[cfg(windows)]
+fn link_metadata_is_directory(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    meta.file_type().is_symlink_dir()
+}
+
+#[cfg(not(windows))]
+fn link_metadata_is_directory(_meta: &fs::Metadata) -> bool {
+    false
 }
 
 /// Scan a folder for the editor-first mode: every file is listed (any format),
@@ -58,11 +76,72 @@ fn scan_any_dir(
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        let modified_ms = modified_ms(&meta);
+        let entry_mtime = modified_ms(&meta);
         let rel_path = path
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| file_name.clone());
+
+        if meta.file_type().is_symlink() {
+            // Never follow directory symlinks or Windows Junctions: skip them
+            // entirely so their children can never leak into the tree.
+            match fs::canonicalize(&path) {
+                Ok(canon_target) => {
+                    // Check the containment boundary BEFORE touching any
+                    // metadata of the resolved target: escaping links must not
+                    // reveal even mtime or file kind.
+                    let target_inside_root = canon_target.starts_with(root);
+                    if link_metadata_is_directory(&meta) {
+                        // Windows identifies directory links/Junctions from the
+                        // link's own metadata, so escaping directory links are
+                        // skipped without probing the outside target.
+                        continue;
+                    }
+                    let target_ms = if target_inside_root {
+                        match fs::metadata(&canon_target) {
+                            Ok(target_meta) if target_meta.is_dir() => continue,
+                            Ok(target_meta) => modified_ms(&target_meta),
+                            Err(_) => {
+                                nodes.push(FileNode {
+                                    name: file_name,
+                                    rel_path,
+                                    is_dir: false,
+                                    file_type: file_kind(&path),
+                                    modified_ms: 0,
+                                    is_symlink: true,
+                                    link_broken: true,
+                                    children: None,
+                                });
+                                continue;
+                            }
+                        }
+                    } else {
+                        0
+                    };
+                    nodes.push(FileNode {
+                        name: file_name,
+                        rel_path,
+                        is_dir: false,
+                        file_type: file_kind(&path),
+                        modified_ms: target_ms,
+                        is_symlink: true,
+                        link_broken: false,
+                        children: None,
+                    });
+                }
+                Err(_) => nodes.push(FileNode {
+                    name: file_name,
+                    rel_path,
+                    is_dir: false,
+                    file_type: file_kind(&path),
+                    modified_ms: 0,
+                    is_symlink: true,
+                    link_broken: true,
+                    children: None,
+                }),
+            }
+            continue;
+        }
 
         if meta.is_dir() {
             if stack.should_skip_dir(&path, &file_name) {
@@ -80,7 +159,9 @@ fn scan_any_dir(
                 rel_path,
                 is_dir: true,
                 file_type: None,
-                modified_ms,
+                modified_ms: entry_mtime,
+                is_symlink: false,
+                link_broken: false,
                 children: Some(children),
             });
         } else if meta.is_file() {
@@ -89,7 +170,9 @@ fn scan_any_dir(
                 rel_path,
                 is_dir: false,
                 file_type: file_kind(&path),
-                modified_ms,
+                modified_ms: entry_mtime,
+                is_symlink: false,
+                link_broken: false,
                 children: None,
             });
         }
@@ -118,6 +201,10 @@ mod tests {
 
     fn names(nodes: &[FileNode]) -> Vec<&str> {
         nodes.iter().map(|node| node.name.as_str()).collect()
+    }
+
+    fn remove_link(path: &Path) {
+        let _ = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
     }
 
     #[test]
@@ -233,5 +320,161 @@ mod tests {
             vec![".gitignore", "note.md"]
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scan_skips_directory_links_junctions_and_flags_broken_links() {
+        let root = temp_dir();
+        let outside = temp_dir();
+        fs::write(outside.join("secret.md"), "secret").unwrap();
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        fs::write(outside.join("nested").join("leak.md"), "leak").unwrap();
+
+        let escape_link = root.join("outside-junction");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &escape_link,
+            &outside
+        ));
+
+        let internal = root.join("real-dir");
+        fs::create_dir_all(&internal).unwrap();
+        fs::write(internal.join("inside.md"), "x").unwrap();
+        let internal_link = root.join("internal-link");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &internal_link,
+            &internal
+        ));
+
+        let gone = root.join("gone-dir");
+        fs::create_dir_all(&gone).unwrap();
+        let dead_link = root.join("dead-link");
+        assert!(crate::allowed::test_support::try_create_dir_link(
+            &dead_link,
+            &gone
+        ));
+        fs::remove_dir(&gone).unwrap();
+
+        let nodes = scan_any_tree(&root).unwrap();
+        // Windows classifies directory links/Junctions from the link's own
+        // metadata, so both working directory links are skipped without
+        // probing their targets. Unix cannot tell a directory symlink from a
+        // file symlink without following it, so an escaping directory symlink
+        // is listed as a non-directory link node with zeroed metadata and is
+        // never traversed; the in-root directory symlink is still skipped.
+        #[cfg(windows)]
+        assert_eq!(names(&nodes), vec!["real-dir", "dead-link"]);
+        #[cfg(unix)]
+        assert_eq!(
+            names(&nodes),
+            vec!["real-dir", "dead-link", "outside-junction"]
+        );
+        for node in &nodes {
+            assert!(
+                !node.is_symlink || node.name == "dead-link" || node.name == "outside-junction",
+                "unexpected symlink node {}",
+                node.name
+            );
+            if let Some(children) = &node.children {
+                let child_names = names(children);
+                assert!(!child_names.contains(&"secret.md"), "{child_names:?}");
+                assert!(!child_names.contains(&"leak.md"), "{child_names:?}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            let escape = nodes
+                .iter()
+                .find(|node| node.name == "outside-junction")
+                .unwrap();
+            assert!(escape.is_symlink);
+            assert!(!escape.link_broken);
+            assert!(!escape.is_dir);
+            assert_eq!(escape.modified_ms, 0);
+            assert!(escape.children.is_none());
+        }
+        let dead = nodes.iter().find(|node| node.name == "dead-link").unwrap();
+        assert!(dead.is_symlink);
+        assert!(dead.link_broken);
+        assert!(!dead.is_dir);
+        assert_eq!(dead.modified_ms, 0);
+        assert!(dead.children.is_none());
+
+        // The real internal directory still lists its own child.
+        let real_dir = nodes.iter().find(|node| node.name == "real-dir").unwrap();
+        assert_eq!(
+            names(real_dir.children.as_ref().unwrap()),
+            vec!["inside.md"]
+        );
+
+        remove_link(&dead_link);
+        remove_link(&internal_link);
+        remove_link(&escape_link);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn scan_lists_file_links_with_target_metadata_and_zeroes_escaping_links() {
+        let root = temp_dir();
+        let outside = temp_dir();
+        let real = root.join("real.md");
+        fs::write(&real, "content").unwrap();
+        let link = root.join("link.md");
+        if !crate::allowed::test_support::try_create_file_symlink(&link, &real) {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&outside);
+            return;
+        }
+
+        let outside_file = outside.join("secret.md");
+        fs::write(&outside_file, "secret").unwrap();
+        let escape_link = root.join("escape.md");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &escape_link,
+            &outside_file
+        ));
+        let dead_link = root.join("dead.md");
+        assert!(crate::allowed::test_support::try_create_file_symlink(
+            &dead_link,
+            &root.join("missing.md")
+        ));
+
+        let nodes = scan_any_tree(&root).unwrap();
+        assert_eq!(
+            names(&nodes),
+            vec!["dead.md", "escape.md", "link.md", "real.md"]
+        );
+
+        let dead = &nodes[0];
+        assert!(dead.is_symlink);
+        assert!(dead.link_broken);
+        assert_eq!(dead.modified_ms, 0);
+        assert!(!dead.is_dir);
+
+        let escape = &nodes[1];
+        assert!(escape.is_symlink);
+        assert!(!escape.link_broken);
+        assert_eq!(escape.modified_ms, 0);
+
+        let linked = &nodes[2];
+        assert!(linked.is_symlink);
+        assert!(!linked.link_broken);
+        assert!(!linked.is_dir);
+        assert_eq!(linked.rel_path, "link.md");
+        assert_eq!(
+            linked.modified_ms,
+            modified_ms(&fs::metadata(&real).unwrap())
+        );
+
+        let normal = &nodes[3];
+        assert!(!normal.is_symlink);
+        assert!(!normal.link_broken);
+
+        remove_link(&dead_link);
+        remove_link(&escape_link);
+        remove_link(&link);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
