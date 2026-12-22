@@ -360,19 +360,177 @@ fn is_setext_underline(rest: &str) -> bool {
     bytes.iter().all(|&byte| byte == first)
 }
 
-/// Single-line link reference definition like `[label]: dest "title"`.
-fn is_reference_definition(rest: &str) -> bool {
+/// Noteva footnote definition label `[^id]:` (not a link reference label).
+fn is_footnote_definition(rest: &str) -> bool {
     let bytes = rest.as_bytes();
-    if bytes.first() != Some(&b'[') {
+    if !rest.starts_with("[^") {
         return false;
     }
-    let Some(close) = rest.find(']') else {
+    let Some(close) = rest[2..].find(']').map(|offset| offset + 2) else {
         return false;
     };
-    if close <= 1 || bytes.get(close + 1) != Some(&b':') {
+    if close <= 2 {
         return false;
     }
-    !rest[close + 2..].trim_start().is_empty()
+    let label = &rest[2..close];
+    if label.is_empty() || label.chars().any(char::is_whitespace) {
+        return false;
+    }
+    bytes.get(close + 1) == Some(&b':')
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReferenceDefinition {
+    destination_start: usize,
+    destination_end: usize,
+    angle: bool,
+}
+
+/// Parse a single-line CommonMark link reference definition:
+/// `[label]: destination "optional title"`. Footnote labels (`[^id]:`) and
+/// malformed destinations/titles (e.g. trailing bare words) are rejected.
+fn parse_reference_definition(rest: &str) -> Option<ReferenceDefinition> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    if bytes.get(1) == Some(&b'^') {
+        return None;
+    }
+    let mut index = 1usize;
+    let mut label_chars = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' && index + 1 < bytes.len() {
+            index += 2;
+            label_chars += 1;
+            continue;
+        }
+        if byte == b'[' {
+            return None;
+        }
+        if byte == b']' {
+            break;
+        }
+        index += 1;
+        label_chars += 1;
+    }
+    if index >= bytes.len() || bytes[index] != b']' || label_chars == 0 {
+        return None;
+    }
+    let close = index;
+    if bytes.get(close + 1) != Some(&b':') {
+        return None;
+    }
+    index = close + 2;
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return None;
+    }
+
+    let destination_start;
+    let destination_end;
+    let angle;
+    if bytes[index] == b'<' {
+        angle = true;
+        destination_start = index + 1;
+        let mut end = destination_start;
+        while end < bytes.len()
+            && !matches!(bytes[end], b'>' | b'\n' | b'\r')
+        {
+            end += 1;
+        }
+        if end >= bytes.len() || bytes[end] != b'>' || end == destination_start {
+            return None;
+        }
+        destination_end = end;
+        index = end + 1;
+    } else {
+        if bytes[index] == b')' {
+            return None;
+        }
+        angle = false;
+        destination_start = index;
+        let mut depth = 0usize;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b'\\' && index + 1 < bytes.len() {
+                index += 2;
+                continue;
+            }
+            if byte == b'(' {
+                depth += 1;
+                index += 1;
+                continue;
+            }
+            if byte == b')' {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                index += 1;
+                continue;
+            }
+            if matches!(byte, b' ' | b'\t') {
+                break;
+            }
+            index += 1;
+        }
+        if depth != 0 || index == destination_start {
+            return None;
+        }
+        destination_end = index;
+    }
+
+    let mut tail = index;
+    while tail < bytes.len() && matches!(bytes[tail], b' ' | b'\t') {
+        tail += 1;
+    }
+    if tail >= bytes.len() {
+        return Some(ReferenceDefinition {
+            destination_start,
+            destination_end,
+            angle,
+        });
+    }
+    let open = bytes[tail];
+    let close_char = match open {
+        b'"' => b'"',
+        b'\'' => b'\'',
+        b'(' => b')',
+        _ => return None,
+    };
+    let mut title_end = tail + 1;
+    let mut closed = false;
+    while title_end < bytes.len() {
+        let byte = bytes[title_end];
+        if byte == b'\\' && title_end + 1 < bytes.len() {
+            title_end += 2;
+            continue;
+        }
+        if byte == close_char {
+            closed = true;
+            break;
+        }
+        title_end += 1;
+    }
+    if !closed {
+        return None;
+    }
+    title_end += 1;
+    while title_end < bytes.len() && matches!(bytes[title_end], b' ' | b'\t') {
+        title_end += 1;
+    }
+    if title_end != bytes.len() {
+        return None;
+    }
+    Some(ReferenceDefinition {
+        destination_start,
+        destination_end,
+        angle,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -499,8 +657,9 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
         }
     }
 
-    // (fence char, run length, start offset, blockquote depth)
-    let mut fence: Option<(u8, usize, usize, usize)> = None;
+    // (fence char, run length, start offset, blockquote depth,
+    //  list container indent, inner blockquote depth)
+    let mut fence: Option<(u8, usize, usize, usize, usize, usize)> = None;
     let mut comment_start: Option<usize> = None;
     let mut paragraph_open = false;
     let mut last_quote_depth: Option<usize> = None;
@@ -510,7 +669,15 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
         let (line_start, line_end, line) = lines[index];
         let body = line_body(line);
 
-        if let Some((fence_char, fence_len, fence_start, quote_depth)) = fence {
+        if let Some((
+            fence_char,
+            fence_len,
+            fence_start,
+            quote_depth,
+            container_indent,
+            inner_quote_depth,
+        )) = fence
+        {
             let (depth, content_start) = parse_quote_prefix(body);
             if depth < quote_depth {
                 // The enclosing blockquote ended, so the fenced block ends at
@@ -523,15 +690,40 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
             if depth == quote_depth {
                 let (rest_start, width) = leading_indent(body, content_start);
                 let rest = &body[rest_start..];
-                let rest_bytes = rest.as_bytes();
-                let run = rest_bytes
-                    .iter()
-                    .take_while(|byte| **byte == fence_char)
-                    .count();
-                if width <= 3 && run >= fence_len && rest[run..].trim().is_empty() {
-                    ranges.push((fence_start, line_end));
+                if rest.trim().is_empty() {
+                    index += 1;
+                    continue;
+                }
+                if container_indent > 0 && width < container_indent {
+                    // The enclosing list item ended, so the fenced block ends
+                    // at the previous line; reprocess this line as outer content.
+                    ranges.push((fence_start, line_start));
                     fence = None;
                     paragraph_open = false;
+                    continue;
+                }
+                let relative_indent = width.saturating_sub(container_indent);
+                let (inner_quote_depth_now, inner_content_start) = parse_quote_prefix(rest);
+                if inner_quote_depth_now < inner_quote_depth {
+                    ranges.push((fence_start, line_start));
+                    fence = None;
+                    paragraph_open = false;
+                    continue;
+                }
+                if inner_quote_depth_now == inner_quote_depth && relative_indent <= 3 {
+                    let (inner_rest_start, inner_width) =
+                        leading_indent(rest, inner_content_start);
+                    let inner_rest = &rest[inner_rest_start..];
+                    let run = inner_rest
+                        .as_bytes()
+                        .iter()
+                        .take_while(|byte| **byte == fence_char)
+                        .count();
+                    if inner_width <= 3 && run >= fence_len && inner_rest[run..].trim().is_empty() {
+                        ranges.push((fence_start, line_end));
+                        fence = None;
+                        paragraph_open = false;
+                    }
                 }
             }
             index += 1;
@@ -566,25 +758,40 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
         }
         let container_indent = list_stack.last().copied().unwrap_or(0);
         let relative_indent = width.saturating_sub(container_indent);
+        let (inner_quote_depth, inner_content_start) = parse_quote_prefix(rest);
+        let (inner_rest_start, inner_width) = leading_indent(rest, inner_content_start);
+        let inner_rest = &rest[inner_rest_start..];
 
         // CommonMark indented code (4 columns past any blockquote and list
         // container prefix) cannot interrupt a paragraph.
-        if relative_indent >= 4 && !paragraph_open {
+        if !paragraph_open
+            && (relative_indent >= 4 || (inner_quote_depth > 0 && inner_width >= 4))
+        {
             ranges.push((line_start, line_end));
             index += 1;
             continue;
         }
 
-        if width <= 3 && (rest.starts_with("```") || rest.starts_with("~~~")) {
-            let rest_bytes = rest.as_bytes();
+        if relative_indent <= 3
+            && inner_width <= 3
+            && (inner_rest.starts_with("```") || inner_rest.starts_with("~~~"))
+        {
+            let rest_bytes = inner_rest.as_bytes();
             let fence_char = rest_bytes[0];
             let fence_len = rest_bytes
                 .iter()
                 .take_while(|byte| **byte == fence_char)
                 .count();
-            let info = &rest[fence_len..];
+            let info = &inner_rest[fence_len..];
             if fence_char != b'`' || !info.contains('`') {
-                fence = Some((fence_char, fence_len, line_start, depth));
+                fence = Some((
+                    fence_char,
+                    fence_len,
+                    line_start,
+                    depth,
+                    container_indent,
+                    inner_quote_depth,
+                ));
                 paragraph_open = false;
                 index += 1;
                 continue;
@@ -636,11 +843,20 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
             None => rest,
         };
         let block_trimmed = block_content.trim_start();
-        if can_start_block
+        let is_footnote = can_start_block && marker.is_none() && is_footnote_definition(rest);
+        if is_footnote {
+            // Footnote body continuation lines are indented by 4 spaces
+            // (Noteva strips that indent before parsing the body), so treat
+            // the definition as a content container rather than a link
+            // reference definition.
+            list_stack.push(width + 4);
+        }
+        let is_reference = can_start_block
             && marker.is_none()
+            && !is_footnote
             && !paragraph_was_open
-            && is_reference_definition(rest)
-        {
+            && parse_reference_definition(rest).is_some();
+        if is_reference {
             paragraph_open = false;
         } else {
             paragraph_open = comment_start.is_none()
@@ -651,7 +867,7 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
         }
         index += 1;
     }
-    if let Some((_, _, fence_start, _)) = fence {
+    if let Some((_, _, fence_start, _, _, _)) = fence {
         ranges.push((fence_start, text.len()));
     }
     if let Some(open) = comment_start {
@@ -803,7 +1019,6 @@ fn scan_reference_definitions(
     seg_end: usize,
     out: &mut Vec<RefSpan>,
 ) {
-    let bytes = text.as_bytes();
     let mut line_start = seg_start;
     while line_start < seg_end {
         let line_end = text[line_start..seg_end]
@@ -815,53 +1030,14 @@ fn scan_reference_definitions(
         let leading_spaces = body.len() - body.trim_start_matches(' ').len();
         if leading_spaces <= 3 {
             let trimmed = &body[leading_spaces..];
-            if trimmed.starts_with('[') {
-                if let Some(close) = trimmed.find("]:") {
-                    let label = &trimmed[1..close];
-                    if !label.is_empty() && !label.contains('[') {
-                        let mut cursor = line_start + leading_spaces + close + 2;
-                        while cursor < line_end && matches!(bytes[cursor], b' ' | b'\t') {
-                            cursor += 1;
-                        }
-                        if cursor < line_end {
-                            if bytes[cursor] == b'<' {
-                                let start = cursor + 1;
-                                let mut end = start;
-                                while end < line_end
-                                    && bytes[end] != b'>'
-                                    && bytes[end] != b'\n'
-                                    && bytes[end] != b'\r'
-                                {
-                                    end += 1;
-                                }
-                                if end > start && end < line_end && bytes[end] == b'>' {
-                                    out.push(RefSpan {
-                                        start,
-                                        end,
-                                        angle: true,
-                                        wiki: false,
-                                    });
-                                }
-                            } else if bytes[cursor] != b')' {
-                                let start = cursor;
-                                let mut end = cursor;
-                                while end < line_end
-                                    && !matches!(bytes[end], b' ' | b'\t' | b'\r' | b'\n')
-                                {
-                                    end += 1;
-                                }
-                                if end > start {
-                                    out.push(RefSpan {
-                                        start,
-                                        end,
-                                        angle: false,
-                                        wiki: false,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(definition) = parse_reference_definition(trimmed) {
+                let offset = line_start + leading_spaces;
+                out.push(RefSpan {
+                    start: offset + definition.destination_start,
+                    end: offset + definition.destination_end,
+                    angle: definition.angle,
+                    wiki: false,
+                });
             }
         }
         line_start = line_end + 1;
@@ -2285,6 +2461,85 @@ mod tests {
             result.content.contains("      ![code](assets/code.png)"),
             "six-space indented code inside list item untouched"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scanner_protects_fences_inside_wide_list_items_and_list_blockquotes() {
+        let root = temp_root("scanner-list-fences");
+        let doc = root.join("a.md");
+        write(&root.join("assets/fenced.png"), "png");
+        write(&root.join("assets/x.png"), "png");
+        write(&root.join("assets/real.png"), "png");
+        write(&doc, "");
+        let raw = concat!(
+            "- outer\n  - inner\n\n    ~~~\n    ![fenced](assets/fenced.png)\n    ~~~\n\n![real](assets/real.png)\n",
+            "\n",
+            "10. item\n\n    ~~~md\n    ![fenced](assets/fenced.png)\n    ~~~\n\n![real](assets/real.png)\n",
+            "\n",
+            "100. item\n\n     ~~~md\n     ![fenced](assets/fenced.png)\n     ~~~\n\n![real](assets/real.png)\n",
+            "\n",
+            "- outer\n  - inner\n\n    ````md\n    ![fenced](assets/fenced.png)\n    `````\n\n![real](assets/real.png)\n",
+            "\n",
+            "- outer\n  - inner\n\n    ```md\n    ![fenced](assets/fenced.png)\n\n![real](assets/real.png)\n",
+            "\n",
+            "10. item\n\n    > ~~~\n    > ![x](assets/x.png)\n    > ~~~\n\n![real](assets/real.png)\n",
+        );
+        let new_dir = root.join("moved");
+        fs::create_dir_all(&new_dir).unwrap();
+        let moves = vec![PathMove {
+            from: doc.clone(),
+            to: new_dir.join("a.md"),
+        }];
+        let result = rewrite_markdown_text(raw, &doc, &new_dir.join("a.md"), &moves);
+        assert_eq!(
+            result.content.matches("![fenced](assets/fenced.png)").count(),
+            5,
+            "fenced code content inside list items stays untouched"
+        );
+        assert_eq!(
+            result.content.matches("> ![x](assets/x.png)").count(),
+            1,
+            "list blockquote fence content stays untouched"
+        );
+        assert_eq!(
+            result.content.matches("![real](../assets/real.png)").count(),
+            6,
+            "real references outside fences are rewritten"
+        );
+        assert!(!result.content.contains("../assets/fenced.png"));
+        assert!(!result.content.contains("../assets/x.png"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scanner_keeps_footnote_continuations_rewritable() {
+        let root = temp_root("scanner-footnotes");
+        let doc = root.join("a.md");
+        write(&root.join("assets/x.png"), "png");
+        write(&doc, "");
+        let raw = concat!(
+            "[^1]: footnote text\n    ![x](assets/x.png)\n\n",
+            "[^1]: 脚注说明\n    第一段\n    ![x](assets/x.png)\n\n",
+            "[^1]: 脚注说明\n\n    ![x](assets/x.png)\n\n",
+            "[ref]: assets/ref.png extra words\n    ![x](assets/x.png)\n\n",
+            "正文[^a]\n\n[^a]: 第一条 **说明**\n",
+        );
+        let new_dir = root.join("moved");
+        fs::create_dir_all(&new_dir).unwrap();
+        let moves = vec![PathMove {
+            from: doc.clone(),
+            to: new_dir.join("a.md"),
+        }];
+        let result = rewrite_markdown_text(raw, &doc, &new_dir.join("a.md"), &moves);
+        assert_eq!(
+            result.content.matches("![x](../assets/x.png)").count(),
+            4,
+            "footnote continuation images are rewritten"
+        );
+        assert!(result.content.contains("[ref]: assets/ref.png extra words"));
+        assert!(result.content.contains("[^a]: 第一条 **说明**"));
+        assert!(result.missing.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

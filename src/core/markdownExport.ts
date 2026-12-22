@@ -487,13 +487,140 @@ function isSetextUnderline(rest: string): boolean {
   return true;
 }
 
-/** Single-line link reference definition like `[label]: dest "title"`. */
-function isReferenceDefinition(rest: string): boolean {
-  if (!rest.startsWith("[")) return false;
-  const close = rest.indexOf("]");
-  if (close <= 1) return false;
-  if (rest[close + 1] !== ":") return false;
-  return rest.slice(close + 2).trimStart().length > 0;
+interface ReferenceDefinition {
+  destinationStart: number;
+  destinationEnd: number;
+  angle: boolean;
+}
+
+/** Noteva footnote definition label `[^id]:` (not a link reference label). */
+function isFootnoteDefinition(rest: string): boolean {
+  if (!rest.startsWith("[^")) return false;
+  const close = rest.indexOf("]", 2);
+  if (close <= 2) return false;
+  const label = rest.slice(2, close);
+  if (label.length === 0 || /\s/.test(label)) return false;
+  return rest[close + 1] === ":";
+}
+
+/**
+ * Parse a single-line CommonMark link reference definition:
+ * `[label]: destination "optional title"`. Footnote labels (`[^id]:`) and
+ * malformed destinations/titles (e.g. trailing bare words) are rejected.
+ */
+function parseReferenceDefinition(rest: string): ReferenceDefinition | null {
+  if (!rest.startsWith("[")) return null;
+  if (rest[1] === "^") return null;
+  let index = 1;
+  let labelChars = 0;
+  while (index < rest.length) {
+    const ch = rest[index];
+    if (ch === "\\" && index + 1 < rest.length) {
+      index += 2;
+      labelChars += 1;
+      continue;
+    }
+    if (ch === "[") return null;
+    if (ch === "]") break;
+    index += 1;
+    labelChars += 1;
+  }
+  if (index >= rest.length || rest[index] !== "]" || labelChars === 0) {
+    return null;
+  }
+  const close = index;
+  if (rest[close + 1] !== ":") return null;
+  index = close + 2;
+  while (
+    index < rest.length &&
+    (rest[index] === " " || rest[index] === "\t")
+  ) {
+    index += 1;
+  }
+  if (index >= rest.length) return null;
+
+  let destinationStart: number;
+  let destinationEnd: number;
+  let angle = false;
+  if (rest[index] === "<") {
+    angle = true;
+    destinationStart = index + 1;
+    let end = destinationStart;
+    while (
+      end < rest.length &&
+      rest[end] !== ">" &&
+      rest[end] !== "\n" &&
+      rest[end] !== "\r"
+    ) {
+      end += 1;
+    }
+    if (end >= rest.length || rest[end] !== ">" || end === destinationStart) {
+      return null;
+    }
+    destinationEnd = end;
+    index = end + 1;
+  } else {
+    if (rest[index] === ")") return null;
+    destinationStart = index;
+    let depth = 0;
+    while (index < rest.length) {
+      const ch = rest[index];
+      if (ch === "\\" && index + 1 < rest.length) {
+        index += 2;
+        continue;
+      }
+      if (ch === "(") {
+        depth += 1;
+        index += 1;
+        continue;
+      }
+      if (ch === ")") {
+        if (depth === 0) return null;
+        depth -= 1;
+        index += 1;
+        continue;
+      }
+      if (ch === " " || ch === "\t") break;
+      index += 1;
+    }
+    if (depth !== 0 || index === destinationStart) return null;
+    destinationEnd = index;
+  }
+
+  let tail = index;
+  while (tail < rest.length && (rest[tail] === " " || rest[tail] === "\t")) {
+    tail += 1;
+  }
+  if (tail >= rest.length) {
+    return { destinationStart, destinationEnd, angle };
+  }
+  const open = rest[tail];
+  const closeChar = open === '"' ? '"' : open === "'" ? "'" : open === "(" ? ")" : null;
+  if (closeChar === null) return null;
+  let titleEnd = tail + 1;
+  let closed = false;
+  while (titleEnd < rest.length) {
+    const ch = rest[titleEnd];
+    if (ch === "\\" && titleEnd + 1 < rest.length) {
+      titleEnd += 2;
+      continue;
+    }
+    if (ch === closeChar) {
+      closed = true;
+      break;
+    }
+    titleEnd += 1;
+  }
+  if (!closed) return null;
+  titleEnd += 1;
+  while (
+    titleEnd < rest.length &&
+    (rest[titleEnd] === " " || rest[titleEnd] === "\t")
+  ) {
+    titleEnd += 1;
+  }
+  if (titleEnd !== rest.length) return null;
+  return { destinationStart, destinationEnd, angle };
 }
 
 interface ListMarker {
@@ -625,6 +752,8 @@ function protectedRanges(text: string): Array<[number, number]> {
     len: number;
     start: number;
     quoteDepth: number;
+    containerIndent: number;
+    innerQuoteDepth: number;
   } | null = null;
   let commentStart: number | null = null;
   let paragraphOpen = false;
@@ -649,18 +778,51 @@ function protectedRanges(text: string): Array<[number, number]> {
       if (depth === fence.quoteDepth) {
         const indent = leadingIndent(body, contentStart);
         const rest = body.slice(indent.contentStart);
-        let run = 0;
-        while (run < rest.length && rest.charCodeAt(run) === fence.char) {
-          run += 1;
+        if (rest.trim() === "") {
+          index += 1;
+          continue;
         }
         if (
-          indent.width <= 3 &&
-          run >= fence.len &&
-          rest.slice(run).trim() === ""
+          fence.containerIndent > 0 &&
+          indent.width < fence.containerIndent
         ) {
-          ranges.push([fence.start, lineEnd]);
+          // The enclosing list item ended, so the fenced block ends at the
+          // previous line; reprocess this line as outer content.
+          ranges.push([fence.start, lineStart]);
           fence = null;
           paragraphOpen = false;
+          continue;
+        }
+        const relativeIndent = Math.max(
+          0,
+          indent.width - fence.containerIndent,
+        );
+        const innerQuote = parseQuotePrefix(rest);
+        if (innerQuote.depth < fence.innerQuoteDepth) {
+          ranges.push([fence.start, lineStart]);
+          fence = null;
+          paragraphOpen = false;
+          continue;
+        }
+        if (innerQuote.depth === fence.innerQuoteDepth && relativeIndent <= 3) {
+          const innerIndent = leadingIndent(rest, innerQuote.contentStart);
+          const innerRest = rest.slice(innerIndent.contentStart);
+          let run = 0;
+          while (
+            run < innerRest.length &&
+            innerRest.charCodeAt(run) === fence.char
+          ) {
+            run += 1;
+          }
+          if (
+            innerIndent.width <= 3 &&
+            run >= fence.len &&
+            innerRest.slice(run).trim() === ""
+          ) {
+            ranges.push([fence.start, lineEnd]);
+            fence = null;
+            paragraphOpen = false;
+          }
         }
       }
       index += 1;
@@ -701,25 +863,42 @@ function protectedRanges(text: string): Array<[number, number]> {
     const containerIndent =
       listStack.length > 0 ? listStack[listStack.length - 1] : 0;
     const relativeIndent = indent.width - containerIndent;
+    const innerQuote = parseQuotePrefix(rest);
+    const innerIndent = leadingIndent(rest, innerQuote.contentStart);
+    const innerRest = rest.slice(innerIndent.contentStart);
 
     // CommonMark indented code (4 columns past any blockquote and list
     // container prefix) cannot interrupt a paragraph.
-    if (relativeIndent >= 4 && !paragraphOpen) {
+    if (
+      !paragraphOpen &&
+      (relativeIndent >= 4 ||
+        (innerQuote.depth > 0 && innerIndent.width >= 4))
+    ) {
       ranges.push([lineStart, lineEnd]);
       index += 1;
       continue;
     }
 
     if (
-      indent.width <= 3 &&
-      (rest.startsWith("```") || rest.startsWith("~~~"))
+      relativeIndent <= 3 &&
+      innerIndent.width <= 3 &&
+      (innerRest.startsWith("```") || innerRest.startsWith("~~~"))
     ) {
-      const char = rest.charCodeAt(0);
+      const char = innerRest.charCodeAt(0);
       let len = 0;
-      while (len < rest.length && rest.charCodeAt(len) === char) len += 1;
-      const info = rest.slice(len);
+      while (len < innerRest.length && innerRest.charCodeAt(len) === char) {
+        len += 1;
+      }
+      const info = innerRest.slice(len);
       if (char !== 96 || !info.includes("`")) {
-        fence = { char, len, start: lineStart, quoteDepth: depth };
+        fence = {
+          char,
+          len,
+          start: lineStart,
+          quoteDepth: depth,
+          containerIndent,
+          innerQuoteDepth: innerQuote.depth,
+        };
         paragraphOpen = false;
         index += 1;
         continue;
@@ -777,12 +956,21 @@ function protectedRanges(text: string): Array<[number, number]> {
       ? rest.slice(marker.contentOffset)
       : rest;
     const blockTrimmed = blockContent.trimStart();
-    if (
+    const isFootnote =
+      canStartBlock && marker === null && isFootnoteDefinition(rest);
+    if (isFootnote) {
+      // Footnote body continuation lines are indented by 4 spaces (Noteva
+      // strips that indent before parsing the body), so treat the definition
+      // as a content container rather than a link reference definition.
+      listStack.push(indent.width + 4);
+    }
+    const isReference =
       canStartBlock &&
       marker === null &&
+      !isFootnote &&
       !paragraphWasOpen &&
-      isReferenceDefinition(rest)
-    ) {
+      parseReferenceDefinition(rest) !== null;
+    if (isReference) {
       paragraphOpen = false;
     } else {
       paragraphOpen =
@@ -943,46 +1131,15 @@ function scanReferenceDefinitions(
     }
     if (leadingSpaces <= 3) {
       const trimmed = body.slice(leadingSpaces);
-      if (trimmed.startsWith("[")) {
-        const close = trimmed.indexOf("]:");
-        if (close >= 0) {
-          const label = trimmed.slice(1, close);
-          if (label.length > 0 && !label.includes("[")) {
-            let cursor = lineStart + leadingSpaces + close + 2;
-            while (
-              cursor < lineEnd &&
-              (text.charCodeAt(cursor) === 32 || text.charCodeAt(cursor) === 9)
-            ) {
-              cursor += 1;
-            }
-            if (cursor < lineEnd) {
-              if (text.charCodeAt(cursor) === 60) {
-                const start = cursor + 1;
-                let end = start;
-                while (
-                  end < lineEnd &&
-                  text.charCodeAt(end) !== 62 &&
-                  text.charCodeAt(end) !== 10 &&
-                  text.charCodeAt(end) !== 13
-                ) {
-                  end += 1;
-                }
-                if (end > start && end < lineEnd && text.charCodeAt(end) === 62) {
-                  out.push({ start, end, angle: true, wiki: false });
-                }
-              } else if (text.charCodeAt(cursor) !== 41) {
-                const start = cursor;
-                let end = cursor;
-                while (end < lineEnd && !isMarkdownSpace(text.charCodeAt(end))) {
-                  end += 1;
-                }
-                if (end > start) {
-                  out.push({ start, end, angle: false, wiki: false });
-                }
-              }
-            }
-          }
-        }
+      const definition = parseReferenceDefinition(trimmed);
+      if (definition) {
+        const offset = lineStart + leadingSpaces;
+        out.push({
+          start: offset + definition.destinationStart,
+          end: offset + definition.destinationEnd,
+          angle: definition.angle,
+          wiki: false,
+        });
       }
     }
     lineStart = lineEnd + 1;

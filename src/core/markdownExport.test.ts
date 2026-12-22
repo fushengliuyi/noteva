@@ -284,6 +284,135 @@ describe("planMarkdownExport", () => {
     );
   });
 
+  it("protects fences inside wide-indent list items and list blockquotes (P1)", () => {
+    const nested = [
+      "- outer",
+      "  - inner",
+      "",
+      "    ~~~",
+      "    ![fenced](assets/fenced.png)",
+      "    ~~~",
+      "",
+      "![real](assets/real.png)",
+    ].join("\n");
+    const nestedPlan = planMarkdownExport(nested, ["fenced.png"]);
+    expect(nestedPlan.attachments).toEqual([
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(nestedPlan.content).toContain(
+      "    ![fenced](assets/fenced.png)",
+    );
+    expect(nestedPlan.content).not.toContain("fenced%20%282%29");
+
+    const ordered = [
+      "10. item",
+      "",
+      "    ~~~md",
+      "    ![fenced](assets/fenced.png)",
+      "    ~~~",
+      "",
+      "![real](assets/real.png)",
+    ].join("\n");
+    const orderedPlan = planMarkdownExport(ordered, ["fenced.png"]);
+    expect(orderedPlan.attachments).toEqual([
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(orderedPlan.content).toContain(
+      "    ![fenced](assets/fenced.png)",
+    );
+
+    const hundred = [
+      "100. item",
+      "",
+      "     ~~~md",
+      "     ![fenced](assets/fenced.png)",
+      "     ~~~",
+      "",
+      "![real](assets/real.png)",
+    ].join("\n");
+    const hundredPlan = planMarkdownExport(hundred, ["fenced.png"]);
+    expect(hundredPlan.attachments).toEqual([
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(hundredPlan.content).toContain(
+      "     ![fenced](assets/fenced.png)",
+    );
+
+    const backtick = [
+      "- outer",
+      "  - inner",
+      "",
+      "    ````md",
+      "    ![fenced](assets/fenced.png)",
+      "    `````",
+      "",
+      "![real](assets/real.png)",
+    ].join("\n");
+    const backtickPlan = planMarkdownExport(backtick, ["fenced.png"]);
+    expect(backtickPlan.attachments).toEqual([
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(backtickPlan.content).toContain(
+      "    ![fenced](assets/fenced.png)",
+    );
+
+    const unclosed = [
+      "- outer",
+      "  - inner",
+      "",
+      "    ```md",
+      "    ![fenced](assets/fenced.png)",
+      "",
+      "![real](assets/real.png)",
+    ].join("\n");
+    const unclosedPlan = planMarkdownExport(unclosed, ["fenced.png"]);
+    expect(unclosedPlan.attachments).toEqual([
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(unclosedPlan.content).toContain(
+      "    ![fenced](assets/fenced.png)",
+    );
+
+    const quoted = [
+      "10. item",
+      "",
+      "    > ~~~",
+      "    > ![x](assets/x.png)",
+      "    > ~~~",
+      "",
+      "![real](assets/real.png)",
+    ].join("\n");
+    const quotedPlan = planMarkdownExport(quoted, ["x.png"]);
+    expect(quotedPlan.attachments).toEqual([
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(quotedPlan.content).toContain("    > ![x](assets/x.png)");
+  });
+
+  it("keeps footnote continuation paragraphs rewritable and skips footnote reference definitions (P2)", () => {
+    const simple = "[^1]: footnote text\n    ![x](assets/x.png)";
+    expect(planMarkdownExport(simple).attachments).toEqual([
+      { sourceRef: "assets/x.png", fileName: "x.png" },
+    ]);
+    const paragraph = "[^1]: 脚注说明\n    第一段\n    ![x](assets/x.png)";
+    expect(planMarkdownExport(paragraph).attachments).toEqual([
+      { sourceRef: "assets/x.png", fileName: "x.png" },
+    ]);
+    const blankContinuation = "[^1]: 脚注说明\n\n    ![x](assets/x.png)";
+    expect(planMarkdownExport(blankContinuation).attachments).toEqual([
+      { sourceRef: "assets/x.png", fileName: "x.png" },
+    ]);
+    const invalidDefinition =
+      "[ref]: assets/ref.png extra words\n    ![x](assets/x.png)";
+    expect(planMarkdownExport(invalidDefinition).attachments).toEqual([
+      { sourceRef: "assets/x.png", fileName: "x.png" },
+    ]);
+    const footnoteBody = "正文[^a]\n\n[^a]: 第一条 **说明**\n";
+    const footnotePlan = planMarkdownExport(footnoteBody);
+    expect(footnotePlan.attachments).toEqual([]);
+    expect(footnotePlan.content).toBe(footnoteBody);
+  });
+
   it("keeps missing references in the plan and reports the missing count in toast text", () => {
     const markdown = "![存在](assets/a.png)\n![缺失](assets/missing.png)";
     const plan = planMarkdownExport(markdown);
