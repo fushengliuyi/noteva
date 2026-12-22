@@ -16,6 +16,14 @@ import type {
   UnusedAsset,
 } from "../types/workspace";
 
+export interface CopiedImagePayload {
+  width: number;
+  height: number;
+  byteLength: number;
+  mime: string;
+  clipboardSeq: number | null;
+}
+
 export interface NotevaIpcClient {
   readonly isDesktopRuntime: boolean;
 
@@ -89,6 +97,20 @@ export interface NotevaIpcClient {
    * path when authorized and present, or null when it must stay unread.
    */
   authorizeDocumentImage(docPath: string, src: string): Promise<string | null>;
+  /**
+   * Decode a local raster image in Rust (up to 64 MB) and write it to the OS
+   * native bitmap clipboard. `relPath` is the raw Markdown src resolved
+   * against the document's folder.
+   */
+  copyImageToClipboard(
+    docPath: string,
+    relPath: string,
+  ): Promise<CopiedImagePayload>;
+  /**
+   * Current OS clipboard sequence counter (Windows) sampled for Noteva's
+   * lossless internal paste; `null` on platforms without one.
+   */
+  clipboardSequenceNumber(): Promise<number | null>;
   /** Short read-only prefix of an authorized Markdown note for embed cards. */
   readNoteSummary(path: string): Promise<string | null>;
 

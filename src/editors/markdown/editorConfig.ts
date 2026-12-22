@@ -16,6 +16,22 @@ import { looksLikeMarkdown } from "../../core/markdownPaste";
 import { normalizeClipboardHtml } from "../../core/clipboardHtml";
 import { attachmentArchiveMessage } from "../../core/attachmentPath";
 import { pushToast } from "../../core/toastStore";
+import {
+  buildImageClipboardFallback,
+  canReuseCopiedImageReference,
+  classifyImageCopySource,
+  clearCopiedImageToken,
+  copyDocumentImageToClipboard,
+  extractSingleSelectedImage,
+  getCopiedImageToken,
+  isCopiedImageTokenValid,
+  isExternalClipboardHtml,
+  isWindowsPlatform,
+  measureImageDimensions,
+  REMOTE_IMAGE_COPY_MESSAGE,
+  type CopiedImageToken,
+} from "../../core/imageClipboard";
+import { rawErrorMessage } from "../../core/symlinkPresentation";
 import { markdownToHtml } from "../../core/markdownCodec";
 import { findWikiLinkAtOffset } from "../../core/wikiLinks";
 import { ipc, resolveLocalImageUrl } from "../../ipc/bridge";
@@ -106,6 +122,20 @@ export interface EditorConfigContext {
   };
 }
 
+function clipboardImageFile(data: DataTransfer | null): File | null {
+  if (!data) return null;
+  const files = Array.from(data.files ?? []);
+  const fromFiles = files.find((file) => file.type.startsWith("image/"));
+  if (fromFiles) return fromFiles;
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind === "file" && item.type.startsWith("image/")) {
+      const file = item.getAsFile();
+      if (file) return file;
+    }
+  }
+  return null;
+}
+
 export function buildEditorConfig(
   ctx: EditorConfigContext,
 ): UseEditorOptions {
@@ -188,6 +218,160 @@ export function buildEditorConfig(
     event.stopPropagation();
     activate();
     return true;
+  };
+
+  const insertImageAttrs = (
+    inst: EditorInstance,
+    attrs: {
+      src: string;
+      alt: string;
+      mdSrc: string | null;
+      width?: string | null;
+      height?: string | null;
+    },
+  ) => {
+    const contentAttrs: Record<string, unknown> = {
+      src: attrs.src,
+      alt: attrs.alt,
+      mdSrc: attrs.mdSrc,
+      width: attrs.width ?? null,
+    };
+    if (attrs.height) contentAttrs.height = attrs.height;
+    inst
+      .chain()
+      .focus()
+      .insertContent({ type: "image", attrs: contentAttrs })
+      .run();
+  };
+
+  const archiveClipboardImage = async (
+    inst: EditorInstance,
+    imageFile: File,
+  ) => {
+    try {
+      const b64 = await fileToBase64(imageFile);
+      let src: string;
+      let mdSrc: string | undefined;
+      const targetPath = docPathRef.current;
+      if (targetPath) {
+        const saved = await ipc.saveImageAssetForPath({
+          docPath: targetPath,
+          originalName: imageFile.name || "clipboard.png",
+          base64Data: b64,
+        });
+        const archiveNotice = attachmentArchiveMessage(saved.markdownPath);
+        if (archiveNotice) {
+          pushToast({ message: archiveNotice, type: "success" });
+        }
+        // Keep the relative path in the document; only the DOM `src` uses
+        // the asset:// display URL.
+        mdSrc = saved.markdownPath;
+        src = ipc.isDesktopRuntime
+          ? resolveLocalImageUrl(saved.absolutePath)
+          : saved.markdownPath;
+      } else {
+        // Unsaved buffer: keep the image inline until the document gets a location.
+        src = `data:${imageFile.type || "image/png"};base64,${b64}`;
+      }
+      insertImageAttrs(inst, {
+        src,
+        alt: imageFile.name || "image",
+        mdSrc: mdSrc ?? null,
+        width: null,
+        height: null,
+      });
+    } catch (error) {
+      pushToast({
+        message: `粘贴图片失败：${rawErrorMessage(error)}`,
+        type: "error",
+      });
+    }
+  };
+
+  /**
+   * Reuse the original image node when the OS clipboard still holds the bitmap
+   * Noteva wrote and the target document shares the source attachment folder.
+   * Returns false when the token is stale or unusable so the caller archives
+   * the clipboard image through the normal paste path.
+   */
+  const tryRestoreCopiedImage = async (
+    inst: EditorInstance,
+    token: CopiedImageToken,
+    imageFile: File,
+    rawClipboardHtml: string,
+  ): Promise<boolean> => {
+    if (isExternalClipboardHtml(rawClipboardHtml, token.mdSrc)) return false;
+    const windows = isWindowsPlatform();
+    let clipboardSeq: number | null = null;
+    if (windows) {
+      try {
+        clipboardSeq = await ipc.clipboardSequenceNumber();
+      } catch {
+        clipboardSeq = null;
+      }
+    }
+    let imageWidth: number | null = null;
+    let imageHeight: number | null = null;
+    if (!windows) {
+      const dims = await measureImageDimensions(imageFile);
+      imageWidth = dims?.width ?? null;
+      imageHeight = dims?.height ?? null;
+    }
+    const valid = isCopiedImageTokenValid(token, {
+      hasImage: true,
+      hasExternalHtml: false,
+      clipboardSeq,
+      imageWidth,
+      imageHeight,
+      isWindows: windows,
+      now: Date.now(),
+    });
+    if (!valid) return false;
+    const targetPath = docPathRef.current;
+    if (!targetPath) return false;
+
+    if (canReuseCopiedImageReference(token.docPath, targetPath)) {
+      // Same document or same parent directory: the relative mdSrc still
+      // resolves, so insert the original node without writing a new asset.
+      insertImageAttrs(inst, {
+        src: token.mdSrc,
+        alt: token.alt,
+        mdSrc: token.mdSrc,
+        width: token.width,
+        height: token.height ?? null,
+      });
+      return true;
+    }
+
+    // Different directory: archive a copy under the target document's
+    // attachment folder so the original relative mdSrc does not break.
+    try {
+      const absolute = await ipc.authorizeDocumentImage(
+        token.docPath,
+        token.mdSrc,
+      );
+      if (!absolute) return false;
+      const saved = await ipc.saveImageAssetFromSource({
+        docPath: targetPath,
+        sourcePath: absolute,
+      });
+      const archiveNotice = attachmentArchiveMessage(saved.markdownPath);
+      if (archiveNotice) {
+        pushToast({ message: archiveNotice, type: "success" });
+      }
+      insertImageAttrs(inst, {
+        src: ipc.isDesktopRuntime
+          ? resolveLocalImageUrl(saved.absolutePath)
+          : saved.markdownPath,
+        alt: token.alt,
+        mdSrc: saved.markdownPath,
+        width: token.width,
+        height: token.height ?? null,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   return {
@@ -285,6 +469,49 @@ export function buildEditorConfig(
             naturalWidth: null,
             naturalHeight: null,
           });
+          return true;
+        },
+        // Ctrl/Cmd+C on exactly one selected image: local raster files go to
+        // the OS native bitmap clipboard through Rust; data-URL/SVG images
+        // use ClipboardItem; remote images keep default copy and never fetch.
+        copy: (view, event) => {
+          const selected = extractSingleSelectedImage(view.state);
+          if (!selected) return false;
+          const source = classifyImageCopySource(selected);
+          if (source === "remote") {
+            clearCopiedImageToken();
+            pushToast({ message: REMOTE_IMAGE_COPY_MESSAGE, type: "info" });
+            return false;
+          }
+          const fallback = buildImageClipboardFallback(selected);
+          if (event.clipboardData) {
+            event.clipboardData.setData("text/html", fallback.html);
+            event.clipboardData.setData("text/plain", fallback.plain);
+          }
+          event.preventDefault();
+          void (async () => {
+            const result = await copyDocumentImageToClipboard(selected, {
+              docPath: docPathRef.current,
+              isDesktop: ipc.isDesktopRuntime,
+              readImageDataUrl: (path, relPath) =>
+                ipc.readImageDataUrl(path, relPath),
+              copyImageToClipboard: (path, relPath) =>
+                ipc.copyImageToClipboard(path, relPath),
+            });
+            if (result.status === "copied") {
+              pushToast({
+                message: result.message,
+                type: result.method === "html-fallback" ? "info" : "success",
+              });
+            } else if (result.status === "remote") {
+              pushToast({ message: result.message, type: "info" });
+            } else {
+              pushToast({
+                message: `复制图片失败：${result.message}`,
+                type: "error",
+              });
+            }
+          })();
           return true;
         },
         compositionstart: () => {
@@ -617,44 +844,26 @@ export function buildEditorConfig(
         const inst = editorRef.current;
         if (!inst || readOnly) return false;
 
-        // 1. Archive pasted screenshot / image to local assets/ folder.
-        const files = Array.from(event.clipboardData?.files ?? []);
-        const imageFile = files.find((f) => f.type.startsWith("image/"));
+        // 1. Archive pasted screenshot / image to local assets/ folder, or
+        // restore the original image node when Noteva itself just copied it.
+        const imageFile = clipboardImageFile(event.clipboardData);
         if (imageFile) {
           event.preventDefault();
+          const rawClipboardHtml =
+            event.clipboardData?.getData("text/html") ?? "";
           void (async () => {
-            const b64 = await fileToBase64(imageFile);
-            let src: string;
-            let mdSrc: string | undefined;
-            const targetPath = docPathRef.current;
-            if (targetPath) {
-              const saved = await ipc.saveImageAssetForPath({
-                docPath: targetPath,
-                originalName: imageFile.name || "clipboard.png",
-                base64Data: b64,
-              });
-              const archiveNotice = attachmentArchiveMessage(saved.markdownPath);
-              if (archiveNotice) {
-                pushToast({ message: archiveNotice, type: "success" });
-              }
-              // Keep the relative path in the document; only the DOM `src` uses
-              // the asset:// display URL.
-              mdSrc = saved.markdownPath;
-              src = ipc.isDesktopRuntime
-                ? resolveLocalImageUrl(saved.absolutePath)
-                : saved.markdownPath;
-            } else {
-              // Unsaved buffer: keep the image inline until the document gets a location.
-              src = `data:${imageFile.type || "image/png"};base64,${b64}`;
+            const token = getCopiedImageToken();
+            if (token) {
+              const restored = await tryRestoreCopiedImage(
+                inst,
+                token,
+                imageFile,
+                rawClipboardHtml,
+              );
+              if (restored) return;
+              clearCopiedImageToken();
             }
-            inst
-              .chain()
-              .focus()
-              .insertContent({
-                type: "image",
-                attrs: { src, alt: imageFile.name || "image", mdSrc: mdSrc ?? null },
-              })
-              .run();
+            await archiveClipboardImage(inst, imageFile);
           })();
           return true;
         }

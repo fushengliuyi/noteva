@@ -16,7 +16,7 @@ import type {
   RecentFile,
   UnusedAsset,
 } from "../types/workspace";
-import type { NotevaIpcClient } from "./commands";
+import type { CopiedImagePayload, NotevaIpcClient } from "./commands";
 
 declare global {
   interface Window {
@@ -138,6 +138,17 @@ const tauriClient: NotevaIpcClient = {
 
   authorizeDocumentImage(docPath, src) {
     return invoke<string | null>("authorize_document_image", { docPath, src });
+  },
+
+  copyImageToClipboard(docPath, relPath) {
+    return invoke<CopiedImagePayload>("copy_image_to_clipboard", {
+      docPath,
+      relPath,
+    });
+  },
+
+  clipboardSequenceNumber() {
+    return invoke<number | null>("clipboard_sequence_number");
   },
 
   readNoteSummary(path) {
@@ -635,6 +646,16 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async authorizeDocumentImage() {
+      return null;
+    },
+
+    async copyImageToClipboard() {
+      throw new Error("浏览器预览不支持原生图片剪贴板，请使用系统复制");
+    },
+
+    async clipboardSequenceNumber() {
+      // Browser preview has no OS clipboard sequence counter; the frontend
+      // falls back to navigator.clipboard.write when isDesktopRuntime is false.
       return null;
     },
 

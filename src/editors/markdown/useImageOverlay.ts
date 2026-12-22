@@ -8,7 +8,7 @@ import {
 } from "react";
 import { NodeSelection } from "@tiptap/pm/state";
 import { pushToast } from "../../core/toastStore";
-import { loadViewerImageBlob } from "../../core/imageClipboard";
+import { copyDocumentImageToClipboard } from "../../core/imageClipboard";
 import { withViewerMode, withZoomStep } from "../../core/imageViewer";
 import { ipc } from "../../ipc/bridge";
 import type { EditorInstance } from "./helpers";
@@ -149,28 +149,56 @@ export function useImageOverlay(
   const copyViewerImage = async () => {
     if (!imageViewer) return;
     const viewer = imageViewer;
-    try {
-      const blob = await loadViewerImageBlob(
-        { src: viewer.src, mdSrc: viewer.mdSrc },
-        docPath ?? null,
-        ipc.isDesktopRuntime,
-        (path, relPath) => ipc.readImageDataUrl(path, relPath),
-      );
-      const type = blob.type || "image/png";
-      if (!type.startsWith("image/")) {
-        throw new Error(`不支持的图片格式：${type}`);
-      }
-      if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
-        throw new Error("当前环境不支持写入图片到剪贴板");
-      }
-      await navigator.clipboard.write([new ClipboardItem({ [type]: blob })]);
-      pushToast({ message: "已复制图片", type: "success" });
+    // The lightbox does not carry a width attribute; look the matching image
+    // node up so the restored node keeps its original width.
+    let width: string | null = null;
+    let matchedNode = false;
+    editorRef.current?.state.doc.descendants((node) => {
+      if (matchedNode) return false;
+      if (node.type.name !== "image") return true;
+      const attrs = node.attrs as Record<string, unknown>;
+      const nodeMdSrc = typeof attrs.mdSrc === "string" ? attrs.mdSrc : null;
+      const nodeSrc = typeof attrs.src === "string" ? attrs.src : "";
+      const sameMdSrc = Boolean(viewer.mdSrc && nodeMdSrc === viewer.mdSrc);
+      const sameSrc = Boolean(viewer.src && nodeSrc && nodeSrc === viewer.src);
+      if (!sameMdSrc && !sameSrc) return true;
+      matchedNode = true;
+      width =
+        typeof attrs.width === "string" && attrs.width ? attrs.width : null;
+      return false;
+    });
+    if (
+      !matchedNode &&
+      imageBar &&
+      ((viewer.mdSrc !== null && imageBar.mdSrc === viewer.mdSrc) ||
+        (viewer.src && imageBar.src === viewer.src))
+    ) {
+      width = imageBar.width;
+    }
+
+    const result = await copyDocumentImageToClipboard(
+      { src: viewer.src, mdSrc: viewer.mdSrc, alt: viewer.alt, width },
+      {
+        docPath: docPath ?? null,
+        isDesktop: ipc.isDesktopRuntime,
+        readImageDataUrl: (path, relPath) =>
+          ipc.readImageDataUrl(path, relPath),
+        copyImageToClipboard: (path, relPath) =>
+          ipc.copyImageToClipboard(path, relPath),
+      },
+    );
+    if (result.status === "copied") {
+      pushToast({
+        message: result.message,
+        type: result.method === "html-fallback" ? "info" : "success",
+      });
       setImageViewer((prev) =>
         prev && prev.src === viewer.src ? null : prev,
       );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      pushToast({ message: `复制图片失败：${message}`, type: "error" });
+    } else if (result.status === "remote") {
+      pushToast({ message: result.message, type: "info" });
+    } else {
+      pushToast({ message: `复制图片失败：${result.message}`, type: "error" });
     }
   };
 
