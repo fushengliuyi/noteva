@@ -867,14 +867,12 @@ mod tests {
             Some(&names(&["a.md", "b.md"]))
         );
         assert_eq!(prefs.manual_orders.len(), 2);
-        assert!(prefs
+        assert!(!prefs
             .manual_orders
-            .get(&sort_key(r"F:/Notes/docs"))
-            .is_none());
-        assert!(prefs
+            .contains_key(&sort_key(r"F:/Notes/docs")));
+        assert!(!prefs
             .manual_orders
-            .get(&sort_key(r"F:/Notes/docs/child"))
-            .is_none());
+            .contains_key(&sort_key(r"F:/Notes/docs/child")));
         assert_eq!(
             prefs.manual_orders.get(&sort_key(r"F:/Notes/other")),
             Some(&names(&["o.md"]))
@@ -882,8 +880,7 @@ mod tests {
         assert_eq!(prefs.folder_overrides.len(), 1);
         assert!(prefs
             .folder_overrides
-            .get(&sort_key(r"F:/Notes/other"))
-            .is_some());
+            .contains_key(&sort_key(r"F:/Notes/other")));
 
         // Removing a file only drops its own name from the parent list.
         db.remove_sort_state_under(r"F:\Notes\A.MD").unwrap();
@@ -927,10 +924,9 @@ mod tests {
             prefs.manual_orders.get(&sort_key(r"F:/Notes")),
             Some(&names(&["Guides", "a.md", "b.md"]))
         );
-        assert!(prefs
+        assert!(!prefs
             .manual_orders
-            .get(&sort_key(r"F:/Notes/docs"))
-            .is_none());
+            .contains_key(&sort_key(r"F:/Notes/docs")));
         assert_eq!(
             prefs
                 .manual_orders
@@ -1004,10 +1000,9 @@ mod tests {
         db.rename_sort_state_under(r"F:\Notes\c.md", r"F:\Notes\fresh\c.md")
             .unwrap();
         let prefs = db.get_sidebar_sort_prefs().unwrap();
-        assert!(prefs
+        assert!(!prefs
             .manual_orders
-            .get(&sort_key(r"F:/Notes/fresh"))
-            .is_none());
+            .contains_key(&sort_key(r"F:/Notes/fresh")));
         assert!(!prefs.manual_orders.contains_key(&sort_key(r"F:/Notes")));
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();

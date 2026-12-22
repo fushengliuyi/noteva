@@ -2317,7 +2317,7 @@ mod tests {
         let guides = vault.join("Guides");
         let other = vault.join("other");
         fs::create_dir_all(&child).unwrap();
-        fs::create_dir_all(&guides.join("child")).unwrap();
+        fs::create_dir_all(guides.join("child")).unwrap();
         fs::create_dir_all(&other).unwrap();
         let mut allowed = AllowedPaths::default();
         allowed.grant(&vault).unwrap();
