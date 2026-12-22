@@ -325,9 +325,147 @@ fn is_atx_heading(rest: &str) -> bool {
     matches!(bytes.get(hashes), None | Some(b' ') | Some(b'\t'))
 }
 
+/// CommonMark thematic break: `***`, `---`, `___` with optional inner spaces.
+fn is_thematic_break(rest: &str) -> bool {
+    let trimmed = rest.trim_end();
+    let bytes = trimmed.as_bytes();
+    let mark = match bytes.first() {
+        Some(b'*') => b'*',
+        Some(b'-') => b'-',
+        Some(b'_') => b'_',
+        _ => return false,
+    };
+    let mut count = 0usize;
+    for &byte in bytes {
+        if byte == b' ' || byte == b'\t' {
+            continue;
+        }
+        if byte != mark {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+/// Setext heading underline: a run of `=` or `-` only (no inner spaces).
+fn is_setext_underline(rest: &str) -> bool {
+    let trimmed = rest.trim_end();
+    let bytes = trimmed.as_bytes();
+    let first = match bytes.first() {
+        Some(b'=') => b'=',
+        Some(b'-') => b'-',
+        _ => return false,
+    };
+    bytes.iter().all(|&byte| byte == first)
+}
+
+/// Single-line link reference definition like `[label]: dest "title"`.
+fn is_reference_definition(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return false;
+    }
+    let Some(close) = rest.find(']') else {
+        return false;
+    };
+    if close <= 1 || bytes.get(close + 1) != Some(&b':') {
+        return false;
+    }
+    !rest[close + 2..].trim_start().is_empty()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ListMarker {
+    /// Content column relative to the blockquote content origin.
+    content_column: usize,
+    /// Byte offset in `rest` where the list item content begins.
+    content_offset: usize,
+    ordered: bool,
+    start_number: usize,
+    empty: bool,
+}
+
+/// Parse a bullet (`-`, `+`, `*`) or ordered (`1.`, `1)`) list marker. The
+/// content column is marker start + marker width + 1–4 padding columns
+/// (CommonMark: more than 4 spaces falls back to a single space of padding).
+fn parse_list_marker(rest: &str, indent_width: usize) -> Option<ListMarker> {
+    let bytes = rest.as_bytes();
+    let first = *bytes.first()?;
+    let marker_width;
+    let mut ordered = false;
+    let mut start_number = 0usize;
+    if matches!(first, b'-' | b'+' | b'*') {
+        marker_width = 1;
+    } else if first.is_ascii_digit() {
+        let mut digits = 0usize;
+        while digits < bytes.len() && digits < 10 && bytes[digits].is_ascii_digit() {
+            digits += 1;
+        }
+        if digits > 9 {
+            return None;
+        }
+        let delimiter = *bytes.get(digits)?;
+        if delimiter != b'.' && delimiter != b')' {
+            return None;
+        }
+        marker_width = digits + 1;
+        ordered = true;
+        start_number = rest[..digits].parse::<usize>().ok()?;
+    } else {
+        return None;
+    }
+    if let Some(&after) = bytes.get(marker_width) {
+        if after != b' ' && after != b'\t' {
+            return None;
+        }
+    }
+
+    let marker_end_column = indent_width + marker_width;
+    let mut index = marker_width;
+    let mut padding = 0usize;
+    while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+        if bytes[index] == b'\t' {
+            padding += 4 - ((marker_end_column + padding) % 4);
+        } else {
+            padding += 1;
+        }
+        index += 1;
+    }
+    let has_content = !rest[index..].trim().is_empty();
+    if !has_content {
+        return Some(ListMarker {
+            content_column: marker_end_column + 1,
+            content_offset: rest.len(),
+            ordered,
+            start_number,
+            empty: true,
+        });
+    }
+    if padding <= 4 {
+        Some(ListMarker {
+            content_column: marker_end_column + padding,
+            content_offset: index,
+            ordered,
+            start_number,
+            empty: false,
+        })
+    } else {
+        Some(ListMarker {
+            content_column: marker_end_column + 1,
+            content_offset: marker_width + 1,
+            ordered,
+            start_number,
+            empty: false,
+        })
+    }
+}
+
 /// Ranges that must never be rewritten: YAML frontmatter, fenced code blocks
 /// (including fences inside blockquotes and nested prefixes), CommonMark
-/// four-space indented code blocks, HTML comments and inline code spans.
+/// four-space indented code blocks (accounting for setext/thematic-break block
+/// boundaries and list item content columns), HTML comments and inline code
+/// spans.
 fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut lines: Vec<(usize, usize, &str)> = Vec::new();
@@ -365,6 +503,8 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut fence: Option<(u8, usize, usize, usize)> = None;
     let mut comment_start: Option<usize> = None;
     let mut paragraph_open = false;
+    let mut last_quote_depth: Option<usize> = None;
+    let mut list_stack: Vec<usize> = Vec::new();
     let mut index = first_content_line;
     while index < lines.len() {
         let (line_start, line_end, line) = lines[index];
@@ -417,10 +557,19 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
 
-        // CommonMark indented code (4 columns after any blockquote prefix)
-        // cannot interrupt a paragraph, but at a block start every 4-space
-        // line is code.
-        if width >= 4 && !paragraph_open {
+        if last_quote_depth != Some(depth) {
+            list_stack.clear();
+            last_quote_depth = Some(depth);
+        }
+        while list_stack.last().map(|column| *column > width).unwrap_or(false) {
+            list_stack.pop();
+        }
+        let container_indent = list_stack.last().copied().unwrap_or(0);
+        let relative_indent = width.saturating_sub(container_indent);
+
+        // CommonMark indented code (4 columns past any blockquote and list
+        // container prefix) cannot interrupt a paragraph.
+        if relative_indent >= 4 && !paragraph_open {
             ranges.push((line_start, line_end));
             index += 1;
             continue;
@@ -442,6 +591,33 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
             }
         }
 
+        let can_start_block = relative_indent <= 3;
+        // Thematic breaks and Setext heading underlines are leaf blocks: they
+        // close any open paragraph, so an indented line after them is code.
+        if can_start_block && is_thematic_break(rest) {
+            paragraph_open = false;
+            index += 1;
+            continue;
+        }
+        if can_start_block && paragraph_open && is_setext_underline(rest) {
+            paragraph_open = false;
+            index += 1;
+            continue;
+        }
+
+        let paragraph_was_open = paragraph_open;
+        let mut marker: Option<ListMarker> = None;
+        if can_start_block {
+            if let Some(candidate) = parse_list_marker(rest, width) {
+                let interrupts_paragraph = paragraph_was_open
+                    && ((candidate.ordered && candidate.start_number != 1) || candidate.empty);
+                if !interrupts_paragraph {
+                    marker = Some(candidate);
+                    list_stack.push(candidate.content_column);
+                }
+            }
+        }
+
         let mut search = 0usize;
         while let Some(found) = rest[search..].find("<!--") {
             let open = line_start + rest_start + search + found;
@@ -454,9 +630,25 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
                 break;
             }
         }
-        let trimmed = rest.trim_start();
-        paragraph_open =
-            comment_start.is_none() && !trimmed.starts_with("<!--") && !is_atx_heading(rest);
+
+        let block_content = match marker {
+            Some(marker) => &rest[marker.content_offset..],
+            None => rest,
+        };
+        let block_trimmed = block_content.trim_start();
+        if can_start_block
+            && marker.is_none()
+            && !paragraph_was_open
+            && is_reference_definition(rest)
+        {
+            paragraph_open = false;
+        } else {
+            paragraph_open = comment_start.is_none()
+                && !block_content.trim().is_empty()
+                && !block_trimmed.starts_with("<!--")
+                && !(can_start_block && is_atx_heading(block_content))
+                && !(can_start_block && is_thematic_break(block_content));
+        }
         index += 1;
     }
     if let Some((_, _, fence_start, _)) = fence {
@@ -1986,6 +2178,113 @@ mod tests {
         // A 4-space line continuing an open paragraph is not an indented code
         // block, so its reference is still rewritten.
         assert!(result.content.contains("![lazy](../assets/indented.png)"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scanner_skips_indented_code_after_thematic_breaks_and_setext_headings() {
+        let root = temp_root("scanner-leaf-blocks");
+        let doc = root.join("a.md");
+        write(&root.join("assets/indented.png"), "png");
+        write(&root.join("assets/also-indented.png"), "png");
+        write(&root.join("assets/real.png"), "png");
+        write(&doc, "");
+        let raw = concat!(
+            "***\n",
+            "    ![indented](assets/indented.png)\n",
+            "\n",
+            "![real](assets/real.png)\n",
+            "\n",
+            "Title\n",
+            "---\n",
+            "    ![also-indented](assets/also-indented.png)\n",
+            "\n",
+            "Title\n",
+            "===\n",
+            "    ![indented](assets/indented.png)\n",
+        );
+        let new_dir = root.join("moved");
+        fs::create_dir_all(&new_dir).unwrap();
+        let moves = vec![PathMove {
+            from: doc.clone(),
+            to: new_dir.join("a.md"),
+        }];
+        let result = rewrite_markdown_text(raw, &doc, &new_dir.join("a.md"), &moves);
+        assert!(
+            result.content.contains("    ![indented](assets/indented.png)"),
+            "indented code after thematic break/setext underline untouched"
+        );
+        assert!(
+            result
+                .content
+                .contains("    ![also-indented](assets/also-indented.png)"),
+            "indented code after setext underline untouched"
+        );
+        assert!(
+            result.content.contains("![real](../assets/real.png)"),
+            "real reference rewritten"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scanner_keeps_list_continuation_paragraphs_rewritable() {
+        let root = temp_root("scanner-list-continuation");
+        let doc = root.join("a.md");
+        write(&root.join("assets/nested.png"), "png");
+        write(&root.join("assets/x.png"), "png");
+        write(&root.join("assets/real.png"), "png");
+        write(&root.join("assets/code.png"), "png");
+        write(&doc, "");
+        let raw = concat!(
+            "- outer\n",
+            "  - inner\n",
+            "\n",
+            "    ![nested](assets/nested.png)\n",
+            "\n",
+            "![real](assets/real.png)\n",
+            "\n",
+            "- item\n",
+            "\n",
+            "    ![x](assets/x.png)\n",
+            "\n",
+            "10. item\n",
+            "\n",
+            "    ![x2](assets/x.png)\n",
+            "\n",
+            "- item\n",
+            "\n",
+            "      ![code](assets/code.png)\n",
+        );
+        let new_dir = root.join("moved");
+        fs::create_dir_all(&new_dir).unwrap();
+        let moves = vec![PathMove {
+            from: doc.clone(),
+            to: new_dir.join("a.md"),
+        }];
+        let result = rewrite_markdown_text(raw, &doc, &new_dir.join("a.md"), &moves);
+        assert!(
+            result
+                .content
+                .contains("    ![nested](../assets/nested.png)"),
+            "nested list continuation paragraph rewritten"
+        );
+        assert!(
+            result.content.contains("![real](../assets/real.png)"),
+            "real reference rewritten"
+        );
+        assert!(
+            result.content.contains("    ![x](../assets/x.png)"),
+            "bullet continuation paragraph rewritten"
+        );
+        assert!(
+            result.content.contains("    ![x2](../assets/x.png)"),
+            "ordered list continuation paragraph rewritten"
+        );
+        assert!(
+            result.content.contains("      ![code](assets/code.png)"),
+            "six-space indented code inside list item untouched"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

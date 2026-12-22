@@ -210,6 +210,80 @@ describe("planMarkdownExport", () => {
     expect(plan.content).toContain("![after](assets/after.png)");
   });
 
+  it("skips indented code blocks after thematic breaks and Setext headings (P1-4)", () => {
+    const thematic = [
+      "***",
+      "    ![indented](assets/indented.png)",
+      "",
+      "![real](assets/real.png)",
+    ].join("\n");
+    const thematicPlan = planMarkdownExport(thematic, ["indented.png"]);
+    expect(thematicPlan.attachments).toEqual([
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(thematicPlan.content).toContain(
+      "    ![indented](assets/indented.png)",
+    );
+    expect(thematicPlan.content).toContain("![real](assets/real.png)");
+    expect(thematicPlan.content).not.toContain("%20%282%29");
+
+    const setext = [
+      "Title",
+      "---",
+      "    ![indented](assets/indented.png)",
+      "",
+      "Title",
+      "===",
+      "    ![also-indented](assets/also-indented.png)",
+    ].join("\n");
+    const setextPlan = planMarkdownExport(setext, ["indented.png"]);
+    expect(setextPlan.attachments).toEqual([]);
+    expect(setextPlan.content).toBe(setext);
+  });
+
+  it("keeps list continuation paragraphs rewritable while protecting indented code (P2)", () => {
+    const nested = [
+      "- outer",
+      "  - inner",
+      "",
+      "    ![nested](assets/nested.png)",
+      "",
+      "![real](assets/real.png)",
+    ].join("\n");
+    const nestedPlan = planMarkdownExport(nested, ["nested.png"]);
+    expect(nestedPlan.attachments).toEqual([
+      { sourceRef: "assets/nested.png", fileName: "nested (2).png" },
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(nestedPlan.content).toContain("assets/nested%20%282%29.png");
+    expect(nestedPlan.content).toContain("![real](assets/real.png)");
+
+    const bullet = "- item\n\n    ![x](assets/x.png)";
+    expect(planMarkdownExport(bullet).attachments).toEqual([
+      { sourceRef: "assets/x.png", fileName: "x.png" },
+    ]);
+
+    const ordered = "10. item\n\n    ![x](assets/x.png)";
+    expect(planMarkdownExport(ordered).attachments).toEqual([
+      { sourceRef: "assets/x.png", fileName: "x.png" },
+    ]);
+
+    const listCode = [
+      "- item",
+      "",
+      "      ![code](assets/code.png)",
+      "",
+      "![real](assets/real.png)",
+    ].join("\n");
+    const listCodePlan = planMarkdownExport(listCode);
+    expect(listCodePlan.attachments).toEqual([
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(listCodePlan.content).toContain(
+      "      ![code](assets/code.png)",
+    );
+  });
+
   it("keeps missing references in the plan and reports the missing count in toast text", () => {
     const markdown = "![存在](assets/a.png)\n![缺失](assets/missing.png)";
     const plan = planMarkdownExport(markdown);

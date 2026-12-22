@@ -460,10 +460,135 @@ function isAtxHeading(rest: string): boolean {
   return next === undefined || next === " " || next === "\t";
 }
 
+/** CommonMark thematic break: `***`, `---`, `___` with optional inner spaces. */
+function isThematicBreak(rest: string): boolean {
+  const trimmed = rest.trimEnd();
+  if (trimmed.length === 0) return false;
+  const mark = trimmed[0];
+  if (mark !== "*" && mark !== "-" && mark !== "_") return false;
+  let count = 0;
+  for (const ch of trimmed) {
+    if (ch === " " || ch === "\t") continue;
+    if (ch !== mark) return false;
+    count += 1;
+  }
+  return count >= 3;
+}
+
+/** Setext heading underline: a run of `=` or `-` only (no inner spaces). */
+function isSetextUnderline(rest: string): boolean {
+  const trimmed = rest.trimEnd();
+  if (trimmed.length === 0) return false;
+  const mark = trimmed[0];
+  if (mark !== "=" && mark !== "-") return false;
+  for (let index = 1; index < trimmed.length; index += 1) {
+    if (trimmed[index] !== mark) return false;
+  }
+  return true;
+}
+
+/** Single-line link reference definition like `[label]: dest "title"`. */
+function isReferenceDefinition(rest: string): boolean {
+  if (!rest.startsWith("[")) return false;
+  const close = rest.indexOf("]");
+  if (close <= 1) return false;
+  if (rest[close + 1] !== ":") return false;
+  return rest.slice(close + 2).trimStart().length > 0;
+}
+
+interface ListMarker {
+  /** Content column relative to the blockquote content origin. */
+  contentColumn: number;
+  /** Offset in `rest` where the list item content begins. */
+  contentOffset: number;
+  ordered: boolean;
+  startNumber: number | null;
+  empty: boolean;
+}
+
+/**
+ * Parse a bullet (`-`, `+`, `*`) or ordered (`1.`, `1)`) list marker. The
+ * content column is marker start + marker width + 1–4 padding columns
+ * (CommonMark: more than 4 spaces falls back to a single space of padding).
+ */
+function parseListMarker(rest: string, indentWidth: number): ListMarker | null {
+  if (rest.length === 0) return null;
+  const first = rest[0];
+  let markerWidth: number;
+  let ordered = false;
+  let startNumber: number | null = null;
+  if (first === "-" || first === "+" || first === "*") {
+    markerWidth = 1;
+  } else if (first >= "0" && first <= "9") {
+    let digits = 0;
+    while (
+      digits < rest.length &&
+      digits < 10 &&
+      rest[digits] >= "0" &&
+      rest[digits] <= "9"
+    ) {
+      digits += 1;
+    }
+    if (digits > 9) return null;
+    const delimiter = rest[digits];
+    if (delimiter !== "." && delimiter !== ")") return null;
+    markerWidth = digits + 1;
+    ordered = true;
+    startNumber = Number.parseInt(rest.slice(0, digits), 10);
+  } else {
+    return null;
+  }
+  const after = rest[markerWidth];
+  if (after !== undefined && after !== " " && after !== "\t") return null;
+
+  const markerEndColumn = indentWidth + markerWidth;
+  let index = markerWidth;
+  let padding = 0;
+  while (
+    index < rest.length &&
+    (rest[index] === " " || rest[index] === "\t")
+  ) {
+    if (rest[index] === "\t") {
+      padding += 4 - ((markerEndColumn + padding) % 4);
+    } else {
+      padding += 1;
+    }
+    index += 1;
+  }
+  const hasContent = rest.slice(index).trim().length > 0;
+  if (!hasContent) {
+    return {
+      contentColumn: markerEndColumn + 1,
+      contentOffset: rest.length,
+      ordered,
+      startNumber,
+      empty: true,
+    };
+  }
+  if (padding <= 4) {
+    return {
+      contentColumn: markerEndColumn + padding,
+      contentOffset: index,
+      ordered,
+      startNumber,
+      empty: false,
+    };
+  }
+  return {
+    contentColumn: markerEndColumn + 1,
+    contentOffset: markerWidth + 1,
+    ordered,
+    startNumber,
+    empty: false,
+  };
+}
+
 /**
  * Ranges that must never be rewritten: YAML frontmatter, fenced code blocks
  * (including fences inside blockquotes and nested prefixes), CommonMark
- * four-space indented code blocks, HTML comments and inline code spans.
+ * four-space indented code blocks (accounting for setext/thematic-break block
+ * boundaries and list item content columns), HTML comments and inline code
+ * spans.
  */
 function protectedRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
@@ -503,6 +628,8 @@ function protectedRanges(text: string): Array<[number, number]> {
   } | null = null;
   let commentStart: number | null = null;
   let paragraphOpen = false;
+  let lastQuoteDepth: number | null = null;
+  const listStack: number[] = [];
 
   let index = firstContentLine;
   while (index < lines.length) {
@@ -561,9 +688,23 @@ function protectedRanges(text: string): Array<[number, number]> {
       continue;
     }
 
-    // CommonMark indented code (4 columns after any blockquote prefix) cannot
-    // interrupt a paragraph, but at a block start every 4-space line is code.
-    if (indent.width >= 4 && !paragraphOpen) {
+    if (depth !== lastQuoteDepth) {
+      listStack.length = 0;
+      lastQuoteDepth = depth;
+    }
+    while (
+      listStack.length > 0 &&
+      listStack[listStack.length - 1] > indent.width
+    ) {
+      listStack.pop();
+    }
+    const containerIndent =
+      listStack.length > 0 ? listStack[listStack.length - 1] : 0;
+    const relativeIndent = indent.width - containerIndent;
+
+    // CommonMark indented code (4 columns past any blockquote and list
+    // container prefix) cannot interrupt a paragraph.
+    if (relativeIndent >= 4 && !paragraphOpen) {
       ranges.push([lineStart, lineEnd]);
       index += 1;
       continue;
@@ -585,6 +726,37 @@ function protectedRanges(text: string): Array<[number, number]> {
       }
     }
 
+    const canStartBlock = relativeIndent <= 3;
+    // Thematic breaks and Setext heading underlines are leaf blocks: they
+    // close any open paragraph, so an indented line after them is code.
+    if (canStartBlock && isThematicBreak(rest)) {
+      paragraphOpen = false;
+      index += 1;
+      continue;
+    }
+    if (canStartBlock && paragraphOpen && isSetextUnderline(rest)) {
+      paragraphOpen = false;
+      index += 1;
+      continue;
+    }
+
+    const paragraphWasOpen = paragraphOpen;
+    let marker: ListMarker | null = null;
+    if (canStartBlock) {
+      const candidate = parseListMarker(rest, indent.width);
+      if (
+        candidate &&
+        !(
+          paragraphWasOpen &&
+          ((candidate.ordered && candidate.startNumber !== 1) ||
+            candidate.empty)
+        )
+      ) {
+        marker = candidate;
+        listStack.push(marker.contentColumn);
+      }
+    }
+
     let search = 0;
     while (true) {
       const found = rest.indexOf("<!--", search);
@@ -601,9 +773,25 @@ function protectedRanges(text: string): Array<[number, number]> {
       }
     }
 
-    const trimmed = rest.trimStart();
-    paragraphOpen =
-      commentStart === null && !trimmed.startsWith("<!--") && !isAtxHeading(rest);
+    const blockContent = marker
+      ? rest.slice(marker.contentOffset)
+      : rest;
+    const blockTrimmed = blockContent.trimStart();
+    if (
+      canStartBlock &&
+      marker === null &&
+      !paragraphWasOpen &&
+      isReferenceDefinition(rest)
+    ) {
+      paragraphOpen = false;
+    } else {
+      paragraphOpen =
+        commentStart === null &&
+        blockContent.trim() !== "" &&
+        !blockTrimmed.startsWith("<!--") &&
+        !(canStartBlock && isAtxHeading(blockContent)) &&
+        !(canStartBlock && isThematicBreak(blockContent));
+    }
     index += 1;
   }
   if (fence) ranges.push([fence.start, text.length]);
