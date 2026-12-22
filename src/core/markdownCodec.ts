@@ -433,12 +433,29 @@ function findHtmlTagEnd(src: string, start: number): number {
   return -1;
 }
 
+// Raw-text elements whose content is not parsed as markup (matches the
+// balanced-markup scanner in htmlBlock.ts). Their inner `</html>`, `<html>` or
+// `<!--` strings are text, never document boundaries.
+const RAW_TEXT_HTML_TAGS = new Set(["script", "style", "textarea", "title"]);
+
+function findRawTextClose(src: string, tag: string, from: number): number {
+  const closeRe = new RegExp(
+    `</\\s*${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*>`,
+    "i",
+  );
+  const match = closeRe.exec(src.slice(from));
+  if (!match) return -1;
+  return from + match.index + match[0].length;
+}
+
 function findMatchingHtmlClose(
   src: string,
   tag: string,
   from: number,
+  initialDepth = 1,
 ): number {
-  let depth = 1;
+  const target = tag.toLowerCase();
+  let depth = initialDepth;
   let i = from;
   while (i < src.length) {
     const lt = src.indexOf("<", i);
@@ -449,27 +466,117 @@ function findMatchingHtmlClose(
       i = commentEnd + 3;
       continue;
     }
-    const closeMatch = new RegExp(
-      `^<\\s*(\\/?)\\s*${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[\\s/>])`,
-      "i",
-    ).exec(src.slice(lt));
-    if (!closeMatch) {
+    if (src[lt + 1] === "!" || src[lt + 1] === "?") {
+      // Declarations such as doctype and processing instructions.
+      const declEnd = findHtmlTagEnd(src, lt);
+      if (declEnd < 0) return -1;
+      i = declEnd;
+      continue;
+    }
+    const anyTag = /^<\s*(\/?)\s*([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])/.exec(
+      src.slice(lt),
+    );
+    if (!anyTag) {
       i = lt + 1;
       continue;
     }
     const end = findHtmlTagEnd(src, lt);
     if (end < 0) return -1;
-    const closing = closeMatch[1] === "/";
-    const raw = src.slice(lt, end);
-    if (closing) {
-      depth -= 1;
-      if (depth === 0) return end;
-    } else if (!/\/\s*>$/.test(raw) && !VOID_HTML_TAGS.has(tag)) {
-      depth += 1;
+    const closing = anyTag[1] === "/";
+    const name = anyTag[2].toLowerCase();
+    if (name === target) {
+      const raw = src.slice(lt, end);
+      if (closing) {
+        depth -= 1;
+        if (depth <= 0) return end;
+      } else if (!/\/\s*>$/.test(raw) && !VOID_HTML_TAGS.has(name)) {
+        depth += 1;
+      }
+      i = end;
+      continue;
     }
+    if (!closing && RAW_TEXT_HTML_TAGS.has(name)) {
+      // Skip the whole raw-text body up to its matching closing tag so quotes
+      // in scripts/styles and markup-like strings never end the document.
+      const rawClose = findRawTextClose(src, name, end);
+      if (rawClose < 0) return -1;
+      i = rawClose;
+      continue;
+    }
+    // Attributes were already consumed by findHtmlTagEnd (quotes aware), so
+    // `<` inside quoted values or text is never treated as a tag start.
     i = end;
   }
   return -1;
+}
+
+function trimTrailingWhitespace(src: string, end: number, floor: number): number {
+  let stop = end;
+  while (
+    stop > floor &&
+    (src[stop - 1] === "\n" ||
+      src[stop - 1] === "\r" ||
+      src[stop - 1] === " " ||
+      src[stop - 1] === "\t")
+  ) {
+    stop -= 1;
+  }
+  return stop;
+}
+
+/**
+ * End offset of a doctype-led HTML document that omits the `<html>` tag.
+ * Scans lexically (comments, quoted attributes and raw-text bodies skipped)
+ * until a blank line ends the Markdown HTML block, or the source ends. A
+ * `</html>` without an explicit `<html>` is already handled by
+ * findMatchingHtmlClose before this fallback runs.
+ */
+function findDoctypeDocumentEnd(
+  src: string,
+  from: number,
+  floor: number,
+): number {
+  let i = from;
+  const blankLine = /\n[ \t]*\r?\n/;
+  while (i < src.length) {
+    const lt = src.indexOf("<", i);
+    const textEnd = lt < 0 ? src.length : lt;
+    const blank = blankLine.exec(src.slice(i, textEnd));
+    if (blank) {
+      return trimTrailingWhitespace(src, i + blank.index, floor);
+    }
+    if (lt < 0) break;
+    if (src.startsWith("<!--", lt)) {
+      const commentEnd = src.indexOf("-->", lt + 4);
+      if (commentEnd < 0) break;
+      i = commentEnd + 3;
+      continue;
+    }
+    if (src[lt + 1] === "!" || src[lt + 1] === "?") {
+      const declEnd = findHtmlTagEnd(src, lt);
+      if (declEnd < 0) break;
+      i = declEnd;
+      continue;
+    }
+    const anyTag = /^<\s*(\/?)\s*([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])/.exec(
+      src.slice(lt),
+    );
+    if (!anyTag) {
+      i = lt + 1;
+      continue;
+    }
+    const end = findHtmlTagEnd(src, lt);
+    if (end < 0) break;
+    const name = anyTag[2].toLowerCase();
+    if (anyTag[1] !== "/" && RAW_TEXT_HTML_TAGS.has(name)) {
+      const rawClose = findRawTextClose(src, name, end);
+      if (rawClose < 0) break;
+      i = rawClose;
+      continue;
+    }
+    i = end;
+  }
+  return trimTrailingWhitespace(src, src.length, floor);
 }
 
 function leadingBlockTagStart(src: string): number {
@@ -506,23 +613,24 @@ const rawHtmlBlockExtension: TokenizerAndRendererExtension = {
     if (/^<!doctype\s+html(?=[\s>])/i.test(src.slice(start))) {
       const doctypeEnd = findHtmlTagEnd(src, start);
       if (doctypeEnd > 0) {
-        const htmlMatch = /<html(?=[\s/>])/i.exec(src.slice(doctypeEnd));
-        if (htmlMatch) {
-          const htmlStart = doctypeEnd + htmlMatch.index;
-          const htmlTagEnd = findHtmlTagEnd(src, htmlStart);
-          if (htmlTagEnd > 0) {
-            const closeEnd = findMatchingHtmlClose(src, "html", htmlTagEnd);
-            if (closeEnd > 0) {
-              const raw = src.slice(0, closeEnd);
-              const source = src.slice(start, closeEnd);
-              return {
-                type: "rawHtmlBlock",
-                raw,
-                source,
-                kind: classifyRawHtml(source),
-              } satisfies RawHtmlToken;
-            }
-          }
+        // Lexical scan from after the doctype: counts an explicit `<html>`
+        // when present, accepts a bare `</html>` when `<html>` was omitted,
+        // and skips script/style/textarea/title bodies plus quoted attrs.
+        let closeEnd = findMatchingHtmlClose(src, "html", doctypeEnd, 0);
+        if (closeEnd < 0) {
+          // HTML5 allows omitting `<html>`; keep the doctype through the end
+          // of the Markdown HTML block (blank line) or the source end.
+          closeEnd = findDoctypeDocumentEnd(src, doctypeEnd, start);
+        }
+        if (closeEnd > start) {
+          const raw = src.slice(0, closeEnd);
+          const source = src.slice(start, closeEnd);
+          return {
+            type: "rawHtmlBlock",
+            raw,
+            source,
+            kind: classifyRawHtml(source),
+          } satisfies RawHtmlToken;
         }
       }
     }
@@ -1095,12 +1203,59 @@ export function imageHeightAttr(attrs: JSONContent["attrs"]): string | null {
  */
 interface SerializeContext {
   rawSources: string[];
+  /** Lines of a multi-line raw source that were already prefixed/indented. */
+  rawLines: string[];
 }
+
+const RAW_PLACEHOLDER_PREFIX = "\uE000NOTEVA_RAW_";
+const RAW_LINE_PLACEHOLDER_PREFIX = "\uE000NOTEVA_RAWL_";
+const RAW_TOKEN_END = "\uE001";
+const RAW_PLACEHOLDER_RE = /\uE000NOTEVA_RAW_(\d+)\uE001/g;
 
 function protectRawSource(source: string, ctx?: SerializeContext): string {
   if (!ctx) return source;
   const index = ctx.rawSources.push(source) - 1;
-  return `\uE000NOTEVA_RAW_${index}\uE001`;
+  return `${RAW_PLACEHOLDER_PREFIX}${index}${RAW_TOKEN_END}`;
+}
+
+function protectRawLine(line: string, ctx?: SerializeContext): string {
+  if (!ctx) return line;
+  const index = ctx.rawLines.push(line) - 1;
+  return `${RAW_LINE_PLACEHOLDER_PREFIX}${index}${RAW_TOKEN_END}`;
+}
+
+function hasRawPlaceholder(text: string): boolean {
+  return text.includes(RAW_PLACEHOLDER_PREFIX);
+}
+
+/**
+ * Expand single-line raw placeholders into the source lines they stand for.
+ * The first source line continues the surrounding text; every later line is
+ * returned as its own entry so callers can prefix/indent it correctly.
+ */
+function expandRawPlaceholdersInLine(
+  line: string,
+  ctx: SerializeContext,
+): string[] {
+  const out: string[] = [];
+  let current = "";
+  let last = 0;
+  RAW_PLACEHOLDER_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = RAW_PLACEHOLDER_RE.exec(line))) {
+    current += line.slice(last, match.index);
+    const source = ctx.rawSources[Number(match[1])] ?? "";
+    const sourceLines = source.split("\n");
+    current += sourceLines[0];
+    for (let i = 1; i < sourceLines.length; i += 1) {
+      out.push(current);
+      current = sourceLines[i];
+    }
+    last = match.index + match[0].length;
+  }
+  current += line.slice(last);
+  out.push(current);
+  return out;
 }
 
 function serializeImage(
@@ -1228,11 +1383,34 @@ function serializeInline(
     .join("");
 }
 
-function indentBlock(text: string, prefix: string): string {
-  return text
-    .split("\n")
-    .map((line) => (line.length > 0 ? `${prefix}${line}` : prefix.trimEnd()))
-    .join("\n");
+function indentBlock(
+  text: string,
+  prefix: string,
+  ctx?: SerializeContext,
+): string {
+  if (!ctx || !hasRawPlaceholder(text)) {
+    return text
+      .split("\n")
+      .map((line) => (line.length > 0 ? `${prefix}${line}` : prefix.trimEnd()))
+      .join("\n");
+  }
+  const out: string[] = [];
+  for (const line of text.split("\n")) {
+    if (!hasRawPlaceholder(line)) {
+      out.push(line.length > 0 ? `${prefix}${line}` : prefix.trimEnd());
+      continue;
+    }
+    // Multi-line raw sources must be expanded before indenting so every
+    // continuation line gets the blockquote/list content-column prefix too.
+    // Each finished line is protected again so a later nesting level treats
+    // it as one line and the final `\n{3,}` collapse never touches it.
+    for (const part of expandRawPlaceholdersInLine(line, ctx)) {
+      const prefixed =
+        part.length > 0 ? `${prefix}${part}` : prefix.trimEnd();
+      out.push(protectRawLine(prefixed, ctx));
+    }
+  }
+  return out.join("\n");
 }
 
 type ColumnAlign = "left" | "center" | "right";
@@ -1379,10 +1557,10 @@ function serializeBlock(
         const collapsed = Boolean(node.attrs?.calloutCollapsed);
         // Obsidian-compatible: `> [!INFO]`, folded variant `> [!INFO]-`.
         const marker = `[!${callout.toUpperCase()}]${collapsed ? "-" : ""}`;
-        const body = inner.trim() ? `\n${indentBlock(inner, "> ")}` : "";
+        const body = inner.trim() ? `\n${indentBlock(inner, "> ", ctx)}` : "";
         return `> ${marker}${body}`;
       }
-      return indentBlock(inner, "> ");
+      return indentBlock(inner, "> ", ctx);
     }
     case "bulletList": {
       return (node.content ?? [])
@@ -1424,6 +1602,33 @@ function serializeBlock(
   }
 }
 
+function serializeListItemFirstChild(
+  lines: string[],
+  rendered: string,
+  indent: string,
+  marker: string,
+  contentIndent: string,
+  ctx?: SerializeContext,
+): void {
+  const firstPrefix = `${indent}${marker} `;
+  if (!ctx || !hasRawPlaceholder(rendered)) {
+    lines.push(`${firstPrefix}${rendered}`);
+    return;
+  }
+  const parts = rendered
+    .split("\n")
+    .flatMap((line) =>
+      hasRawPlaceholder(line)
+        ? expandRawPlaceholdersInLine(line, ctx)
+        : [line],
+    );
+  parts.forEach((part, idx) => {
+    const prefix = idx === 0 ? firstPrefix : contentIndent;
+    const prefixed = part.length > 0 ? `${prefix}${part}` : prefix.trimEnd();
+    lines.push(protectRawLine(prefixed, ctx));
+  });
+}
+
 function serializeListItem(
   item: JSONContent,
   marker: string,
@@ -1455,8 +1660,13 @@ function serializeListItem(
   ) {
     // `- ![[周报]]`: the parser inserted a leading empty paragraph so the
     // list item stayed valid; fold the next block onto the marker line.
-    lines.push(
-      `${indent}${marker} ${serializeBlock(children[1], listDepth, ctx)}`,
+    serializeListItemFirstChild(
+      lines,
+      serializeBlock(children[1], listDepth, ctx),
+      indent,
+      marker,
+      contentIndent,
+      ctx,
     );
     startIndex = 2;
   }
@@ -1472,13 +1682,22 @@ function serializeListItem(
     if (isNestedList(child)) {
       // Serialize the nested list relative to zero, then nest it under this
       // item's content column (2 spaces for `-`, 3 for `1.`, 4 for `10.`).
-      lines.push(indentBlock(serializeBlock(child, 0, ctx), contentIndent));
+      lines.push(
+        indentBlock(serializeBlock(child, 0, ctx), contentIndent, ctx),
+      );
     } else {
       const rendered = serializeBlock(child, listDepth, ctx);
       if (startIndex === 0 && idx === 0) {
-        lines.push(`${indent}${marker} ${rendered}`);
+        serializeListItemFirstChild(
+          lines,
+          rendered,
+          indent,
+          marker,
+          contentIndent,
+          ctx,
+        );
       } else {
-        lines.push(indentBlock(rendered, contentIndent));
+        lines.push(indentBlock(rendered, contentIndent, ctx));
       }
     }
   }
@@ -1489,7 +1708,7 @@ function serializeListItem(
  * Deterministically serialize a TipTap/ProseMirror JSON document back to CommonMark + GFM Markdown.
  */
 export function tiptapJsonToMarkdown(doc: JSONContent): string {
-  const ctx: SerializeContext = { rawSources: [] };
+  const ctx: SerializeContext = { rawSources: [], rawLines: [] };
   const nodes = (doc.content ?? []).filter(
     (node) =>
       !(
@@ -1512,6 +1731,10 @@ export function tiptapJsonToMarkdown(doc: JSONContent): string {
     joined += separator + block;
   });
   joined = joined.replace(/\n{3,}/g, "\n\n");
+  joined = joined.replace(
+    /\uE000NOTEVA_RAWL_(\d+)\uE001/g,
+    (_, index: string) => ctx.rawLines[Number(index)] ?? "",
+  );
   const restored = joined.replace(
     /\uE000NOTEVA_RAW_(\d+)\uE001/g,
     (_, index: string) => ctx.rawSources[Number(index)] ?? "",

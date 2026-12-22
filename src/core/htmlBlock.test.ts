@@ -155,6 +155,222 @@ describe("htmlBlock Markdown round trip", () => {
   });
 });
 
+describe("htmlBlock complete-document boundaries (fix round)", () => {
+  const parseRawSources = (md: string): string[] =>
+    Array.from(
+      md.matchAll(
+        /data-type="raw-html-block" data-raw-html-source="([0-9a-f]+)"/g,
+      ),
+    ).map((match) => decodeHtmlSource(match[1]));
+
+  const serializeSingle = (source: string): string =>
+    tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        { type: "rawHtmlBlock", attrs: { source, kind: "fallback" } },
+      ],
+    });
+
+  const rawTextBoundaryDocuments = [
+    [
+      "script containing </html>",
+      '<!doctype html>\n<html>\n<body>\n<script>const s = "</html>";</script>\n<p>after</p>\n</body>\n</html>',
+    ],
+    [
+      "script containing <html>",
+      '<!doctype html>\n<html>\n<body>\n<script>const s = "<html>";</script>\n<p>after</p>\n</body>\n</html>',
+    ],
+    [
+      "script containing an unclosed comment opener",
+      '<!doctype html>\n<html>\n<body>\n<script>const s = "<!--";</script>\n<p>after</p>\n</body>\n</html>',
+    ],
+    [
+      "style containing </html>",
+      '<!doctype html>\n<html>\n<head><style>.x::after{content:"</html>"}</style></head>\n<body><p>x</p></body>\n</html>',
+    ],
+    [
+      "quoted attribute containing </html>",
+      '<!doctype html>\n<html>\n<body>\n<div title="</html> ">x</div>\n<p>after</p>\n</body>\n</html>',
+    ],
+    [
+      "quoted attribute containing <html>",
+      '<!doctype html>\n<html>\n<body>\n<div data-x="<html>">x</div>\n<p>after</p>\n</body>\n</html>',
+    ],
+    [
+      "textarea and title containing </html>",
+      '<!doctype html>\n<html>\n<head><title></html></title></head>\n<body><textarea></html></textarea></body>\n</html>',
+    ],
+  ] as const;
+
+  for (const [name, source] of rawTextBoundaryDocuments) {
+    it(`captures the whole document when ${name}`, () => {
+      const md = `${source}\n`;
+      expect(isPlainTextHtmlSnippet(source)).toBe(true);
+      expect(parseRawSources(markdownToHtml(md))).toEqual([source]);
+      const serialized = serializeSingle(source);
+      expect(serialized).toBe(md);
+      expect(parseRawSources(markdownToHtml(serialized))).toEqual([source]);
+    });
+  }
+
+  it("keeps ordinary scripts and comments with html markers inside one block", () => {
+    const scriptDoc =
+      '<!doctype html>\n<html>\n<body>\n<script>console.log("ok")</script>\n<p>after</p>\n</body>\n</html>';
+    const commentDoc =
+      '<!doctype html>\n<html>\n<body>\n<!-- <html> and </html> -->\n<p>after</p>\n</body>\n</html>';
+    for (const source of [scriptDoc, commentDoc]) {
+      expect(parseRawSources(markdownToHtml(`${source}\n`))).toEqual([source]);
+    }
+  });
+
+  it("captures a doctype document that omits the <html> tag", () => {
+    const source = "<!doctype html>\n<title>Hi</title>\n<p>Hello</p>";
+    expect(isPlainTextHtmlSnippet(source)).toBe(true);
+    const md = `${source}\n`;
+    expect(parseRawSources(markdownToHtml(md))).toEqual([source]);
+    const serialized = serializeSingle(source);
+    expect(serialized).toBe(md);
+    expect(parseRawSources(markdownToHtml(serialized))).toEqual([source]);
+  });
+
+  it("stops an omitted-<html> doctype document at the blank line or closing tag", () => {
+    const source = "<!doctype html>\n<title>Hi</title>\n<p>Hello</p>";
+    const withTail = `${source}\n\n后续段落\n`;
+    const html = markdownToHtml(withTail);
+    expect(parseRawSources(html)).toEqual([source]);
+    expect(html).toContain("后续段落");
+
+    const closed = "<!doctype html>\n<title>Hi</title>\n</html>";
+    expect(parseRawSources(markdownToHtml(`${closed}\n`))).toEqual([closed]);
+
+    const withScript =
+      '<!doctype html>\n<title>Hi</title>\n<script>const x = "</html>";</script>\n<p>ok</p>';
+    expect(parseRawSources(markdownToHtml(`${withScript}\n`))).toEqual([
+      withScript,
+    ]);
+  });
+
+  const nestedSource = [
+    "<!doctype html>",
+    "<html>",
+    "<body><p>x</p></body>",
+    "</html>",
+  ].join("\n");
+
+  it("prefixes every line of a multi-line HTML block inside a blockquote", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "blockquote",
+          content: [
+            {
+              type: "rawHtmlBlock",
+              attrs: { source: nestedSource, kind: "fallback" },
+            },
+          ],
+        },
+      ],
+    });
+    expect(md).toBe(
+      "> <!doctype html>\n> <html>\n> <body><p>x</p></body>\n> </html>\n",
+    );
+    const parsed = parseRawSources(markdownToHtml(md));
+    expect(parsed).toEqual([nestedSource]);
+    expect(markdownToHtml(md)).toMatch(
+      /<blockquote>[\s\S]*data-type="raw-html-block"/,
+    );
+  });
+
+  it("indents continuation lines of a multi-line HTML block inside a list item", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "bulletList",
+          content: [
+            {
+              type: "listItem",
+              content: [
+                {
+                  type: "rawHtmlBlock",
+                  attrs: { source: nestedSource, kind: "fallback" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(md).toBe(
+      "- <!doctype html>\n  <html>\n  <body><p>x</p></body>\n  </html>\n",
+    );
+    const parsed = parseRawSources(markdownToHtml(md));
+    expect(parsed).toEqual([nestedSource]);
+    expect(markdownToHtml(md)).toMatch(
+      /<li>[\s\S]*data-type="raw-html-block"/,
+    );
+  });
+
+  it("keeps nested blockquote and list HTML blocks with blank lines intact", () => {
+    const spacedSource = [
+      "<!doctype html>",
+      "<html>",
+      "<body>",
+      "",
+      "",
+      "<p>x</p>",
+      "</body>",
+      "</html>",
+    ].join("\n");
+    const quote = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "blockquote",
+          content: [
+            {
+              type: "rawHtmlBlock",
+              attrs: { source: spacedSource, kind: "fallback" },
+            },
+          ],
+        },
+      ],
+    });
+    expect(quote).toBe(
+      spacedSource
+        .split("\n")
+        .map((line) => (line ? `> ${line}` : ">"))
+        .join("\n") + "\n",
+    );
+    expect(parseRawSources(markdownToHtml(quote))).toEqual([spacedSource]);
+
+    const list = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        {
+          type: "bulletList",
+          content: [
+            {
+              type: "listItem",
+              content: [
+                {
+                  type: "rawHtmlBlock",
+                  attrs: { source: spacedSource, kind: "fallback" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(list).toBe(
+      "- <!doctype html>\n  <html>\n  <body>\n\n\n  <p>x</p>\n  </body>\n  </html>\n",
+    );
+    expect(parseRawSources(markdownToHtml(list))).toEqual([spacedSource]);
+  });
+});
+
 describe("htmlBlock document builders", () => {
   it("builds a static preview with the CSP meta as the first head child", () => {
     const doc = buildHtmlBlockPreviewDocument(

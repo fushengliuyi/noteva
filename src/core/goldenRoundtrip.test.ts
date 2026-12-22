@@ -504,3 +504,54 @@ describe("Obsidian note embeds round trip", () => {
     }
   });
 });
+
+describe("raw HTML block full-pipeline boundaries", () => {
+  const fullDocs = [
+    "<!doctype html>\n<html lang=\"zh\">\n<head>\n<script>const a = \"</html>\";</script>\n<style>/* </html> */ body { color: red; }</style>\n<title>Hi</title>\n</head>\n<body><p data-x=\"<html>\">Hello</p><textarea></html></textarea></body>\n</html>\n",
+    "<html>\n<head>\n<script>if (a < b && c > d) { const t = `<html>`; }</script>\n</head>\n<body>\n<svg><path d=\"M0 0\"/></svg>\n</body>\n</html>\n",
+    "<!doctype html>\n<title>Hi</title>\n<p>Hello</p>\n",
+    "> <!doctype html>\n> <html>\n> <body><p>x</p></body>\n> </html>\n",
+    "- lead\n  <!doctype html>\n  <html>\n  <body><p>x</p></body>\n  </html>\n",
+  ];
+
+  it("round-trips complete documents through the full TipTap schema", () => {
+    for (const markdown of fullDocs) {
+      const once = roundTrip(markdown);
+      expect(once).toBe(markdown);
+      expect(roundTrip(once)).toBe(once);
+    }
+  });
+
+  it("keeps raw HTML blocks nested in blockquote and list items after the full round trip", () => {
+    const quoted = roundTrip(fullDocs[3]);
+    const quotedJson = htmlToJson(markdownToHtml(quoted)) as {
+      content?: { type?: string; content?: unknown[] }[];
+    };
+    expect(quotedJson.content?.[0]?.type).toBe("blockquote");
+    expect(
+      (quotedJson.content?.[0]?.content ?? []).some(
+        (node) => (node as { type?: string }).type === "rawHtmlBlock",
+      ),
+    ).toBe(true);
+
+    const listed = roundTrip(fullDocs[4]);
+    const listedJson = htmlToJson(markdownToHtml(listed)) as {
+      content?: { type?: string; content?: unknown[] }[];
+    };
+    const item = listedJson.content?.[0];
+    expect(item?.type).toBe("bulletList");
+    const walk = (node: {
+      type?: string;
+      attrs?: Record<string, unknown>;
+      content?: unknown[];
+    }): string[] =>
+      node.type === "rawHtmlBlock"
+        ? [String(node.attrs?.source ?? "")]
+        : (node.content ?? []).flatMap((child) =>
+            walk(child as { type?: string; attrs?: Record<string, unknown>; content?: unknown[] }),
+          );
+    expect(walk(item as { type?: string; attrs?: Record<string, unknown>; content?: unknown[] })).toEqual([
+      "<!doctype html>\n<html>\n<body><p>x</p></body>\n</html>",
+    ]);
+  });
+});
