@@ -17,7 +17,12 @@ import type {
   RecentFile,
   UnusedAsset,
 } from "../types/workspace";
-import type { CopiedImagePayload, NotevaIpcClient } from "./commands";
+import type {
+  CopiedImagePayload,
+  MarkdownExportLocation,
+  MarkdownExportPayload,
+  NotevaIpcClient,
+} from "./commands";
 
 declare global {
   interface Window {
@@ -56,6 +61,22 @@ const tauriClient: NotevaIpcClient = {
   pickExportHtmlLocation(defaultName) {
     return invoke<AuthorizedPath | null>("pick_export_html_location", {
       defaultName,
+    });
+  },
+
+  pickExportMarkdownLocation(defaultName, includeAssets) {
+    return invoke<MarkdownExportLocation | null>(
+      "pick_export_markdown_location",
+      { defaultName, includeAssets },
+    );
+  },
+
+  exportMarkdownCopy(params) {
+    return invoke<MarkdownExportPayload>("export_markdown_copy", {
+      targetPath: params.targetPath,
+      content: params.content,
+      sourceDocPath: params.sourceDocPath,
+      attachments: params.attachments,
     });
   },
 
@@ -394,6 +415,84 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       const path = input.replace(/\\/g, "/").replace(/\/+$/, "");
       const name = path.split("/").pop() ?? path;
       return { path, isDir: false, name };
+    },
+
+    async pickExportMarkdownLocation(defaultName, includeAssets) {
+      const suggested = `${DEMO_FOLDER}/${/\.(?:md|markdown)$/i.test(defaultName) ? defaultName : `${defaultName}.md`}`;
+      const input = window.prompt("导出到（浏览器预览请输入完整路径）", suggested);
+      if (!input) return null;
+      let path = input.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!/\.[^./]+$/.test(path.split("/").pop() ?? "")) {
+        path = `${path}.md`;
+      }
+      const name = path.split("/").pop() ?? path;
+      const existingAssets: string[] = [];
+      if (includeAssets) {
+        const parent = path.slice(0, path.lastIndexOf("/"));
+        const assetsPrefix = `${parent}/assets/`.toLowerCase();
+        for (const key of files.keys()) {
+          const normalized = key.replace(/\\/g, "/");
+          if (normalized.toLowerCase().startsWith(assetsPrefix)) {
+            const rest = normalized.slice(assetsPrefix.length);
+            if (rest && !rest.includes("/")) existingAssets.push(rest);
+          }
+        }
+      }
+      return { path, name, existingAssets };
+    },
+
+    async exportMarkdownCopy(params) {
+      const normalize = (value: string) => value.replace(/\\/g, "/");
+      const parentOf = (path: string) => {
+        const normalized = normalize(path);
+        const index = normalized.lastIndexOf("/");
+        return index >= 0 ? normalized.slice(0, index) : "";
+      };
+      const targetPath = normalize(params.targetPath);
+      files.set(targetPath, params.content);
+      if (params.attachments.length === 0) {
+        return { targetPath, copied: 0, missing: 0 };
+      }
+      let copied = 0;
+      let missing = 0;
+      const sourceDir = params.sourceDocPath
+        ? parentOf(params.sourceDocPath)
+        : null;
+      const assetsDir = `${parentOf(targetPath)}/assets`;
+      for (const attachment of params.attachments) {
+        if (!sourceDir) {
+          missing += 1;
+          continue;
+        }
+        const parts = sourceDir.split("/").filter(Boolean);
+        for (const part of attachment.sourceRef.replace(/\\/g, "/").split("/")) {
+          if (!part || part === ".") continue;
+          if (part === "..") {
+            if (parts.length <= 1) {
+              parts.length = 0;
+              break;
+            }
+            parts.pop();
+          } else {
+            parts.push(part);
+          }
+        }
+        const sourcePath = parts.join("/");
+        const sourceKey = Array.from(files.keys()).find((key) =>
+          sameMockPath(key, sourcePath),
+        );
+        const destPath = `${assetsDir}/${attachment.fileName}`;
+        const destExists = Array.from(files.keys()).some((key) =>
+          sameMockPath(key, destPath),
+        );
+        if (sourceKey === undefined || destExists) {
+          missing += 1;
+          continue;
+        }
+        files.set(destPath, files.get(sourceKey) ?? "");
+        copied += 1;
+      }
+      return { targetPath, copied, missing };
     },
 
     async writeExportFile(path, content) {

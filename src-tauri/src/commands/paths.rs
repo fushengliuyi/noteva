@@ -10,6 +10,9 @@ use crate::fs::atomic::{
     modified_ms, read_text_document, write_binary_atomic, write_file_atomic, ReadDocumentPayload,
     WriteDocumentPayload,
 };
+use crate::fs::export_md::{
+    export_markdown_copy_core, ExportMarkdownAttachment, ExportMarkdownPayload,
+};
 use crate::fs::relocate::{RelocatedAsset, RelocatedFile};
 use crate::fs::search::{search_workspace, SearchMatch};
 use crate::fs::tree::{scan_any_tree, FileNode};
@@ -384,6 +387,31 @@ pub async fn write_export_file(
     let target_for_write = target.clone();
     run_blocking(move || write_binary_atomic(&target_for_write, content.as_bytes())).await?;
     Ok(display)
+}
+
+/// Export a Markdown copy and its referenced local attachments. The target and
+/// its sibling `assets/` folder were granted by the save dialog; the copy is
+/// written first, then attachments are copied off the async runtime thread.
+#[tauri::command]
+pub async fn export_markdown_copy(
+    app: AppHandle,
+    target_path: String,
+    content: String,
+    source_doc_path: Option<String>,
+    attachments: Vec<ExportMarkdownAttachment>,
+) -> Result<ExportMarkdownPayload, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        export_markdown_copy_core(
+            &allowed,
+            &target_path,
+            &content,
+            source_doc_path.as_deref(),
+            &attachments,
+        )
+    })
+    .await
 }
 
 #[tauri::command]

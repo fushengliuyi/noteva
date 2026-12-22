@@ -1,0 +1,316 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  completeMarkdownExport,
+  isSameExportPath,
+  markdownExportFileName,
+  markdownExportToast,
+  planMarkdownExport,
+  prepareMarkdownExportRequest,
+} from "./markdownExport";
+
+describe("planMarkdownExport", () => {
+  it("text-only scope leaves markdown untouched and collects no attachments", () => {
+    const markdown =
+      "# 笔记\n\n![图](assets/a.png)\n\n![远程](https://example.com/a.png)\n";
+    const plan = planMarkdownExport(markdown, ["a.png"], "text");
+    expect(plan.content).toBe(markdown);
+    expect(plan.attachments).toEqual([]);
+  });
+
+  it("copies only referenced local attachments and leaves remote/data URLs untouched", () => {
+    const markdown = [
+      "![本地](assets/a.png)",
+      "![文档附件](./周报.assets/图.png)",
+      "[共享附件](../shared/report.pdf)",
+      "![远程](https://example.com/remote.png)",
+      "![数据](data:image/png;base64,AAAA)",
+      "[邮件](mailto:someone@example.com)",
+      "[锚点](#section)",
+    ].join("\n");
+    const plan = planMarkdownExport(markdown, [], "all");
+    expect(plan.attachments).toEqual([
+      { sourceRef: "assets/a.png", fileName: "a.png" },
+      { sourceRef: "周报.assets/图.png", fileName: "图.png" },
+      { sourceRef: "../shared/report.pdf", fileName: "report.pdf" },
+    ]);
+    expect(plan.content).toContain("![本地](assets/a.png)");
+    expect(plan.content).toContain("![文档附件](assets/图.png)");
+    expect(plan.content).toContain("[共享附件](assets/report.pdf)");
+    expect(plan.content).toContain("![远程](https://example.com/remote.png)");
+    expect(plan.content).toContain("![数据](data:image/png;base64,AAAA)");
+    expect(plan.content).toContain("[邮件](mailto:someone@example.com)");
+    expect(plan.content).toContain("[锚点](#section)");
+  });
+
+  it("dedupes repeated references and normalizes ./ and Windows backslashes", () => {
+    const markdown = [
+      "![一](assets/a.png)",
+      "![二](./assets/a.png)",
+      "![三](assets\\a.png)",
+      "![四](assets/./sub/../a.png)",
+    ].join("\n");
+    const plan = planMarkdownExport(markdown);
+    expect(plan.attachments).toEqual([
+      { sourceRef: "assets/a.png", fileName: "a.png" },
+    ]);
+    expect(plan.content).toBe(
+      [
+        "![一](assets/a.png)",
+        "![二](assets/a.png)",
+        "![三](assets/a.png)",
+        "![四](assets/a.png)",
+      ].join("\n"),
+    );
+  });
+
+  it("adds (2)-style suffixes for existing and in-batch name conflicts", () => {
+    const markdown = [
+      "![一](one/photo.png)",
+      "![二](two/photo.png)",
+      "![三](three/photo.png)",
+      "![四](four/photo.png)",
+    ].join("\n");
+    const plan = planMarkdownExport(markdown, ["photo.png", "PHOTO (2).PNG"]);
+    expect(plan.attachments.map((item) => item.fileName)).toEqual([
+      "photo (3).png",
+      "photo (4).png",
+      "photo (5).png",
+      "photo (6).png",
+    ]);
+    expect(plan.content).toContain("![一](assets/photo%20%283%29.png)");
+    expect(plan.content).toContain("![二](assets/photo%20%284%29.png)");
+    expect(plan.content).toContain("![三](assets/photo%20%285%29.png)");
+    expect(plan.content).toContain("![四](assets/photo%20%286%29.png)");
+  });
+
+  it("rewrites spaces, parentheses, Chinese and backslash paths safely", () => {
+    const markdown = [
+      "![中文](assets/报告(终).png)",
+      "![编码](assets/%E6%8A%A5%E5%91%8A%20%281%29.png)",
+      "![尖括号](<assets/图 1 (终).png>)",
+      "![反斜杠](assets\\子目录\\图.png)",
+      "![上级](../assets/图片.png)",
+      "![点目录](./笔记.assets/插图.png)",
+    ].join("\n");
+    const plan = planMarkdownExport(markdown);
+    expect(plan.attachments).toEqual([
+      { sourceRef: "assets/报告(终).png", fileName: "报告(终).png" },
+      { sourceRef: "assets/报告 (1).png", fileName: "报告 (1).png" },
+      { sourceRef: "assets/图 1 (终).png", fileName: "图 1 (终).png" },
+      { sourceRef: "assets/子目录/图.png", fileName: "图.png" },
+      { sourceRef: "../assets/图片.png", fileName: "图片.png" },
+      { sourceRef: "笔记.assets/插图.png", fileName: "插图.png" },
+    ]);
+    expect(plan.content).toContain("![中文](assets/报告%28终%29.png)");
+    expect(plan.content).toContain(
+      "![编码](assets/%E6%8A%A5%E5%91%8A%20%281%29.png)",
+    );
+    expect(plan.content).toContain("![尖括号](<assets/图 1 (终).png>)");
+    expect(plan.content).toContain("![反斜杠](assets/图.png)");
+    expect(plan.content).toContain("![上级](assets/图片.png)");
+    expect(plan.content).toContain("![点目录](assets/插图.png)");
+  });
+
+  it("handles HTML images, reference definitions and wiki image embeds", () => {
+    const markdown = [
+      '<img src="assets/photo one.png" alt="x">',
+      "[封面]: ./assets/cover.png \"标题\"",
+      "![[图.png|300]]",
+      "![[周报]]",
+    ].join("\n");
+    const plan = planMarkdownExport(markdown);
+    expect(plan.attachments).toEqual([
+      { sourceRef: "assets/photo one.png", fileName: "photo one.png" },
+      { sourceRef: "assets/cover.png", fileName: "cover.png" },
+      { sourceRef: "图.png", fileName: "图.png" },
+    ]);
+    expect(plan.content).toContain(
+      '<img src="assets/photo%20one.png" alt="x">',
+    );
+    expect(plan.content).toContain('[封面]: assets/cover.png "标题"');
+    expect(plan.content).toContain("![[assets/图.png|300]]");
+    expect(plan.content).toContain("![[周报]]");
+  });
+
+  it("skips references inside frontmatter, code fences, inline code and comments", () => {
+    const markdown = [
+      "---",
+      "cover: assets/front.png",
+      "---",
+      "`![inline](assets/inline.png)`",
+      "```md",
+      "![fenced](assets/fenced.png)",
+      "```",
+      "<!-- ![comment](assets/comment.png) -->",
+      "![真实](assets/real.png)",
+    ].join("\n");
+    const plan = planMarkdownExport(markdown);
+    expect(plan.attachments).toEqual([
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(plan.content).toContain("assets/front.png");
+    expect(plan.content).toContain("assets/inline.png");
+    expect(plan.content).toContain("assets/fenced.png");
+    expect(plan.content).toContain("assets/comment.png");
+    expect(plan.content).toContain("![真实](assets/real.png)");
+  });
+
+  it("keeps missing references in the plan and reports the missing count in toast text", () => {
+    const markdown = "![存在](assets/a.png)\n![缺失](assets/missing.png)";
+    const plan = planMarkdownExport(markdown);
+    expect(plan.attachments).toEqual([
+      { sourceRef: "assets/a.png", fileName: "a.png" },
+      { sourceRef: "assets/missing.png", fileName: "missing.png" },
+    ]);
+    expect(markdownExportToast({ missing: 1 })).toEqual({
+      message: "已导出，1 个图片或附件复制失败",
+      type: "warning",
+    });
+    expect(markdownExportToast({ missing: 0 })).toEqual({
+      message: "已导出 Markdown",
+      type: "success",
+    });
+  });
+});
+
+describe("markdownExport helpers", () => {
+  it("suggests .md names and compares Windows-style paths", () => {
+    expect(markdownExportFileName("周报.md")).toBe("周报.md");
+    expect(markdownExportFileName("周报.markdown")).toBe("周报.md");
+    expect(markdownExportFileName("周报")).toBe("周报.md");
+    expect(markdownExportFileName("notes.txt")).toBe("notes.md");
+    expect(isSameExportPath("F:\\Notes\\a.md", "f:/notes/a.md")).toBe(true);
+    expect(isSameExportPath("\\\\?\\F:\\Notes\\a.md", "F:/notes/a.md")).toBe(
+      true,
+    );
+    expect(isSameExportPath("F:/notes/a.md", "F:/notes/b.md")).toBe(false);
+    expect(isSameExportPath(null, "F:/notes/a.md")).toBe(false);
+  });
+
+  it("prepares a detached export request without mutating the session", () => {
+    const session = Object.freeze({
+      content: "![图](assets/a.png)",
+      path: "F:/notes/周报.md",
+    });
+    const request = prepareMarkdownExportRequest(
+      session,
+      "F:/export/周报.md",
+      [],
+      "all",
+    );
+    expect(request).toEqual({
+      targetPath: "F:/export/周报.md",
+      content: "![图](assets/a.png)",
+      sourceDocPath: "F:/notes/周报.md",
+      attachments: [{ sourceRef: "assets/a.png", fileName: "a.png" }],
+    });
+    expect(session).toEqual({
+      content: "![图](assets/a.png)",
+      path: "F:/notes/周报.md",
+    });
+  });
+});
+
+describe("completeMarkdownExport", () => {
+  it("keeps the active session untouched and reports attachment failures", async () => {
+    const session = Object.freeze({
+      content: "![图](assets/a.png)",
+      path: "F:/notes/周报.md",
+    });
+    const exportCopy = vi.fn().mockResolvedValue({ copied: 0, missing: 1 });
+    const notify = vi.fn();
+    const confirmOverwrite = vi.fn();
+
+    const outcome = await completeMarkdownExport(
+      session,
+      { path: "F:/export/周报.md", existingAssets: ["a.png"] },
+      "all",
+      {
+        confirmOverwrite,
+        exportCopy,
+        notify,
+        errorText: (err) => `导出失败：${String(err)}`,
+      },
+    );
+
+    expect(outcome).toBe("exported");
+    expect(confirmOverwrite).not.toHaveBeenCalled();
+    expect(exportCopy).toHaveBeenCalledWith({
+      targetPath: "F:/export/周报.md",
+      content: "![图](assets/a%20%282%29.png)",
+      sourceDocPath: "F:/notes/周报.md",
+      attachments: [{ sourceRef: "assets/a.png", fileName: "a (2).png" }],
+    });
+    expect(notify).toHaveBeenCalledWith(
+      "已导出，1 个图片或附件复制失败",
+      "warning",
+    );
+    // Frozen session proves the flow never mutates path/content/dirty state.
+    expect(session).toEqual({
+      content: "![图](assets/a.png)",
+      path: "F:/notes/周报.md",
+    });
+  });
+
+  it("requires confirmation before exporting onto the source file", async () => {
+    const session = Object.freeze({ content: "# 原文", path: "F:/notes/a.md" });
+    const exportCopy = vi.fn().mockResolvedValue({ copied: 0, missing: 0 });
+    const notify = vi.fn();
+    const confirmOverwrite = vi.fn().mockResolvedValue(false);
+
+    const cancelled = await completeMarkdownExport(
+      session,
+      { path: "f:\\notes\\a.md", existingAssets: [] },
+      "text",
+      {
+        confirmOverwrite,
+        exportCopy,
+        notify,
+        errorText: (err) => String(err),
+      },
+    );
+    expect(cancelled).toBe("cancelled");
+    expect(confirmOverwrite).toHaveBeenCalledWith(
+      "F:/notes/a.md",
+      "f:\\notes\\a.md",
+    );
+    expect(exportCopy).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+
+    confirmOverwrite.mockResolvedValue(true);
+    const exported = await completeMarkdownExport(
+      session,
+      { path: "f:\\notes\\a.md", existingAssets: [] },
+      "text",
+      {
+        confirmOverwrite,
+        exportCopy,
+        notify,
+        errorText: (err) => String(err),
+      },
+    );
+    expect(exported).toBe("exported");
+    expect(exportCopy).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith("已导出 Markdown", "success");
+    expect(session).toEqual({ content: "# 原文", path: "F:/notes/a.md" });
+  });
+
+  it("reports a failed Markdown write as an error toast", async () => {
+    const session = Object.freeze({ content: "# 原文", path: "F:/notes/a.md" });
+    const notify = vi.fn();
+    const outcome = await completeMarkdownExport(
+      session,
+      { path: "F:/export/a.md", existingAssets: [] },
+      "all",
+      {
+        confirmOverwrite: vi.fn(),
+        exportCopy: vi.fn().mockRejectedValue(new Error("disk full")),
+        notify,
+        errorText: (err) => `导出失败：${(err as Error).message}`,
+      },
+    );
+    expect(outcome).toBe("failed");
+    expect(notify).toHaveBeenCalledWith("导出失败：disk full", "error");
+    expect(session).toEqual({ content: "# 原文", path: "F:/notes/a.md" });
+  });
+});

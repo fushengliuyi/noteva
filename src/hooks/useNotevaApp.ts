@@ -53,6 +53,11 @@ import {
   type PaneLayout,
 } from "../core/paneLayout";
 import { joinFolderPath, parentDirOf, resolveDocumentLink } from "../core/paths";
+import {
+  completeMarkdownExport,
+  markdownExportFileName,
+  type MarkdownExportScope,
+} from "../core/markdownExport";
 import { resolveWikiNote } from "../core/wikiLinks";
 import {
   applyRelocatedFilesToTabs,
@@ -83,6 +88,7 @@ import type {
   UnusedAsset,
   WorkspaceNote,
 } from "../types/workspace";
+import type { MarkdownExportLocation } from "../ipc/commands";
 import {
   CLOSED_TAB_STACK_LIMIT,
   DROPPABLE_IMAGE_EXTS,
@@ -971,6 +977,81 @@ export function useNotevaApp() {
       recordDiskFingerprint,
       refreshFolder,
       refreshRecents,
+      showToast,
+      tabsRef,
+    ],
+  );
+
+  /**
+   * Export a copy of the active Markdown document. This deliberately never
+   * changes the current tab's key/path/dirty state, undo history or recents:
+   * it snapshots the live editor content, plans attachments, and hands the
+   * write to Rust. Choosing the source file itself requires explicit confirm.
+   */
+  const exportMarkdownCopy = useCallback(
+    async (scope: MarkdownExportScope): Promise<void> => {
+      const active = activeSessionRef.current;
+      if (!active) return;
+      const sourceKey = active.key;
+      flushPendingContent(sourceKey);
+      const initial =
+        tabsRef.current.find((tab) => tab.key === sourceKey) ?? active;
+      const suggested = markdownExportFileName(
+        initial.path ? baseNameOf(initial.path) : initial.fileName,
+      );
+      const defaultDir = initial.path
+        ? parentDirOf(initial.path)
+        : (folderRef.current?.path ?? "");
+      const defaultPath = defaultDir
+        ? joinFolderPath(defaultDir, suggested)
+        : suggested;
+
+      let picked: MarkdownExportLocation | null = null;
+      try {
+        picked = await ipc.pickExportMarkdownLocation(
+          defaultPath,
+          scope === "all",
+        );
+      } catch (err) {
+        showToast(formatFileActionError("导出失败", err), undefined, {
+          type: "error",
+        });
+        return;
+      }
+      if (!picked) return;
+
+      // The editor may have flushed additional characters before the native
+      // dialog closed; take the freshest snapshot without mutating the session.
+      flushPendingContent(sourceKey);
+      const latest =
+        tabsRef.current.find((tab) => tab.key === sourceKey) ?? initial;
+
+      await completeMarkdownExport(
+        { content: latest.content, path: latest.path },
+        { path: picked.path, existingAssets: picked.existingAssets ?? [] },
+        scope,
+        {
+          confirmOverwrite: () =>
+            confirmAction({
+              title: "导出到当前文档位置？",
+              message:
+                "选中的位置就是正在编辑的源文件。继续会覆盖原文件；如果只是想保留一份副本，建议改用「另存为」。",
+              confirmLabel: "仍然覆盖导出",
+              cancelLabel: "取消",
+              destructive: true,
+            }),
+          exportCopy: (request) => ipc.exportMarkdownCopy(request),
+          notify: (message, type) =>
+            showToast(message, undefined, { type }),
+          errorText: (err) => formatFileActionError("导出失败", err),
+        },
+      );
+    },
+    [
+      activeSessionRef,
+      confirmAction,
+      flushPendingContent,
+      folderRef,
       showToast,
       tabsRef,
     ],
@@ -2541,6 +2622,7 @@ export function useNotevaApp() {
     refreshFolder,
     persistPanelWidth,
     saveAsSession,
+    exportMarkdownCopy,
     openFolderPath,
     openPath,
     openPathRef,

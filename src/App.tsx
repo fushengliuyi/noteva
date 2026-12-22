@@ -12,6 +12,7 @@ import {
   type PaletteCommand,
 } from "./components/CommandPalette";
 import { ConfirmHost } from "./components/ConfirmDialog";
+import { ExportMarkdownModal } from "./components/ExportMarkdownModal";
 import { LogoMark } from "./components/LogoMark";
 import { OutlinePanel } from "./components/OutlinePanel";
 import { PanelResizer } from "./components/PanelResizer";
@@ -138,6 +139,7 @@ export function App() {
     refreshFolder,
     persistPanelWidth,
     saveAsSession,
+    exportMarkdownCopy,
     openPath,
     handleNewUntitled,
     handleOpenFileDialog,
@@ -171,6 +173,8 @@ export function App() {
     handleRemoveRecent,
     activeLocationLabel,
   } = useNotevaApp();
+
+  const [exportMarkdownOpen, setExportMarkdownOpen] = useState(false);
 
   // Editors stay mounted while their tab is inactive so undo history, caret
   // and ProseMirror state survive tab switching. Only visited documents enter
@@ -655,6 +659,18 @@ export function App() {
       run: runExportHtml,
     },
     {
+      id: "palette.export-markdown",
+      title: "导出 Markdown…",
+      keywords: ["export", "markdown", "md", "daochu", "fuzhi"],
+      state:
+        activeSession?.editorKind === "md" ? undefined : "无 Markdown 文档",
+      run: () => {
+        if (activeSessionRef.current?.editorKind === "md") {
+          setExportMarkdownOpen(true);
+        }
+      },
+    },
+    {
       id: "palette.print",
       title: "打印 / 另存为 PDF",
       keywords: ["print", "pdf", "dayin"],
@@ -976,6 +992,11 @@ export function App() {
           onOpenShortcuts={() => setShortcutsOpen(true)}
           onCopyRichText={runCopyRichText}
           onExportHtml={runExportHtml}
+          onExportMarkdown={() => {
+            if (activeSessionRef.current?.editorKind === "md") {
+              setExportMarkdownOpen(true);
+            }
+          }}
           onPrint={runPrint}
           onRevealInExplorer={() => void handleRevealInExplorer()}
           onCopyFilePath={() => void handleCopyFilePath()}
@@ -1041,6 +1062,16 @@ export function App() {
 
       {shortcutsOpen && (
         <ShortcutsModal onClose={() => setShortcutsOpen(false)} />
+      )}
+
+      {exportMarkdownOpen && (
+        <ExportMarkdownModal
+          onClose={() => setExportMarkdownOpen(false)}
+          onConfirm={(scope) => {
+            setExportMarkdownOpen(false);
+            void exportMarkdownCopy(scope);
+          }}
+        />
       )}
 
       <ToastHost />

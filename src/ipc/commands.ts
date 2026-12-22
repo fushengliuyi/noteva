@@ -18,6 +18,27 @@ import type {
   RecentFile,
   UnusedAsset,
 } from "../types/workspace";
+import type { MarkdownExportAttachment } from "../core/markdownExport";
+
+export interface MarkdownExportLocation {
+  path: string;
+  name: string;
+  /** Names already present in the target's sibling `assets/` folder. */
+  existingAssets: string[];
+}
+
+export interface MarkdownExportPayload {
+  targetPath: string;
+  copied: number;
+  missing: number;
+}
+
+export interface MarkdownExportCopyParams {
+  targetPath: string;
+  content: string;
+  sourceDocPath: string | null;
+  attachments: MarkdownExportAttachment[];
+}
 
 export interface CopiedImagePayload {
   width: number;
@@ -36,6 +57,18 @@ export interface NotevaIpcClient {
   pickSaveLocation(defaultName: string): Promise<AuthorizedPath | null>;
   /** Native save dialog for standalone HTML export (defaults to `.html`). */
   pickExportHtmlLocation(defaultName: string): Promise<AuthorizedPath | null>;
+  /**
+   * Native save dialog for a Markdown copy export. Grants only the chosen
+   * target and, when `includeAssets` is true, its sibling `assets/` folder.
+   */
+  pickExportMarkdownLocation(
+    defaultName: string,
+    includeAssets: boolean,
+  ): Promise<MarkdownExportLocation | null>;
+  /** Write the Markdown copy first, then copy referenced attachments atomically. */
+  exportMarkdownCopy(
+    params: MarkdownExportCopyParams,
+  ): Promise<MarkdownExportPayload>;
   /** Atomically write an exported file to a dialog-authorized path. */
   writeExportFile(path: string, content: string): Promise<string>;
   authorizePath(path: string): Promise<AuthorizedPath>;

@@ -355,6 +355,58 @@ impl AllowedPaths {
         Ok(canon)
     }
 
+    /// Authorize a folder the user implicitly chose by selecting an export
+    /// target (the sibling `assets/` directory of the exported Markdown).
+    ///
+    /// The folder may not exist yet, but its parent must. Only this exact
+    /// directory and its descendants become trusted — the parent folder is
+    /// deliberately NOT granted. An existing symbolic link or non-directory
+    /// at the planned location is refused so copying can never follow it out
+    /// of the export scope.
+    pub fn grant_planned_folder(&mut self, path: &Path) -> Result<PathBuf, AppError> {
+        let invalid = || AppError::InvalidPath(path.display().to_string());
+        let parent = path.parent().ok_or_else(invalid)?;
+        let name = path.file_name().ok_or_else(invalid)?;
+        if name.is_empty() || name.to_str().map(|value| value == "." || value == "..").unwrap_or(false) {
+            return Err(invalid());
+        }
+        let parent_canon = std::fs::canonicalize(parent)?;
+        if !parent_canon.is_dir() {
+            return Err(AppError::InvalidPath(format!(
+                "Not a folder: {}",
+                parent.display()
+            )));
+        }
+        let planned = parent_canon.join(name);
+        match std::fs::symlink_metadata(&planned) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(AppError::InvalidPath(format!(
+                        "Not a regular folder: {}",
+                        planned.display()
+                    )));
+                }
+                let canon = std::fs::canonicalize(&planned)?;
+                let direct_child = canon
+                    .parent()
+                    .map(|canon_parent| same_path(canon_parent, &parent_canon))
+                    .unwrap_or(false);
+                if !direct_child {
+                    return Err(AppError::PathOutsideWorkspace(
+                        planned.display().to_string(),
+                    ));
+                }
+                self.folders.insert(canon.clone());
+                Ok(canon)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.folders.insert(planned.clone());
+                Ok(planned)
+            }
+            Err(err) => Err(AppError::Io(err)),
+        }
+    }
+
     /// Drop grants at `path` and (when it is a folder) everything beneath it.
     /// Used after a rename so the old location stops being trusted.
     pub fn revoke(&mut self, path: &Path) {
@@ -1338,5 +1390,74 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grant_planned_folder_trusts_only_the_planned_directory() {
+        let root = temp_dir();
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut allowed = AllowedPaths::default();
+        let assets = dest.join("assets");
+        let granted = allowed.grant_planned_folder(&assets).unwrap();
+        assert!(same_path(&granted, &assets));
+
+        // The planned folder itself (still missing) and files beneath it pass.
+        allowed.ensure(&assets).unwrap();
+        allowed.ensure(&assets.join("image.png")).unwrap();
+        // The parent folder and siblings were never granted.
+        assert_outside(
+            allowed.ensure(&dest.join("other.md")),
+            "sibling of planned folder",
+        );
+        assert_outside(
+            allowed.ensure(&dest.join("sub").join("assets").join("a.png")),
+            "nested elsewhere",
+        );
+
+        std::fs::create_dir_all(&assets).unwrap();
+        allowed.ensure(&assets.join("image.png")).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grant_planned_folder_rejects_symlinks_and_files() {
+        let root = temp_dir();
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let mut allowed = AllowedPaths::default();
+
+        // Existing regular folder is accepted.
+        let real = dest.join("assets");
+        std::fs::create_dir_all(&real).unwrap();
+        allowed.grant_planned_folder(&real).unwrap();
+
+        // Existing file at the planned path is rejected.
+        let as_file = dest.join("file-assets");
+        write_file(&as_file);
+        assert!(matches!(
+            allowed.grant_planned_folder(&as_file),
+            Err(AppError::InvalidPath(_))
+        ));
+
+        // Directory junction/symlink is rejected instead of following it.
+        let link = dest.join("linked-assets");
+        if crate::allowed::test_support::try_create_dir_link(&link, &outside) {
+            assert!(matches!(
+                allowed.grant_planned_folder(&link),
+                Err(AppError::InvalidPath(_))
+            ));
+            assert_outside(
+                allowed.ensure(&link.join("secret.png")),
+                "linked planned folder stays untrusted",
+            );
+        } else {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -6,6 +6,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::allowed::AllowedPaths;
 use crate::error::AppError;
+use crate::fs::export_md::{list_asset_names, EXPORT_ASSETS_DIR};
 use crate::security::display_root_path;
 use crate::AppState;
 
@@ -17,6 +18,16 @@ pub struct AuthorizedPath {
     pub path: String,
     pub is_dir: bool,
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownExportLocation {
+    pub path: String,
+    pub name: String,
+    /// Names already inside the target's sibling `assets/` folder so the
+    /// frontend planner can pick collision-free suffixes.
+    pub existing_assets: Vec<String>,
 }
 
 fn authorized_from(canon: &Path) -> AuthorizedPath {
@@ -280,6 +291,84 @@ pub async fn pick_export_html_location(
         allowed.grant(&path)?
     };
     Ok(Some(authorized_from(&canon)))
+}
+
+/// Save dialog for Markdown copy export. Grants exactly the chosen target and
+/// (when attachments are included) its sibling `assets/` folder — never the
+/// parent directory. Existing asset names are returned for conflict suffixes.
+#[tauri::command]
+pub async fn pick_export_markdown_location(
+    app: AppHandle,
+    default_name: String,
+    include_assets: bool,
+    state: State<'_, AppState>,
+) -> Result<Option<MarkdownExportLocation>, AppError> {
+    let suggested = if Path::new(&default_name).extension().is_some() {
+        default_name
+    } else {
+        format!("{default_name}.md")
+    };
+    let suggested_path = Path::new(&suggested);
+    let file_name = suggested_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| suggested.clone());
+    let directory = suggested_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_path_buf());
+
+    let dialog_app = app.clone();
+    let chosen = run_dialog(move || {
+        let mut dialog = dialog_app
+            .dialog()
+            .file()
+            .set_title("导出 Markdown")
+            .add_filter("Markdown", &["md", "markdown"])
+            .add_filter("所有文件", &["*"])
+            .set_file_name(file_name);
+        if let Some(directory) = directory {
+            dialog = dialog.set_directory(directory);
+        }
+        dialog
+            .blocking_save_file()
+            .and_then(|picked| picked.into_path().ok())
+    })
+    .await?;
+
+    let Some(mut path) = chosen else { return Ok(None) };
+    if path.extension().is_none() {
+        path.set_extension("md");
+    }
+    if path.is_dir() {
+        return Err(AppError::InvalidPath(format!(
+            "Target is a folder: {}",
+            path.display()
+        )));
+    }
+    let (canon, existing_assets) = {
+        let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        let canon = allowed.grant(&path)?;
+        let mut existing_assets = Vec::new();
+        if include_assets {
+            if let Some(parent) = canon.parent() {
+                let assets_dir = parent.join(EXPORT_ASSETS_DIR);
+                if let Ok(granted) = allowed.grant_planned_folder(&assets_dir) {
+                    existing_assets = list_asset_names(&granted);
+                }
+            }
+        }
+        (canon, existing_assets)
+    };
+    Ok(Some(MarkdownExportLocation {
+        path: display_root_path(&canon),
+        name: canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string(),
+        existing_assets,
+    }))
 }
 
 /// Re-authorize a path the frontend already knows about (folder-tree click,

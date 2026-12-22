@@ -7,6 +7,7 @@ import {
   Code2,
   Copy,
   FileDown,
+  FileText,
   FolderOpen,
   Keyboard,
   Maximize2,
@@ -60,6 +61,7 @@ interface StatusBarProps {
   onOpenShortcuts: () => void;
   onCopyRichText: () => void;
   onExportHtml: () => void;
+  onExportMarkdown: () => void;
   onPrint: () => void;
   onRevealInExplorer: () => void;
   onCopyFilePath: () => void;
@@ -147,6 +149,7 @@ export function StatusBar({
   onOpenShortcuts,
   onCopyRichText,
   onExportHtml,
+  onExportMarkdown,
   onPrint,
   onRevealInExplorer,
   onCopyFilePath,
@@ -368,6 +371,15 @@ export function StatusBar({
                     <FileDown size={13} />
                     <span>导出 HTML</span>
                   </button>
+                  {session.editorKind === "md" && (
+                    <button
+                      type="button"
+                      onClick={runAndClose(onExportMarkdown)}
+                    >
+                      <FileText size={13} />
+                      <span>导出 Markdown…</span>
+                    </button>
+                  )}
                   <button type="button" onClick={runAndClose(onPrint)}>
                     <Printer size={13} />
                     <span>打印 / 导出 PDF</span>
