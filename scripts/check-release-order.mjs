@@ -4,10 +4,12 @@
  * published release must have exactly one CHANGELOG section (and vice versa).
  *
  * Rules:
- *   - The next version after v0.y.z is either v0.y.(z+1) (fix release) or
- *     v0.(y+1).0 (feature batch). 0.y.0 is the only accepted jump after
- *     v0.(y-1).0. Major bumps must land on vX.0.0.
- *   - Skipping numbers is rejected.
+ *   - Every iteration batch advances only the patch number: after v0.y.z the
+ *     next version must be v0.y.(z+1) (e.g. 0.5.1 -> 0.5.2 -> 0.5.3). Minor or
+ *     major bumps are only allowed when the user explicitly declares a
+ *     milestone; see docs/releasing.md.
+ *   - Skipping numbers or bumping the minor version per feature batch is
+ *     rejected (historical v0.6.0 is grandfathered below).
  *   - CHANGELOG released sections, git tags and GitHub Releases stay 1:1.
  *     Locally, the version currently being prepared may be in CHANGELOG.md
  *     before its tag exists; every other version must be tagged and tagged
@@ -90,20 +92,23 @@ function changelogVersions() {
 }
 
 /**
- * The only acceptable next version after `prev`: patch+1, or minor+1 with
- * patch reset to 0 (or major+1 with a fully reset lower pair).
+ * Releases before this rule switched to patch-only iteration are kept as
+ * history; they must not be renumbered or removed retroactively.
+ */
+const LEGACY_TRANSITIONS = new Set(["0.5.0->0.6.0"]);
+
+/**
+ * Version iteration advances only the patch number by one. Minor/major
+ * milestones require an explicit user decision and an update to this gate.
  */
 function isSequentialNext(prev, current) {
-  if (current[0] === prev[0] && current[1] === prev[1] && current[2] === prev[2] + 1) {
-    return true;
-  }
-  if (current[0] === prev[0] && current[1] === prev[1] + 1 && current[2] === 0) {
-    return true;
-  }
-  if (current[0] === prev[0] + 1 && current[1] === 0 && current[2] === 0) {
-    return true;
-  }
-  return false;
+  const transition = `${formatVersion(prev)}->${formatVersion(current)}`;
+  if (LEGACY_TRANSITIONS.has(transition)) return true;
+  return (
+    current[0] === prev[0] &&
+    current[1] === prev[1] &&
+    current[2] === prev[2] + 1
+  );
 }
 
 const version = (process.argv[2] ?? packageVersion()).replace(/^v/, "");
@@ -128,14 +133,9 @@ if (earlier.length > 0) {
       previous.version[1],
       previous.version[2] + 1,
     ]);
-    const nextMinor = formatVersion([
-      previous.version[0],
-      previous.version[1] + 1,
-      0,
-    ]);
     fail(
-      `版本号必须连续递增，禁止跳号：上一个已发布版本是 ${previous.tag}，` +
-        `下一个只能是 ${nextPatch}（仅修复）或 ${nextMinor}（功能批次），而不是 ${normalized}。`,
+      `版本迭代必须按修订号连续递增，禁止跳号或自行升次版本：上一个已发布版本是 ${previous.tag}，` +
+        `下一个只能是 ${nextPatch}。次版本/主版本仅在用户明确指定里程碑时才可升级，而不是 ${normalized}。`,
     );
   }
   console.log(`✓ 版本顺序连续：${previous.tag} → v${normalized}`);
