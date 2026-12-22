@@ -2,6 +2,14 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { extensionOf } from "../core/fileKind";
 import { EXPORT_SAME_FILE_CODE } from "../core/markdownExport";
+import {
+  defaultSidebarSortPrefs,
+  normalizeSortPrefs,
+  normalizeTreePath,
+  removeSortStateUnder,
+  renameSortStateUnder,
+  type SidebarSortPrefs,
+} from "../core/fileTreeSort";
 import type {
   CrashDraftRecord,
   DiskFingerprint,
@@ -214,6 +222,22 @@ const tauriClient: NotevaIpcClient = {
     return invoke<void>("set_file_pinned", { path, pinned });
   },
 
+  getSidebarSortPrefs() {
+    return invoke<SidebarSortPrefs>("get_sidebar_sort_prefs");
+  },
+
+  setSidebarSortMode(mode) {
+    return invoke<void>("set_sidebar_sort_mode", { mode });
+  },
+
+  setFolderSortOverride(folderPath, mode) {
+    return invoke<void>("set_folder_sort_override", { folderPath, mode });
+  },
+
+  setManualSortOrder(parentPath, names) {
+    return invoke<void>("set_manual_sort_order", { parentPath, names });
+  },
+
   findUnusedAssets(rootPath) {
     return invoke<UnusedAsset[]>("find_unused_assets", { rootPath });
   },
@@ -314,6 +338,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
   const recents: RecentFile[] = [];
   const pinnedPaths: string[] = [];
+  let mockSortPrefs: SidebarSortPrefs = defaultSidebarSortPrefs();
   const drafts = new Map<string, CrashDraftRecord>();
   // In-memory stand-in for file mtimes so the mock payloads stay complete.
   const mtimes = new Map<string, number>();
@@ -645,6 +670,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
           if (sameMockPath(pinnedPaths[i], key)) pinnedPaths[i] = nextKey;
         }
       }
+      mockSortPrefs = renameSortStateUnder(mockSortPrefs, oldPath, newPath);
       const idx = recents.findIndex((r) => r.path === oldPath);
       if (idx >= 0) recents.splice(idx, 1);
       const isDirRename = entries.length > 1 || !entries.some(([key]) => sameMockPath(key, oldPath));
@@ -681,6 +707,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       for (let i = pinnedPaths.length - 1; i >= 0; i -= 1) {
         if (sameMockPath(pinnedPaths[i], path)) pinnedPaths.splice(i, 1);
       }
+      mockSortPrefs = removeSortStateUnder(mockSortPrefs, path);
     },
 
     async movePathEntry(sourcePath, destDir, restoreAssets) {
@@ -702,6 +729,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       for (let i = 0; i < pinnedPaths.length; i += 1) {
         if (sameMockPath(pinnedPaths[i], sourcePath)) pinnedPaths[i] = target;
       }
+      mockSortPrefs = renameSortStateUnder(mockSortPrefs, sourcePath, target);
       const idx = recents.findIndex((r) => r.path === sourcePath);
       if (idx >= 0) recents.splice(idx, 1);
       remember(target);
@@ -724,6 +752,43 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       const existing = pinnedPaths.findIndex((p) => sameMockPath(p, path));
       if (existing >= 0) pinnedPaths.splice(existing, 1);
       if (pinned) pinnedPaths.unshift(path);
+    },
+
+    async getSidebarSortPrefs() {
+      return normalizeSortPrefs(mockSortPrefs);
+    },
+
+    async setSidebarSortMode(mode) {
+      if (mode !== "name" && mode !== "modified" && mode !== "manual") {
+        throw new Error("无效的排序模式");
+      }
+      mockSortPrefs = { ...normalizeSortPrefs(mockSortPrefs), globalMode: mode };
+    },
+
+    async setFolderSortOverride(folderPath, mode) {
+      const next = normalizeSortPrefs(mockSortPrefs);
+      const key = normalizeTreePath(folderPath);
+      if (!key) throw new Error("无效的文件夹路径");
+      if (mode === null) {
+        delete next.folderOverrides[key];
+      } else if (mode === "name" || mode === "modified") {
+        next.folderOverrides[key] = mode;
+      } else {
+        throw new Error("无效的文件夹排序模式");
+      }
+      mockSortPrefs = next;
+    },
+
+    async setManualSortOrder(parentPath, names) {
+      const next = normalizeSortPrefs(mockSortPrefs);
+      const key = normalizeTreePath(parentPath);
+      if (!key) throw new Error("无效的目录路径");
+      if (names.some((name) => typeof name !== "string" || name.length === 0)) {
+        throw new Error("排序列表包含无效名称");
+      }
+      if (names.length === 0) delete next.manualOrders[key];
+      else next.manualOrders[key] = [...names];
+      mockSortPrefs = next;
     },
 
     async findUnusedAssets(rootPath) {
@@ -780,6 +845,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         }
         const idx = recents.findIndex((r) => sameMockPath(r.path, abs));
         if (idx >= 0) recents.splice(idx, 1);
+        mockSortPrefs = removeSortStateUnder(mockSortPrefs, abs);
         trashed.push(rel);
       }
       return trashed;

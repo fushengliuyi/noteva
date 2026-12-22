@@ -5,7 +5,9 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   ChevronDown,
   ChevronRight,
@@ -22,7 +24,9 @@ import {
   Image as ImageIcon,
   ImageOff,
   ArrowDownAZ,
+  Check,
   Link2,
+  ListOrdered,
   Pencil,
   Pin,
   PinOff,
@@ -34,10 +38,19 @@ import {
 } from "lucide-react";
 import { baseNameOf, extensionOf } from "../core/fileKind";
 import {
+  getFolderOverride,
+  getManualOrder,
+  manualOrderEqual,
+  moveManualOrderName,
+  normalizeSortPrefs,
   normalizeTreePath,
+  reconcileManualOrder,
+  resolveFolderSortMode,
   resolvePinnedEntries,
-  sortFileTree,
+  sortTreeWithPrefs,
+  type FolderSortOverride,
   type SidebarSortMode,
+  type SidebarSortPrefs,
 } from "../core/fileTreeSort";
 import { compactPath, joinFolderPath, parentDirOf } from "../core/paths";
 import {
@@ -76,6 +89,14 @@ interface SidebarProps {
   ) => void;
   /** Absolute paths pinned from the sidebar (persisted in AppData). */
   pinnedPaths: string[];
+  /** Global sort mode, per-folder overrides and manual orders (AppData only). */
+  sortPrefs: SidebarSortPrefs;
+  onSetGlobalSortMode: (mode: SidebarSortMode) => void;
+  onSetFolderSortOverride: (
+    folderPath: string,
+    mode: FolderSortOverride | null,
+  ) => void;
+  onSetManualSortOrder: (parentPath: string, names: string[]) => void;
   onTogglePinned: (absolutePath: string, pinned: boolean) => void;
   /** Drag a file onto a sub-folder (dest "" = folder root); App moves it. */
   onMovePath: (relPath: string, destRelDir: string) => void;
@@ -84,6 +105,51 @@ interface SidebarProps {
 }
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]);
+
+const SORT_MODE_LABEL: Record<SidebarSortMode, string> = {
+  name: "名称 A→Z",
+  modified: "最近修改",
+  manual: "手动排序",
+};
+
+const SORT_MODE_SHORT_LABEL: Record<SidebarSortMode, string> = {
+  name: "名称",
+  modified: "最近修改",
+  manual: "手动",
+};
+
+function SortModeIcon({ mode, size = 14 }: { mode: SidebarSortMode; size?: number }) {
+  if (mode === "modified") return <Clock3 size={size} />;
+  if (mode === "manual") return <ListOrdered size={size} />;
+  return <ArrowDownAZ size={size} />;
+}
+
+function findDirChildren(nodes: FileNode[], relDir: string): FileNode[] | null {
+  if (!relDir) return nodes;
+  for (const node of nodes) {
+    if (node.relPath === relDir && node.isDir) return node.children ?? [];
+    if (node.isDir && node.children) {
+      if (relDir === node.relPath) return node.children;
+      if (relDir.startsWith(`${node.relPath}/`)) {
+        const found = findDirChildren(node.children, relDir);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
+
+interface SortMenuState {
+  kind: "global" | "folder";
+  relPath?: string;
+  anchor: { left: number; right: number; top: number; bottom: number };
+  trigger: HTMLButtonElement;
+}
+
+interface GapDropState {
+  relPath: string;
+  position: "before" | "after";
+}
 
 function FileBadge({ ext }: { ext: string | null }) {
   const e = (ext ?? "").toLowerCase();
@@ -151,6 +217,10 @@ function SidebarComponent({
   onTrashPath,
   onCreateEntry,
   pinnedPaths,
+  sortPrefs,
+  onSetGlobalSortMode,
+  onSetFolderSortOverride,
+  onSetManualSortOrder,
   onTogglePinned,
   onMovePath,
   onCleanupUnusedAssets,
@@ -169,24 +239,32 @@ function SidebarComponent({
     kind: "file" | "folder";
   } | null>(null);
   const [createValue, setCreateValue] = useState("");
-  /** Name sort A→Z vs modified-time newest→oldest; folders stay first. */
-  const [sortMode, setSortMode] = useState<SidebarSortMode>("name");
-  /** Relative path of the file currently being dragged to a folder/root. */
+  /** Relative path of the file/folder currently being dragged. */
   const [dragRelPath, setDragRelPath] = useState<string | null>(null);
   /** Relative path of the folder under the drag (" " for root); null = none. */
   const [dropDirRel, setDropDirRel] = useState<string | null>(null);
+  /** Insertion line for manual reorder (upper/lower half of a row). */
+  const [dropGap, setDropGap] = useState<GapDropState | null>(null);
+  const [sortMenu, setSortMenu] = useState<SortMenuState | null>(null);
+  const sortMenuRef = useRef<HTMLDivElement>(null);
   const dragEndedAtRef = useRef(0);
 
   const trimmedFilter = filter.trim();
   const folderPath = folder?.path ?? null;
+
+  const normalizedPrefs = useMemo(() => normalizeSortPrefs(sortPrefs), [sortPrefs]);
+  const globalSortMode = normalizedPrefs.globalMode;
 
   const visibleTree = useMemo(
     () => filterTree(tree, trimmedFilter),
     [tree, trimmedFilter],
   );
   const sortedTree = useMemo(
-    () => sortFileTree(visibleTree, sortMode),
-    [visibleTree, sortMode],
+    () =>
+      folderPath
+        ? sortTreeWithPrefs(visibleTree, folderPath, normalizedPrefs)
+        : visibleTree,
+    [visibleTree, folderPath, normalizedPrefs],
   );
 
   const normalizedActive = (activePath ?? "").replace(/\\/g, "/").toLowerCase();
@@ -200,6 +278,7 @@ function SidebarComponent({
   const absoluteOf = (relPath: string) => {
     if (!folder) return "";
     const base = folder.path.replace(/[\\/]+$/, "");
+    if (!relPath) return base;
     return `${base}/${relPath}`;
   };
 
@@ -227,6 +306,7 @@ function SidebarComponent({
     dragEndedAtRef.current = Date.now();
     setDragRelPath(null);
     setDropDirRel(null);
+    setDropGap(null);
   };
 
   const finishDropOn = (destRelDir: string) => {
@@ -235,6 +315,237 @@ function SidebarComponent({
     if (!source) return;
     if (parentDirOf(source) === destRelDir) return;
     onMovePath(source, destRelDir);
+  };
+
+  const folderSortInfo = (relDir: string) => {
+    const abs = absoluteOf(relDir);
+    return {
+      absolutePath: abs,
+      effective: resolveFolderSortMode(
+        abs,
+        normalizedPrefs.globalMode,
+        normalizedPrefs.folderOverrides,
+      ),
+      override: getFolderOverride(normalizedPrefs, abs),
+    };
+  };
+
+  const openSortMenu = (
+    kind: "global" | "folder",
+    relPath: string | undefined,
+    trigger: HTMLButtonElement,
+  ) => {
+    const rect = trigger.getBoundingClientRect();
+    setSortMenu({
+      kind,
+      relPath,
+      trigger,
+      anchor: {
+        left: rect.left,
+        right: rect.right,
+        top: rect.top,
+        bottom: rect.bottom,
+      },
+    });
+  };
+
+  const closeSortMenu = (returnFocus = true) => {
+    const trigger = sortMenu?.trigger;
+    setSortMenu(null);
+    if (returnFocus) {
+      trigger?.focus();
+    }
+  };
+
+  const selectSortMenuItem = (
+    mode: SidebarSortMode | null,
+    isGlobal: boolean,
+    relPath?: string,
+  ) => {
+    const trigger = sortMenu?.trigger;
+    setSortMenu(null);
+    trigger?.focus();
+    if (isGlobal) {
+      if (mode && mode !== normalizedPrefs.globalMode) {
+        onSetGlobalSortMode(mode);
+      }
+      return;
+    }
+    if (relPath === undefined) return;
+    const abs = absoluteOf(relPath);
+    if (mode === null) {
+      if (getFolderOverride(normalizedPrefs, abs) !== undefined) {
+        onSetFolderSortOverride(abs, null);
+      }
+      return;
+    }
+    if (mode === "manual") {
+      // Manual at folder level means "follow global manual": clear the override.
+      if (
+        normalizedPrefs.globalMode === "manual" &&
+        getFolderOverride(normalizedPrefs, abs) !== undefined
+      ) {
+        onSetFolderSortOverride(abs, null);
+      }
+      return;
+    }
+    if (getFolderOverride(normalizedPrefs, abs) !== mode) {
+      onSetFolderSortOverride(abs, mode);
+    }
+  };
+
+  const handleSortMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSortMenu(true);
+      return;
+    }
+    if (
+      e.key !== "ArrowDown" &&
+      e.key !== "ArrowUp" &&
+      e.key !== "Home" &&
+      e.key !== "End"
+    ) {
+      return;
+    }
+    e.preventDefault();
+    const buttons = Array.from(
+      sortMenuRef.current?.querySelectorAll<HTMLButtonElement>(
+        'button[role="menuitemradio"]:not(:disabled)',
+      ) ?? [],
+    );
+    if (buttons.length === 0) return;
+    const currentIndex = buttons.indexOf(
+      document.activeElement as HTMLButtonElement,
+    );
+    let nextIndex = currentIndex;
+    if (e.key === "Home") nextIndex = 0;
+    else if (e.key === "End") nextIndex = buttons.length - 1;
+    else if (e.key === "ArrowDown") nextIndex = (currentIndex + 1) % buttons.length;
+    else nextIndex = (currentIndex - 1 + buttons.length) % buttons.length;
+    buttons[nextIndex]?.focus();
+  };
+
+  useEffect(() => {
+    if (!sortMenu) return;
+    const menu = sortMenuRef.current;
+    if (!menu) return;
+    const buttons = Array.from(
+      menu.querySelectorAll<HTMLButtonElement>(
+        'button[role="menuitemradio"]:not(:disabled)',
+      ),
+    );
+    const checked = buttons.find(
+      (button) => button.getAttribute("aria-checked") === "true",
+    );
+    (checked ?? buttons[0])?.focus();
+  }, [sortMenu]);
+
+  useEffect(() => {
+    if (!sortMenu) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (sortMenuRef.current?.contains(target) ||
+          sortMenu.trigger.contains(target))
+      ) {
+        return;
+      }
+      setSortMenu(null);
+    };
+    const closeForViewport = () => setSortMenu(null);
+    document.addEventListener("mousedown", handlePointerDown, true);
+    window.addEventListener("resize", closeForViewport);
+    window.addEventListener("scroll", closeForViewport, true);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown, true);
+      window.removeEventListener("resize", closeForViewport);
+      window.removeEventListener("scroll", closeForViewport, true);
+    };
+  }, [sortMenu]);
+
+  const startRowDrag = (e: React.DragEvent<HTMLDivElement>, relPath: string) => {
+    setDragRelPath(relPath);
+    setDropDirRel(null);
+    setDropGap(null);
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", relPath);
+  };
+
+  /** Upper/lower quarter of a folder row (or half of a file row) is a gap. */
+  const gapPositionFor = (
+    e: React.DragEvent<HTMLDivElement>,
+    node: FileNode,
+  ): "before" | "after" | null => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.height <= 0) return null;
+    const ratio = (e.clientY - rect.top) / rect.height;
+    if (node.isDir) {
+      if (ratio <= 0.25) return "before";
+      if (ratio >= 0.75) return "after";
+      return null;
+    }
+    return ratio < 0.5 ? "before" : "after";
+  };
+
+  const handleGapDrop = (
+    targetNode: FileNode,
+    position: "before" | "after",
+    sourceFallback?: string,
+  ) => {
+    const source = dragRelPath ?? sourceFallback ?? null;
+    clearDragState();
+    if (!source) return;
+    if (source === targetNode.relPath) return;
+    const sourceParent = parentDirOf(source);
+    const targetParent = parentDirOf(targetNode.relPath);
+    if (sourceParent !== targetParent) {
+      pushToast({
+        message: "手动排序仅支持同一层级的文件夹或文件，跨文件夹请拖到文件夹上移动",
+        type: "warning",
+      });
+      return;
+    }
+    if (trimmedFilter) {
+      pushToast({
+        message: "筛选状态下不能拖拽排序，请先清空筛选",
+        type: "warning",
+      });
+      return;
+    }
+    const info = folderSortInfo(sourceParent);
+    if (info.effective !== "manual") {
+      pushToast({
+        message: `当前目录使用「${SORT_MODE_LABEL[info.effective]}」自动排序，切换到手动排序后才能调整顺序`,
+        type: "warning",
+      });
+      return;
+    }
+    const children = findDirChildren(tree, sourceParent);
+    if (!children) return;
+    const sourceNode = children.find(
+      (node) => node.name.toLowerCase() === baseNameOf(source).toLowerCase(),
+    );
+    if (!sourceNode || sourceNode.isDir !== targetNode.isDir) {
+      pushToast({
+        message: "文件夹与文件分组排序，不能混合插入",
+        type: "warning",
+      });
+      return;
+    }
+    const stored = getManualOrder(normalizedPrefs, info.absolutePath);
+    const current = reconcileManualOrder(children, stored);
+    const next = moveManualOrderName(
+      children,
+      stored,
+      sourceNode.name,
+      targetNode.name,
+      position,
+    );
+    if (!next || manualOrderEqual(next, current)) return;
+    onSetManualSortOrder(info.absolutePath, next);
   };
 
   const toggleDir = (dirKey: string) => {
@@ -329,33 +640,74 @@ function SidebarComponent({
 
       if (node.isDir) {
         const isCollapsed = !expandedDirs[node.relPath] && !trimmedFilter;
+        const sortInfo = folderSortInfo(node.relPath);
+        const sortLabel = SORT_MODE_SHORT_LABEL[sortInfo.effective];
+        const sortAria = `排序：${sortLabel}${sortInfo.override ? "（独立）" : "（跟随全局）"}`;
+        const gapClass =
+          dropGap?.relPath === node.relPath ? ` drop-${dropGap.position}` : "";
+        const menuAnchor =
+          sortMenu?.kind === "folder" && sortMenu.relPath === node.relPath
+            ? " sort-menu-anchor"
+            : "";
         return (
           <div key={`d:${node.relPath}`} className="tree-branch">
             <div
               className={`tree-row-wrap dir-row${
                 dropDirRel === node.relPath ? " drag-over" : ""
-              }`}
+              }${dragRelPath === node.relPath ? " dragging" : ""}${gapClass}${menuAnchor}`}
+              data-rel-path={node.relPath}
+              data-row-kind="dir"
               style={{ paddingLeft: `${8 + depth * 14}px` }}
+              draggable={!isRenaming}
+              onDragStart={(e) => {
+                if (isRenaming) return;
+                startRowDrag(e, node.relPath);
+              }}
+              onDragEnd={clearDragState}
               onDragOver={(e) => {
                 if (!dragRelPath) return;
+                const position = gapPositionFor(e, node);
+                if (position) {
+                  if (dragRelPath === node.relPath) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dropDirRel !== null) setDropDirRel(null);
+                  setDropGap((prev) =>
+                    prev?.relPath === node.relPath &&
+                    prev.position === position
+                      ? prev
+                      : { relPath: node.relPath, position },
+                  );
+                  return;
+                }
+                setDropGap((prev) => (prev ? null : prev));
                 if (parentDirOf(dragRelPath) === node.relPath) return;
                 e.preventDefault();
+                e.stopPropagation();
                 e.dataTransfer.dropEffect = "move";
                 if (dropDirRel !== node.relPath) setDropDirRel(node.relPath);
               }}
               onDragLeave={(e) => {
-                if (
-                  !e.currentTarget.contains(e.relatedTarget as Node | null)
-                ) {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
                   setDropDirRel((prev) =>
                     prev === node.relPath ? null : prev,
+                  );
+                  setDropGap((prev) =>
+                    prev?.relPath === node.relPath ? null : prev,
                   );
                 }
               }}
               onDrop={(e) => {
                 if (!dragRelPath) return;
                 e.preventDefault();
-                finishDropOn(node.relPath);
+                e.stopPropagation();
+                const position = gapPositionFor(e, node);
+                if (position) {
+                  handleGapDrop(node, position, dragRelPath);
+                } else {
+                  finishDropOn(node.relPath);
+                }
               }}
             >
               {isRenaming ? (
@@ -392,6 +744,41 @@ function SidebarComponent({
                     <span className="tree-label">{node.name}</span>
                   </button>
                   <div className="tree-row-actions">
+                    <button
+                      type="button"
+                      className={`folder-sort-action${
+                        sortInfo.override ? " is-override" : ""
+                      }`}
+                      title={`${sortAria}；点击设置文件夹排序`}
+                      aria-label={sortAria}
+                      aria-haspopup="menu"
+                      aria-expanded={
+                        sortMenu?.kind === "folder" &&
+                        sortMenu.relPath === node.relPath
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          openSortMenu("folder", node.relPath, e.currentTarget);
+                        } else if (
+                          e.key === "Escape" &&
+                          sortMenu?.kind === "folder" &&
+                          sortMenu.relPath === node.relPath
+                        ) {
+                          closeSortMenu(true);
+                        }
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openSortMenu("folder", node.relPath, e.currentTarget);
+                      }}
+                    >
+                      <SortModeIcon mode={sortInfo.effective} size={12} />
+                      {sortInfo.override && (
+                        <span className="folder-sort-override-dot" aria-hidden="true" />
+                      )}
+                    </button>
                     <button
                       type="button"
                       title="在此新建文档"
@@ -454,17 +841,47 @@ function SidebarComponent({
             isPinned(node.relPath) ? " is-pinned" : ""
           }${linkState === "symlink" ? " is-symlink" : ""}${
             linkState === "broken" ? " is-broken-link" : ""
-          }${dragRelPath === node.relPath ? " dragging" : ""}`}
+          }${dragRelPath === node.relPath ? " dragging" : ""}${
+            dropGap?.relPath === node.relPath
+              ? ` drop-${dropGap.position}`
+              : ""
+          }`}
+          data-rel-path={node.relPath}
+          data-row-kind="file"
           style={{ paddingLeft: `${22 + depth * 14}px` }}
           draggable={!isRenaming}
           onDragStart={(e) => {
             if (isRenaming) return;
-            setDragRelPath(node.relPath);
-            setDropDirRel(null);
-            e.dataTransfer.effectAllowed = "move";
-            e.dataTransfer.setData("text/plain", node.relPath);
+            startRowDrag(e, node.relPath);
           }}
           onDragEnd={clearDragState}
+          onDragOver={(e) => {
+            if (!dragRelPath || dragRelPath === node.relPath) return;
+            const position = gapPositionFor(e, node) ?? "after";
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = "move";
+            if (dropDirRel !== null) setDropDirRel(null);
+            setDropGap((prev) =>
+              prev?.relPath === node.relPath && prev.position === position
+                ? prev
+                : { relPath: node.relPath, position },
+            );
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDropGap((prev) =>
+                prev?.relPath === node.relPath ? null : prev,
+              );
+            }
+          }}
+          onDrop={(e) => {
+            if (!dragRelPath) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const position = gapPositionFor(e, node) ?? "after";
+            handleGapDrop(node, position, dragRelPath);
+          }}
         >
           {isRenaming ? (
             <input
@@ -646,26 +1063,28 @@ function SidebarComponent({
           <button
             type="button"
             className="sidebar-tool-btn sidebar-sort-btn"
-            title={
-              sortMode === "name"
-                ? "排序：名称 A→Z（点击切换为修改时间）"
-                : "排序：修改时间 新→旧（点击切换为名称）"
-            }
-            aria-label={
-              sortMode === "name"
-                ? "按名称排序，点击切换为按修改时间排序"
-                : "按修改时间排序，点击切换为按名称排序"
-            }
-            onClick={() =>
-              setSortMode((prev) => (prev === "name" ? "modified" : "name"))
-            }
+            title={`全局排序：${SORT_MODE_LABEL[globalSortMode]}；点击更换`}
+            aria-label={`排序：${SORT_MODE_LABEL[globalSortMode]}（全局），点击打开排序菜单`}
+            aria-haspopup="menu"
+            aria-expanded={sortMenu?.kind === "global"}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                openSortMenu("global", undefined, e.currentTarget);
+              } else if (e.key === "Escape" && sortMenu?.kind === "global") {
+                closeSortMenu(true);
+              }
+            }}
+            onClick={(e) => {
+              if (sortMenu?.kind === "global") {
+                setSortMenu(null);
+              } else {
+                openSortMenu("global", undefined, e.currentTarget);
+              }
+            }}
           >
-            {sortMode === "name" ? (
-              <ArrowDownAZ size={14} />
-            ) : (
-              <Clock3 size={14} />
-            )}
-            <span>{sortMode === "name" ? "名称" : "最近"}</span>
+            <SortModeIcon mode={globalSortMode} size={14} />
+            <span>{SORT_MODE_SHORT_LABEL[globalSortMode]}</span>
           </button>
           <button
             type="button"
@@ -697,6 +1116,7 @@ function SidebarComponent({
                     if (!dragRelPath) return;
                     e.preventDefault();
                     e.dataTransfer.dropEffect = "move";
+                    setDropGap((prev) => (prev ? null : prev));
                     if (dropDirRel !== "") setDropDirRel("");
                   }}
                   onDragLeave={(e) => {
@@ -840,6 +1260,124 @@ function SidebarComponent({
           </div>
         )}
       </div>
+      {sortMenu &&
+        createPortal(
+          <div
+            ref={sortMenuRef}
+            className="sort-menu"
+            role="menu"
+            aria-label={
+              sortMenu.kind === "global" ? "全局排序方式" : "文件夹排序方式"
+            }
+            style={{
+              position: "fixed",
+              left: Math.max(
+                8,
+                Math.min(
+                  sortMenu.anchor.left,
+                  Math.max(8, window.innerWidth - 240),
+                ),
+              ),
+              top: sortMenu.anchor.bottom + 4,
+              zIndex: 1000,
+            }}
+            onKeyDown={handleSortMenuKeyDown}
+          >
+            {sortMenu.kind === "global"
+              ? (["name", "modified", "manual"] as SidebarSortMode[]).map(
+                  (mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={globalSortMode === mode}
+                      className={`sort-menu-item${
+                        globalSortMode === mode ? " is-selected" : ""
+                      }`}
+                      onClick={() => selectSortMenuItem(mode, true)}
+                    >
+                      <span className="sort-menu-check" aria-hidden="true">
+                        {globalSortMode === mode && <Check size={12} />}
+                      </span>
+                      <SortModeIcon mode={mode} size={13} />
+                      <span>{SORT_MODE_LABEL[mode]}</span>
+                    </button>
+                  ),
+                )
+              : (() => {
+                  const relPath = sortMenu.relPath ?? "";
+                  const info = folderSortInfo(relPath);
+                  const manualDisabled = globalSortMode !== "manual";
+                  const items: {
+                    key: string;
+                    mode: SidebarSortMode | null;
+                    label: string;
+                    checked: boolean;
+                    disabled?: boolean;
+                    hint?: string;
+                  }[] = [
+                    {
+                      key: "follow",
+                      mode: null,
+                      label: `跟随全局（全局：${SORT_MODE_LABEL[globalSortMode]}）`,
+                      checked: info.override === undefined,
+                    },
+                    {
+                      key: "name",
+                      mode: "name",
+                      label: SORT_MODE_LABEL.name,
+                      checked: info.override === "name",
+                    },
+                    {
+                      key: "modified",
+                      mode: "modified",
+                      label: SORT_MODE_LABEL.modified,
+                      checked: info.override === "modified",
+                    },
+                    {
+                      key: "manual",
+                      mode: "manual",
+                      label: SORT_MODE_LABEL.manual,
+                      checked: false,
+                      disabled: manualDisabled,
+                      hint: manualDisabled
+                        ? "全局排序不是手动排序，请先将全局切换为手动排序"
+                        : undefined,
+                    },
+                  ];
+                  return items.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={item.checked}
+                      disabled={item.disabled}
+                      title={item.hint}
+                      className={`sort-menu-item${
+                        item.checked ? " is-selected" : ""
+                      }${item.disabled ? " is-disabled" : ""}`}
+                      onClick={() =>
+                        selectSortMenuItem(item.mode, false, relPath)
+                      }
+                    >
+                      <span className="sort-menu-check" aria-hidden="true">
+                        {item.checked && <Check size={12} />}
+                      </span>
+                      {item.mode ? (
+                        <SortModeIcon mode={item.mode} size={13} />
+                      ) : (
+                        <FolderOpen size={13} />
+                      )}
+                      <span>{item.label}</span>
+                      {item.hint && (
+                        <span className="sort-menu-hint">{item.hint}</span>
+                      )}
+                    </button>
+                  ));
+                })()}
+          </div>,
+          document.body,
+        )}
     </aside>
   );
 }
@@ -856,7 +1394,8 @@ function areSidebarPropsEqual(prev: SidebarProps, next: SidebarProps): boolean {
     prev.activePath === next.activePath &&
     prev.loading === next.loading &&
     prev.width === next.width &&
-    prev.pinnedPaths === next.pinnedPaths
+    prev.pinnedPaths === next.pinnedPaths &&
+    prev.sortPrefs === next.sortPrefs
   );
 }
 

@@ -376,3 +376,122 @@
 .tree-row-wrap.file-row.is-broken-link .tree-row > svg:not(.pin-mark) {
   opacity: 0.55;
 }
+
+
+/* ---- Issue #74: manual drag sorting, folder sort overrides, sort menu ---- */
+.tree-row-wrap.dir-row.dragging {
+  opacity: 0.45;
+}
+
+.tree-row-wrap.drop-before::before,
+.tree-row-wrap.drop-after::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 6px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.tree-row-wrap.drop-before::before {
+  top: 0;
+}
+
+.tree-row-wrap.drop-after::after {
+  bottom: 0;
+}
+
+.tree-row-wrap:focus-within .tree-row-actions,
+.tree-row-wrap.sort-menu-anchor .tree-row-actions {
+  display: flex;
+}
+
+.tree-row-actions .folder-sort-action {
+  position: relative;
+}
+
+.tree-row-actions .folder-sort-action.is-override {
+  color: var(--accent);
+}
+
+.folder-sort-override-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.sort-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 184px;
+  max-width: 264px;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+.sort-menu-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12.5px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sort-menu-item:hover:not(:disabled),
+.sort-menu-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.sort-menu-item.is-selected {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.sort-menu-item:disabled,
+.sort-menu-item.is-disabled {
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.sort-menu-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.sort-menu-hint {
+  flex-basis: 100%;
+  padding-left: 34px;
+  font-size: 10.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--text-muted);
+  white-space: normal;
+}

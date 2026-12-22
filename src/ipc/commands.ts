@@ -19,6 +19,11 @@ import type {
   UnusedAsset,
 } from "../types/workspace";
 import type { MarkdownExportAttachment } from "../core/markdownExport";
+import type {
+  FolderSortOverride,
+  SidebarSortMode,
+  SidebarSortPrefs,
+} from "../core/fileTreeSort";
 
 export interface MarkdownExportLocation {
   path: string;
@@ -111,6 +116,14 @@ export interface NotevaIpcClient {
   /** Sidebar pins, stored only in AppData/state.db. */
   listPinnedFiles(): Promise<string[]>;
   setFilePinned(path: string, pinned: boolean): Promise<void>;
+  /** Sidebar sort preferences, stored only in AppData/state.db. */
+  getSidebarSortPrefs(): Promise<SidebarSortPrefs>;
+  setSidebarSortMode(mode: SidebarSortMode): Promise<void>;
+  setFolderSortOverride(
+    folderPath: string,
+    mode: FolderSortOverride | null,
+  ): Promise<void>;
+  setManualSortOrder(parentPath: string, names: string[]): Promise<void>;
   /** Unreferenced images under `assets/` or Obsidian attachment folders in the opened root. */
   findUnusedAssets(rootPath: string): Promise<UnusedAsset[]>;
   /** Send confirmed unused assets to the OS recycle bin (never permanent). */

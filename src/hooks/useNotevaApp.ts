@@ -54,6 +54,14 @@ import {
 } from "../core/paneLayout";
 import { joinFolderPath, parentDirOf, resolveDocumentLink } from "../core/paths";
 import {
+  defaultSidebarSortPrefs,
+  normalizeSortPrefs,
+  normalizeTreePath,
+  type FolderSortOverride,
+  type SidebarSortMode,
+  type SidebarSortPrefs,
+} from "../core/fileTreeSort";
+import {
   completeMarkdownExport,
   markdownExportErrorText,
   markdownExportFileName,
@@ -261,6 +269,10 @@ export function useNotevaApp() {
   const [readingMode, setReadingMode] = useState(false);
   const [searchSeed, setSearchSeed] = useState("");
   const [pinnedPaths, setPinnedPaths] = useState<string[]>([]);
+  const [sidebarSortPrefs, setSidebarSortPrefs] = useState<SidebarSortPrefs>(
+    defaultSidebarSortPrefs,
+  );
+  const sidebarSortPrefsRef = useRef<SidebarSortPrefs>(sidebarSortPrefs);
   const [unusedScan, setUnusedScan] = useState<{
     folderPath: string;
     folderName: string;
@@ -689,6 +701,90 @@ export function useNotevaApp() {
       // Pins are an AppData convenience; ignore transient DB errors.
     }
   }, []);
+
+  const applySidebarSortPrefs = useCallback((next: SidebarSortPrefs) => {
+    const normalized = normalizeSortPrefs(next);
+    sidebarSortPrefsRef.current = normalized;
+    setSidebarSortPrefs(normalized);
+    return normalized;
+  }, []);
+
+  const refreshSidebarSortPrefs = useCallback(async () => {
+    try {
+      const prefs = await ipc.getSidebarSortPrefs();
+      applySidebarSortPrefs(prefs);
+    } catch {
+      // Sort prefs are an AppData convenience; keep the last known state.
+    }
+  }, [applySidebarSortPrefs]);
+
+  /** Optimistic persist with rollback + toast when state.db rejects the write. */
+  const persistSidebarSortPrefs = useCallback(
+    async (
+      next: SidebarSortPrefs,
+      persist: () => Promise<void>,
+      failurePrefix: string,
+    ) => {
+      const previous = sidebarSortPrefsRef.current;
+      applySidebarSortPrefs(next);
+      try {
+        await persist();
+        try {
+          applySidebarSortPrefs(await ipc.getSidebarSortPrefs());
+        } catch {
+          // The write succeeded; keep the optimistic state if re-reading fails.
+        }
+      } catch (err) {
+        applySidebarSortPrefs(previous);
+        showToast(`${failurePrefix}：${(err as Error)?.message ?? err}`);
+      }
+    },
+    [applySidebarSortPrefs, showToast],
+  );
+
+  const handleSetGlobalSortMode = useCallback(
+    async (mode: SidebarSortMode) => {
+      const current = normalizeSortPrefs(sidebarSortPrefsRef.current);
+      await persistSidebarSortPrefs(
+        { ...current, globalMode: mode },
+        () => ipc.setSidebarSortMode(mode),
+        "保存侧栏排序失败",
+      );
+    },
+    [persistSidebarSortPrefs],
+  );
+
+  const handleSetFolderSortOverride = useCallback(
+    async (folderPath: string, mode: FolderSortOverride | null) => {
+      const current = normalizeSortPrefs(sidebarSortPrefsRef.current);
+      const key = normalizeTreePath(folderPath);
+      const folderOverrides = { ...current.folderOverrides };
+      if (mode === null) delete folderOverrides[key];
+      else folderOverrides[key] = mode;
+      await persistSidebarSortPrefs(
+        { ...current, folderOverrides },
+        () => ipc.setFolderSortOverride(folderPath, mode),
+        "保存文件夹排序失败",
+      );
+    },
+    [persistSidebarSortPrefs],
+  );
+
+  const handleSetManualSortOrder = useCallback(
+    async (parentPath: string, names: string[]) => {
+      const current = normalizeSortPrefs(sidebarSortPrefsRef.current);
+      const key = normalizeTreePath(parentPath);
+      const manualOrders = { ...current.manualOrders };
+      if (names.length === 0) delete manualOrders[key];
+      else manualOrders[key] = [...names];
+      await persistSidebarSortPrefs(
+        { ...current, manualOrders },
+        () => ipc.setManualSortOrder(parentPath, names),
+        "保存手动排序失败",
+      );
+    },
+    [persistSidebarSortPrefs],
+  );
 
   const handleTogglePinned = useCallback(
     async (absolutePath: string, pinned: boolean) => {
@@ -1421,18 +1517,20 @@ export function useNotevaApp() {
   useEffect(() => {
     let active = true;
     (async () => {
-      const [recent, drafts, pending, savedSession, pins] =
+      const [recent, drafts, pending, savedSession, pins, sortPrefs] =
         await Promise.all([
           ipc.listRecentFiles().catch(() => [] as RecentFile[]),
           ipc.listCrashDrafts().catch(() => [] as CrashDraftRecord[]),
           ipc.takePendingOpenPaths().catch(() => [] as string[]),
           ipc.loadSession().catch(() => null as SessionSnapshot | null),
           ipc.listPinnedFiles().catch(() => [] as string[]),
+          ipc.getSidebarSortPrefs().catch(() => defaultSidebarSortPrefs()),
         ]);
       if (!active) return;
       setRecentFiles(recent);
       setCrashDrafts(drafts);
       setPinnedPaths(pins);
+      applySidebarSortPrefs(sortPrefs);
 
       const restored = savedSession
         ? await restoreSession(savedSession, () => active)
@@ -2205,6 +2303,7 @@ export function useNotevaApp() {
       setUnusedScan(null);
       void refreshRecents();
       void refreshPinnedFiles();
+      void refreshSidebarSortPrefs();
       if (result.warnings.length > 0) {
         showToast("已重命名", undefined, {
           type: "warning",
@@ -2255,6 +2354,7 @@ export function useNotevaApp() {
       await refreshFolder(currentFolder.path);
       void refreshRecents();
       void refreshPinnedFiles();
+      void refreshSidebarSortPrefs();
       showToast("已移入系统回收站，可从回收站还原");
     } catch (err) {
       showToast(`删除失败：${(err as Error)?.message ?? err}`);
@@ -2330,6 +2430,7 @@ export function useNotevaApp() {
     await refreshFolder(currentFolder.path);
     void refreshRecents();
     void refreshPinnedFiles();
+    void refreshSidebarSortPrefs();
     const fileName = baseNameOf(finalPath);
     const destLabel = destRelDir
       ? destRelDir.split("/").pop() || destRelDir
@@ -2360,6 +2461,7 @@ export function useNotevaApp() {
               if (activeFolder) await refreshFolder(activeFolder.path);
               void refreshRecents();
               void refreshPinnedFiles();
+              void refreshSidebarSortPrefs();
               if (restored.warnings.length > 0) {
                 showToast(`已撤销移动「${fileName}」`, undefined, {
                   type: "warning",
@@ -2411,6 +2513,7 @@ export function useNotevaApp() {
       }
       void refreshRecents();
       void refreshPinnedFiles();
+      void refreshSidebarSortPrefs();
       showToast(
         trashed.length > 0
           ? `已将 ${trashed.length} 张未使用图片移入系统回收站`
@@ -2589,6 +2692,8 @@ export function useNotevaApp() {
     setSearchSeed,
     pinnedPaths,
     setPinnedPaths,
+    sidebarSortPrefs,
+    setSidebarSortPrefs,
     unusedScan,
     setUnusedScan,
     unusedTrashing,
@@ -2646,6 +2751,10 @@ export function useNotevaApp() {
     updateTab,
     refreshRecents,
     refreshPinnedFiles,
+    refreshSidebarSortPrefs,
+    handleSetGlobalSortMode,
+    handleSetFolderSortOverride,
+    handleSetManualSortOrder,
     handleTogglePinned,
     refreshFolder,
     persistPanelWidth,

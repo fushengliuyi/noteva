@@ -18,7 +18,7 @@ use crate::fs::relocate::{RelocatedAsset, RelocatedFile};
 use crate::fs::search::{search_workspace, SearchMatch};
 use crate::fs::tree::{scan_any_tree, FileNode};
 use crate::security::display_root_path;
-use crate::storage::db::{AppDb, RecentFileRecord};
+use crate::storage::db::{AppDb, RecentFileRecord, SidebarSortPrefs};
 use crate::AppState;
 
 use super::run_blocking;
@@ -260,12 +260,30 @@ fn migrate_document_path(db: &AppDb, old_link_path: &Path, new_link_path: &Path)
     let _ = db.remove_recent_file(&old_display);
     let _ = db.record_recent_file(&new_display, name);
     let _ = db.rename_pinned_under(&old_display, &new_display);
+    let _ = db.rename_sort_state_under(&old_display, &new_display);
 }
 
 fn remove_document_records(db: &AppDb, link_path: &Path) {
     let display = display_root_path(link_path);
     let _ = db.remove_recent_file(&display);
     let _ = db.remove_pinned_under(&display);
+    let _ = db.remove_sort_state_under(&display);
+}
+
+/// Authorize a folder path for sort-state IPC. `ensure_no_follow_final` keeps
+/// the final component distinct for children inside a grant; the granted root
+/// folder itself is allowed through `ensure`, which still canonicalizes and
+/// checks the same allow-list (never widening access).
+fn authorize_sort_folder_path(allowed: &AllowedPaths, path: &str) -> Result<String, AppError> {
+    let raw = Path::new(path);
+    let resolved = match allowed.ensure_no_follow_final(raw) {
+        Ok(target) => target.link_path,
+        Err(first) => match allowed.ensure(raw) {
+            Ok(canonical) => canonical,
+            Err(_) => return Err(first),
+        },
+    };
+    Ok(display_root_path(&resolved))
 }
 
 fn empty_fingerprint() -> DiskFingerprint {
@@ -547,6 +565,66 @@ pub async fn set_file_pinned(
         let display = display_root_path(&target.link_path);
         let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
         db.set_file_pinned(&display, pinned)
+    })
+    .await
+}
+
+/// Read sidebar sort preferences. Stored only in AppData (`state.db`).
+#[tauri::command]
+pub async fn get_sidebar_sort_prefs(app: AppHandle) -> Result<SidebarSortPrefs, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.get_sidebar_sort_prefs()
+    })
+    .await
+}
+
+/// Persist the global sidebar sort mode (`name` / `modified` / `manual`).
+#[tauri::command]
+pub async fn set_sidebar_sort_mode(app: AppHandle, mode: String) -> Result<(), AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.set_sidebar_sort_mode(&mode)
+    })
+    .await
+}
+
+/// Persist or clear one folder's independent sort override.
+#[tauri::command]
+pub async fn set_folder_sort_override(
+    app: AppHandle,
+    folder_path: String,
+    mode: Option<String>,
+) -> Result<(), AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let display = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            authorize_sort_folder_path(&allowed, &folder_path)?
+        };
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.set_folder_sort_override(&display, mode.as_deref())
+    })
+    .await
+}
+
+/// Persist the manual child order of one parent directory.
+#[tauri::command]
+pub async fn set_manual_sort_order(
+    app: AppHandle,
+    parent_path: String,
+    names: Vec<String>,
+) -> Result<(), AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let display = {
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            authorize_sort_folder_path(&allowed, &parent_path)?
+        };
+        let db = state.db.lock().map_err(|_| AppError::LockPoisoned)?;
+        db.set_manual_sort_order(&display, &names)
     })
     .await
 }
@@ -1353,6 +1431,7 @@ pub async fn trash_unused_assets(
             if trashed.iter().any(|done| done == rel) {
                 let _ = db.remove_recent_file(display);
                 let _ = db.remove_pinned_file(display);
+                let _ = db.remove_sort_state_under(display);
             }
         }
     }
@@ -1365,7 +1444,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        asset_link_path, authorized_html_source, authorized_note_preview, authorized_note_summary,
+        asset_link_path, authorize_sort_folder_path, authorized_html_source, authorized_note_preview, authorized_note_summary,
         disk_fingerprint_for_target, empty_fingerprint, fingerprint_target_path,
         is_html_name, migrate_document_path, move_entry_core, normalized_document_key,
         read_html_source_file, read_note_preview_file,
@@ -2227,5 +2306,104 @@ mod tests {
             Err(AppError::PathOutsideWorkspace(_))
         ));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sort_folder_authorization_is_bounded_and_path_hooks_migrate_sort_state() {
+        let root = temp_dir();
+        let vault = root.join("Notes");
+        let docs = vault.join("docs");
+        let child = docs.join("child");
+        let guides = vault.join("Guides");
+        let other = vault.join("other");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&guides.join("child")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&vault).unwrap();
+
+        // Commands authorize the granted root folder and its children without
+        // admitting anything outside the grant.
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        assert!(authorize_sort_folder_path(&allowed, vault.to_str().unwrap()).is_ok());
+        assert!(authorize_sort_folder_path(&allowed, docs.to_str().unwrap()).is_ok());
+        assert!(authorize_sort_folder_path(&allowed, other.to_str().unwrap()).is_ok());
+        assert!(matches!(
+            authorize_sort_folder_path(&allowed, outside.to_str().unwrap()),
+            Err(AppError::PathOutsideWorkspace(_))
+        ));
+
+        let canon = |path: &Path| fs::canonicalize(path).unwrap();
+        let disp_key = |path: &Path| {
+            display_root_path(path)
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_lowercase()
+        };
+        let db = temp_db(&root);
+        let names = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        db.set_sidebar_sort_mode("manual").unwrap();
+        db.set_manual_sort_order(&display_root_path(&canon(&vault)), &names(&["docs", "a.md"]))
+            .unwrap();
+        db.set_manual_sort_order(&display_root_path(&canon(&docs)), &names(&["z.md", "x.md"]))
+            .unwrap();
+        db.set_manual_sort_order(
+            &display_root_path(&canon(&child)),
+            &names(&["inner.md"]),
+        )
+        .unwrap();
+        db.set_manual_sort_order(&display_root_path(&canon(&other)), &names(&["o.md"]))
+            .unwrap();
+        db.set_folder_sort_override(&display_root_path(&canon(&docs)), Some("modified"))
+            .unwrap();
+        db.set_folder_sort_override(&display_root_path(&canon(&child)), Some("name"))
+            .unwrap();
+
+        // Renaming/moving a folder (and its descendants) migrates keys and lists.
+        migrate_document_path(&db, &canon(&docs), &canon(&guides));
+        let prefs = db.get_sidebar_sort_prefs().unwrap();
+        assert_eq!(
+            prefs.manual_orders.get(&disp_key(&canon(&vault))),
+            Some(&names(&["Guides", "a.md"]))
+        );
+        assert_eq!(
+            prefs.manual_orders.get(&disp_key(&canon(&guides))),
+            Some(&names(&["z.md", "x.md"]))
+        );
+        assert_eq!(
+            prefs
+                .manual_orders
+                .get(&disp_key(&canon(&guides.join("child")))),
+            Some(&names(&["inner.md"]))
+        );
+        assert_eq!(
+            prefs.folder_overrides.get(&disp_key(&canon(&guides))),
+            Some(&"modified".to_string())
+        );
+        assert_eq!(
+            prefs
+                .folder_overrides
+                .get(&disp_key(&canon(&guides.join("child")))),
+            Some(&"name".to_string())
+        );
+
+        // Removing a folder drops its keys/override and the parent list entry.
+        remove_document_records(&db, &canon(&guides));
+        let prefs = db.get_sidebar_sort_prefs().unwrap();
+        assert_eq!(
+            prefs.manual_orders.get(&disp_key(&canon(&vault))),
+            Some(&names(&["a.md"]))
+        );
+        assert!(!prefs
+            .manual_orders
+            .keys()
+            .any(|key| key.ends_with("/guides") || key.ends_with("/guides/child")));
+        assert!(!prefs
+            .folder_overrides
+            .keys()
+            .any(|key| key.ends_with("/guides") || key.ends_with("/guides/child")));
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -107,6 +107,7 @@ export function App() {
     searchSeed,
     setSearchSeed,
     pinnedPaths,
+    sidebarSortPrefs,
     unusedScan,
     setUnusedScan,
     unusedTrashing,
@@ -136,6 +137,9 @@ export function App() {
     cyclePageWidth,
     outlineItems,
     handleTogglePinned,
+    handleSetGlobalSortMode,
+    handleSetFolderSortOverride,
+    handleSetManualSortOrder,
     refreshFolder,
     persistPanelWidth,
     saveAsSession,
@@ -763,6 +767,14 @@ export function App() {
               void handleCreateEntry(parentRel, name, kind)
             }
             pinnedPaths={pinnedPaths}
+            sortPrefs={sidebarSortPrefs}
+            onSetGlobalSortMode={(mode) => void handleSetGlobalSortMode(mode)}
+            onSetFolderSortOverride={(folderPath, mode) =>
+              void handleSetFolderSortOverride(folderPath, mode)
+            }
+            onSetManualSortOrder={(parentPath, names) =>
+              void handleSetManualSortOrder(parentPath, names)
+            }
             onTogglePinned={(absPath, pinned) =>
               void handleTogglePinned(absPath, pinned)
             }
