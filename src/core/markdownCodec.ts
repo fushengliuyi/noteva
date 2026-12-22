@@ -439,13 +439,18 @@ function findHtmlTagEnd(src: string, start: number): number {
 const RAW_TEXT_HTML_TAGS = new Set(["script", "style", "textarea", "title"]);
 
 function findRawTextClose(src: string, tag: string, from: number): number {
-  const closeRe = new RegExp(
-    `</\\s*${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*>`,
-    "i",
-  );
-  const match = closeRe.exec(src.slice(from));
-  if (!match) return -1;
-  return from + match.index + match[0].length;
+  const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // HTML parsers ignore attributes or a self-closing slash on a raw-text end
+  // tag (`</script foo>`, `</script/>`), so accept any tag name followed by
+  // whitespace, `/` or `>`, then let findHtmlTagEnd consume the tag itself
+  // with quote awareness (so `</script foo=">">` cannot end early).
+  const closeRe = new RegExp(`</\\s*${escapedTag}(?=[\\s/>])`, "gi");
+  let match: RegExpExecArray | null;
+  while ((match = closeRe.exec(src.slice(from)))) {
+    const end = findHtmlTagEnd(src, from + match.index);
+    if (end > 0) return end;
+  }
+  return -1;
 }
 
 function findMatchingHtmlClose(

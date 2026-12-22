@@ -223,6 +223,70 @@ describe("htmlBlock complete-document boundaries (fix round)", () => {
     }
   });
 
+  const rawTextAttributeCloseDocuments = [
+    [
+      "</script foo>",
+      '<!doctype html>\n<html>\n<body>\n<script>var x = 1;</script foo>\n<p>after</p>\n</body>\n</html>',
+    ],
+    [
+      '</script foo="bar">',
+      '<!doctype html>\n<html>\n<body>\n<script>var x = 1;</script foo="bar">\n<p>after</p>\n</body>\n</html>',
+    ],
+    [
+      '</script foo=">">',
+      '<!doctype html>\n<html>\n<body>\n<script>var x = 1;</script foo=">">\n<p>after</p>\n</body>\n</html>',
+    ],
+    [
+      "</script/>",
+      '<!doctype html>\n<html>\n<body>\n<script>var x = 1;</script/>\n<p>after</p>\n</body>\n</html>',
+    ],
+    [
+      "</style data-x>",
+      '<!doctype html>\n<html>\n<head><style>.x{color:red}</style data-x></head>\n<body><p>x</p></body>\n</html>',
+    ],
+    [
+      "uppercase </TEXTAREA data-x>",
+      '<!doctype html>\n<html>\n<body>\n<TEXTAREA>hi</TEXTAREA data-x>\n<p>after</p>\n</body>\n</html>',
+    ],
+  ] as const;
+
+  for (const [name, source] of rawTextAttributeCloseDocuments) {
+    it(`recognizes raw-text closing tags with attributes or slash: ${name}`, () => {
+      const md = `${source}\n`;
+      expect(isPlainTextHtmlSnippet(source)).toBe(true);
+      expect(parseRawSources(markdownToHtml(md))).toEqual([source]);
+      const serialized = serializeSingle(source);
+      expect(serialized).toBe(md);
+      expect(parseRawSources(markdownToHtml(serialized))).toEqual([source]);
+
+      const withTail = `${md}\nAfter paragraph.\n`;
+      const html = markdownToHtml(withTail);
+      expect(parseRawSources(html)).toEqual([source]);
+      expect(html).toContain("After paragraph.");
+    });
+  }
+
+  it("keeps whitespace and uppercase raw-text closing tags working", () => {
+    const source =
+      '<!doctype html>\n<html>\n<head><SCRIPT>var x = 1;</SCRIPT ></head>\n<body><style>.x{}</style   ><p>after</p></body>\n</html>';
+    expect(isPlainTextHtmlSnippet(source)).toBe(true);
+    expect(parseRawSources(markdownToHtml(`${source}\n`))).toEqual([source]);
+    expect(parseRawSources(markdownToHtml(`${source}\n\nAfter.\n`))).toEqual([
+      source,
+    ]);
+  });
+
+  it("captures the full P2-3 reproduction document and keeps the tail paragraph", () => {
+    const source =
+      '<!doctype html>\n<html>\n<body>\n<script>var x = 1;</script foo>\n<p>after</p>\n</body>\n</html>';
+    const md = `${source}\n\nAfter paragraph.\n`;
+    expect(isPlainTextHtmlSnippet(source)).toBe(true);
+    const html = markdownToHtml(md);
+    expect(parseRawSources(html)).toEqual([source]);
+    expect(html).toContain("After paragraph.");
+    expect(parseRawSources(html)[0]).not.toContain("After paragraph.");
+  });
+
   it("captures a doctype document that omits the <html> tag", () => {
     const source = "<!doctype html>\n<title>Hi</title>\n<p>Hello</p>";
     expect(isPlainTextHtmlSnippet(source)).toBe(true);

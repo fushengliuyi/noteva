@@ -221,11 +221,18 @@ function isBalancedHtmlMarkup(text: string): boolean {
       continue;
     }
     if (RAW_TEXT_TAGS.has(tag)) {
-      const closeRe = new RegExp(`</\\s*${tag}\\s*>`, "i");
-      const match = closeRe.exec(text.slice(end));
-      if (!match) return false;
+      // Match markdownCodec's raw-text scanner: end tags may carry ignored
+      // attributes or a self-closing slash (`</script foo>`, `</script/>`).
+      const closeRe = new RegExp(`</\\s*${tag}(?=[\\s/>])`, "gi");
+      let match: RegExpExecArray | null;
+      let closeEnd = -1;
+      while ((match = closeRe.exec(text.slice(end)))) {
+        closeEnd = findTagEnd(text, end + match.index);
+        if (closeEnd > 0) break;
+      }
+      if (closeEnd < 0) return false;
       pairedCount += 1;
-      i = end + match.index + match[0].length;
+      i = closeEnd;
       continue;
     }
     stack.push(tag);

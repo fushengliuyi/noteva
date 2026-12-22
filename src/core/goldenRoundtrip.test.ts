@@ -512,6 +512,8 @@ describe("raw HTML block full-pipeline boundaries", () => {
     "<!doctype html>\n<title>Hi</title>\n<p>Hello</p>\n",
     "> <!doctype html>\n> <html>\n> <body><p>x</p></body>\n> </html>\n",
     "- lead\n  <!doctype html>\n  <html>\n  <body><p>x</p></body>\n  </html>\n",
+    "<!doctype html>\n<html>\n<body>\n<script>var x = 1;</script foo=\">\">\n<p>after</p>\n</body>\n</html>\n",
+    "<!doctype html>\n<html>\n<body>\n<script>var x = 1;</script foo>\n<p>after</p>\n</body>\n</html>\n\nAfter paragraph.\n",
   ];
 
   it("round-trips complete documents through the full TipTap schema", () => {
