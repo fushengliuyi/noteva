@@ -52,6 +52,13 @@ jobs:
             echo "NOTEVA_RELEASE_NOTES_EOF"
           } >> "$GITHUB_OUTPUT"
 
+      # Versions must ship in one continuous sequence (no skipped numbers) and
+      # CHANGELOG sections must match git tags one-to-one. fetch-depth: 0 above
+      # provides the full tag list.
+      - name: Verify release order
+        shell: bash
+        run: node scripts/check-release-order.mjs
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 

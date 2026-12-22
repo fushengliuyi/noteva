@@ -25,6 +25,18 @@ Get-Content "$env:USERPROFILE\.tauri\noteva.key" -Raw | gh secret set TAURI_SIGN
 
 请把 `noteva.key` 备份到安全的位置。密钥一旦丢失，已经安装的旧版本将无法验证后续更新，只能让用户手动重装。
 
+## 版本号规则（强制）
+
+版本号采用语义化版本 `主.次.修订`，1.0.0 之前固定为 `0.次.修订`，**禁止跳号、禁止预占**：
+
+- 下一个版本只能是上一个已发布版本的修订号 +1（仅修复），或次版本号 +1 且修订号归零（功能批次）。例如 0.4.1 之后只能是 0.4.2 或 0.5.0；0.5.0 之后只能是 0.5.1 或 0.6.0。主版本号只有在明确的 1.0.0 稳定里程碑决定时才递增，且落到 `X.0.0`。
+- 一次迭代批次对应一个版本：包含用户可见的新功能或行为变化时升级次版本，只有修复时递增修订号。不在同一天连续发布多个次版本；刚发布的版本需要紧急修正时，直接发下一个修订号。
+- 一个版本只发布一次：已发布的版本号、git tag 与 GitHub Release 不得覆盖、复用或重新编号。发布后发现严重问题时以新的修订号修复。
+- 不要预占或空号：未实际发布的版本号不得写入 `CHANGELOG.md` 的已发布小节，也不得打 tag。某批改动若决定不单独发版，直接并入下一个版本的小节，不保留中间版本号。
+- `CHANGELOG.md` 的已发布小节、git tag `vX.Y.Z` 与 GitHub Release 必须一一对应，版本集合完全一致。
+
+> 历史说明：0.2.6、0.2.7、0.2.8 与 0.3.1 曾在开发中改过版本号但从未发布到 GitHub，其变更与说明已并入实际发布的 0.2.9 与 0.3.2 小节，未推送的本地 tag 已清除。0.1.0–0.4.1 以 GitHub Releases 为准。
+
 ## 发布新版本
 
 每个版本都必须带有逐条更新说明，唯一来源是仓库根目录的 [CHANGELOG.md](../CHANGELOG.md)。发布工作流在构建前校验，缺失时直接失败，不会产出安装包。
@@ -39,16 +51,17 @@ Get-Content "$env:USERPROFILE\.tauri\noteva.key" -Raw | gh secret set TAURI_SIGN
 
    ```powershell
    pnpm release:versions
+   pnpm release:order
    pnpm release:notes check
    ```
 
-   `release:versions` 核对四处版本号一致；`release:notes` 默认读取 `package.json` 的版本号，确认 `CHANGELOG.md` 中每个版本小节格式正确、没有重复、按版本号从新到旧排列，且当前版本小节至少有一条条目。发布工作流在构建前执行同样的检查。
+   `release:versions` 核对四处版本号一致；`release:order` 按上述规则确认新版本号相对上一个已发布 tag 连续（不跳号），且 `CHANGELOG.md` 的已发布小节与 git tag 一一对应（本地请先 `git fetch --tags`）；`release:notes` 默认读取 `package.json` 的版本号，确认 `CHANGELOG.md` 中每个版本小节格式正确、没有重复、按版本号从新到旧排列，且当前版本小节至少有一条条目。发布工作流在构建前执行同样的检查。
 4. 提交并推送 `main`。
 5. 打 tag 并推送（tag 必须与版本号一致）：
 
    ```powershell
-   git tag v0.2.10
-   git push origin v0.2.10
+   git tag v0.5.0
+   git push origin v0.5.0
    ```
 
 6. `.github/workflows/release.yml` 会在构建前再次执行校验，并把当前版本小节原样作为 GitHub Release 正文；同一正文会写入 `latest.json` 的 `notes`，应用内更新提示也会显示。随后工作流在 Windows runner 上构建 NSIS 安装包、签名并创建 Release，自动上传安装包、`.sig` 与 `latest.json`。工作流最后会把清单里的 GitHub API 资源链接改写为直链（`releases/download/...`），否则未登录的客户端下载会因 API 限流报 403。
