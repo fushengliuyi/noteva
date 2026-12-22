@@ -11,7 +11,8 @@ use crate::fs::atomic::{
     WriteDocumentPayload,
 };
 use crate::fs::export_md::{
-    export_markdown_copy_core, ExportMarkdownAttachment, ExportMarkdownPayload,
+    execute_markdown_export, prepare_export_markdown_copy, ExportMarkdownAttachment,
+    ExportMarkdownPayload,
 };
 use crate::fs::relocate::{RelocatedAsset, RelocatedFile};
 use crate::fs::search::{search_workspace, SearchMatch};
@@ -390,8 +391,9 @@ pub async fn write_export_file(
 }
 
 /// Export a Markdown copy and its referenced local attachments. The target and
-/// its sibling `assets/` folder were granted by the save dialog; the copy is
-/// written first, then attachments are copied off the async runtime thread.
+/// its sibling `assets/` folder were granted by the save dialog. The allow-list
+/// lock is held only while paths are resolved, then released before any
+/// attachment or Markdown I/O starts.
 #[tauri::command]
 pub async fn export_markdown_copy(
     app: AppHandle,
@@ -401,15 +403,17 @@ pub async fn export_markdown_copy(
     attachments: Vec<ExportMarkdownAttachment>,
 ) -> Result<ExportMarkdownPayload, AppError> {
     run_blocking(move || {
-        let state = app.state::<AppState>();
-        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        export_markdown_copy_core(
-            &allowed,
-            &target_path,
-            &content,
-            source_doc_path.as_deref(),
-            &attachments,
-        )
+        let prepared = {
+            let state = app.state::<AppState>();
+            let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+            prepare_export_markdown_copy(
+                &allowed,
+                &target_path,
+                source_doc_path.as_deref(),
+                &attachments,
+            )?
+        };
+        execute_markdown_export(prepared, &content, &attachments)
     })
     .await
 }

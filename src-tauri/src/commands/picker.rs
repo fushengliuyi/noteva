@@ -4,7 +4,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::allowed::AllowedPaths;
+use crate::allowed::{same_path, AllowedPaths};
 use crate::error::AppError;
 use crate::fs::export_md::{list_asset_names, EXPORT_ASSETS_DIR};
 use crate::security::display_root_path;
@@ -296,11 +296,14 @@ pub async fn pick_export_html_location(
 /// Save dialog for Markdown copy export. Grants exactly the chosen target and
 /// (when attachments are included) its sibling `assets/` folder — never the
 /// parent directory. Existing asset names are returned for conflict suffixes.
+/// Picking the current document (or a symlink alias of it) is rejected with a
+/// Save As hint, compared by canonical identity in Rust.
 #[tauri::command]
 pub async fn pick_export_markdown_location(
     app: AppHandle,
     default_name: String,
     include_assets: bool,
+    source_doc_path: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Option<MarkdownExportLocation>, AppError> {
     let suggested = if Path::new(&default_name).extension().is_some() {
@@ -346,9 +349,14 @@ pub async fn pick_export_markdown_location(
             path.display()
         )));
     }
+    if let Some(source) = source_doc_path.as_deref() {
+        if same_path(&path, Path::new(source)) {
+            return Err(AppError::ExportSameFile(path.display().to_string()));
+        }
+    }
     let (canon, existing_assets) = {
         let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-        let canon = allowed.grant(&path)?;
+        let canon = allowed.grant_export_target(&path)?;
         let mut existing_assets = Vec::new();
         if include_assets {
             if let Some(parent) = canon.parent() {

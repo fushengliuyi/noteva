@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { extensionOf } from "../core/fileKind";
+import { EXPORT_SAME_FILE_CODE } from "../core/markdownExport";
 import type {
   CrashDraftRecord,
   DiskFingerprint,
@@ -64,10 +65,10 @@ const tauriClient: NotevaIpcClient = {
     });
   },
 
-  pickExportMarkdownLocation(defaultName, includeAssets) {
+  pickExportMarkdownLocation(defaultName, includeAssets, sourceDocPath) {
     return invoke<MarkdownExportLocation | null>(
       "pick_export_markdown_location",
-      { defaultName, includeAssets },
+      { defaultName, includeAssets, sourceDocPath },
     );
   },
 
@@ -417,13 +418,27 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       return { path, isDir: false, name };
     },
 
-    async pickExportMarkdownLocation(defaultName, includeAssets) {
+    async pickExportMarkdownLocation(defaultName, includeAssets, sourceDocPath) {
       const suggested = `${DEMO_FOLDER}/${/\.(?:md|markdown)$/i.test(defaultName) ? defaultName : `${defaultName}.md`}`;
       const input = window.prompt("导出到（浏览器预览请输入完整路径）", suggested);
       if (!input) return null;
       let path = input.replace(/\\/g, "/").replace(/\/+$/, "");
       if (!/\.[^./]+$/.test(path.split("/").pop() ?? "")) {
         path = `${path}.md`;
+      }
+      if (sourceDocPath) {
+        const normalize = (value: string) =>
+          value
+            .replace(/\\/g, "/")
+            .replace(/^\/\/\?\//, "")
+            .replace(/\/+$/, "")
+            .toLowerCase();
+        if (normalize(path) === normalize(sourceDocPath)) {
+          throw {
+            code: EXPORT_SAME_FILE_CODE,
+            message: "Export target is the current document; use Save As instead",
+          };
+        }
       }
       const name = path.split("/").pop() ?? path;
       const existingAssets: string[] = [];

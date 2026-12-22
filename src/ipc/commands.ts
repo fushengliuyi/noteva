@@ -64,6 +64,7 @@ export interface NotevaIpcClient {
   pickExportMarkdownLocation(
     defaultName: string,
     includeAssets: boolean,
+    sourceDocPath: string | null,
   ): Promise<MarkdownExportLocation | null>;
   /** Write the Markdown copy first, then copy referenced attachments atomically. */
   exportMarkdownCopy(

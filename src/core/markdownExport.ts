@@ -1,4 +1,5 @@
 import { isImageEmbedTarget, parseImageSizeToken } from "./imagePath";
+import { errorCodeOf, formatFileActionError } from "./symlinkPresentation";
 
 export type MarkdownExportScope = "text" | "all";
 
@@ -32,10 +33,6 @@ export interface MarkdownExportTarget {
 }
 
 export interface MarkdownExportFlowDeps {
-  confirmOverwrite: (
-    sourcePath: string,
-    targetPath: string,
-  ) => Promise<boolean>;
   exportCopy: (
     request: MarkdownExportRequest,
   ) => Promise<{ missing: number }>;
@@ -77,20 +74,24 @@ export function markdownExportFileName(fileName: string): string {
   return `${stem}.md`;
 }
 
-/** Case/separator-insensitive comparison for the same-path overwrite guard. */
-export function isSameExportPath(
-  left: string | null | undefined,
-  right: string | null | undefined,
-): boolean {
-  if (!left || !right) return false;
-  const normalize = (value: string) =>
-    value
-      .trim()
-      .replace(/\\/g, "/")
-      .replace(/^\/\/\?\//, "")
-      .replace(/\/+$/, "")
-      .toLowerCase();
-  return normalize(left) === normalize(right);
+/** Stable Rust error codes for export rejections decided by canonical identity. */
+export const EXPORT_SAME_FILE_CODE = "EXPORT_SAME_FILE";
+export const EXPORT_CONFLICT_CODE = "EXPORT_CONFLICT";
+
+/**
+ * User-facing text for a failed Markdown copy export. Same-file rejection is
+ * decided in Rust (including symlink aliases) and must point at 「另存为」
+ * instead of offering an overwrite confirmation.
+ */
+export function markdownExportErrorText(err: unknown): string {
+  const code = errorCodeOf(err);
+  if (code === EXPORT_SAME_FILE_CODE) {
+    return "不能导出到当前文档所在位置，请改用「另存为」";
+  }
+  if (code === EXPORT_CONFLICT_CODE) {
+    return "导出目标中存在同名附件，导出已取消，请重试导出";
+  }
+  return formatFileActionError("导出失败", err);
 }
 
 export function markdownExportToast(result: { missing: number }): {
@@ -140,14 +141,7 @@ export async function completeMarkdownExport(
   target: MarkdownExportTarget,
   scope: MarkdownExportScope,
   deps: MarkdownExportFlowDeps,
-): Promise<"exported" | "cancelled" | "failed"> {
-  if (
-    session.path &&
-    isSameExportPath(target.path, session.path) &&
-    !(await deps.confirmOverwrite(session.path, target.path))
-  ) {
-    return "cancelled";
-  }
+): Promise<"exported" | "failed"> {
   const request = prepareMarkdownExportRequest(
     session,
     target.path,
@@ -412,6 +406,65 @@ function unprotectedSegments(
   return segments;
 }
 
+/** Strip nested blockquote markers (`>`, `> >`, …) from a line body. */
+function parseQuotePrefix(body: string): { depth: number; contentStart: number } {
+  let index = 0;
+  let depth = 0;
+  while (index < body.length) {
+    let probe = index;
+    let spaces = 0;
+    while (probe < body.length && body[probe] === " " && spaces < 3) {
+      probe += 1;
+      spaces += 1;
+    }
+    if (probe < body.length && body[probe] === ">") {
+      index = probe + 1;
+      depth += 1;
+      if (index < body.length && (body[index] === " " || body[index] === "\t")) {
+        index += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return { depth, contentStart: index };
+}
+
+/** Measure CommonMark indentation columns (tab stops every 4 columns). */
+function leadingIndent(
+  body: string,
+  from: number,
+): { contentStart: number; width: number } {
+  let index = from;
+  let width = 0;
+  while (index < body.length) {
+    const ch = body[index];
+    if (ch === " ") {
+      width += 1;
+      index += 1;
+    } else if (ch === "\t") {
+      width += 4 - (width % 4);
+      index += 1;
+    } else {
+      break;
+    }
+  }
+  return { contentStart: index, width };
+}
+
+function isAtxHeading(rest: string): boolean {
+  const trimmed = rest.trimStart();
+  const hashes = trimmed.match(/^#{1,6}/)?.[0].length ?? 0;
+  if (hashes === 0) return false;
+  const next = trimmed[hashes];
+  return next === undefined || next === " " || next === "\t";
+}
+
+/**
+ * Ranges that must never be rewritten: YAML frontmatter, fenced code blocks
+ * (including fences inside blockquotes and nested prefixes), CommonMark
+ * four-space indented code blocks, HTML comments and inline code spans.
+ */
 function protectedRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
   const lines: Array<{ start: number; end: number; line: string }> = [];
@@ -442,25 +495,48 @@ function protectedRanges(text: string): Array<[number, number]> {
     }
   }
 
-  let fence: { char: number; len: number; start: number } | null = null;
+  let fence: {
+    char: number;
+    len: number;
+    start: number;
+    quoteDepth: number;
+  } | null = null;
   let commentStart: number | null = null;
-  for (let index = firstContentLine; index < lines.length; index += 1) {
+  let paragraphOpen = false;
+
+  let index = firstContentLine;
+  while (index < lines.length) {
     const { start: lineStart, end: lineEnd, line } = lines[index];
     const body = lineBody(line);
 
     if (fence) {
-      const trimmed = body.trimStart();
-      let run = 0;
-      while (
-        run < trimmed.length &&
-        trimmed.charCodeAt(run) === fence.char
-      ) {
-        run += 1;
-      }
-      if (run >= fence.len && trimmed.slice(run).trim() === "") {
-        ranges.push([fence.start, lineEnd]);
+      const { depth, contentStart } = parseQuotePrefix(body);
+      if (depth < fence.quoteDepth) {
+        // The enclosing blockquote ended, so the fenced block ends at the
+        // previous line; reprocess this line as outer content.
+        ranges.push([fence.start, lineStart]);
         fence = null;
+        paragraphOpen = false;
+        continue;
       }
+      if (depth === fence.quoteDepth) {
+        const indent = leadingIndent(body, contentStart);
+        const rest = body.slice(indent.contentStart);
+        let run = 0;
+        while (run < rest.length && rest.charCodeAt(run) === fence.char) {
+          run += 1;
+        }
+        if (
+          indent.width <= 3 &&
+          run >= fence.len &&
+          rest.slice(run).trim() === ""
+        ) {
+          ranges.push([fence.start, lineEnd]);
+          fence = null;
+          paragraphOpen = false;
+        }
+      }
+      index += 1;
       continue;
     }
 
@@ -469,29 +545,54 @@ function protectedRanges(text: string): Array<[number, number]> {
       if (close >= 0) {
         ranges.push([commentStart, lineStart + close + 3]);
         commentStart = null;
+        paragraphOpen = false;
       }
+      index += 1;
       continue;
     }
 
-    const trimmed = body.trimStart();
-    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      const char = trimmed.charCodeAt(0);
-      let len = 0;
-      while (len < trimmed.length && trimmed.charCodeAt(len) === char) {
-        len += 1;
-      }
-      fence = { char, len, start: lineStart };
+    const { depth, contentStart } = parseQuotePrefix(body);
+    const indent = leadingIndent(body, contentStart);
+    const rest = body.slice(indent.contentStart);
+
+    if (rest.trim() === "") {
+      paragraphOpen = false;
+      index += 1;
       continue;
+    }
+
+    // CommonMark indented code (4 columns after any blockquote prefix) cannot
+    // interrupt a paragraph, but at a block start every 4-space line is code.
+    if (indent.width >= 4 && !paragraphOpen) {
+      ranges.push([lineStart, lineEnd]);
+      index += 1;
+      continue;
+    }
+
+    if (
+      indent.width <= 3 &&
+      (rest.startsWith("```") || rest.startsWith("~~~"))
+    ) {
+      const char = rest.charCodeAt(0);
+      let len = 0;
+      while (len < rest.length && rest.charCodeAt(len) === char) len += 1;
+      const info = rest.slice(len);
+      if (char !== 96 || !info.includes("`")) {
+        fence = { char, len, start: lineStart, quoteDepth: depth };
+        paragraphOpen = false;
+        index += 1;
+        continue;
+      }
     }
 
     let search = 0;
     while (true) {
-      const found = body.indexOf("<!--", search);
+      const found = rest.indexOf("<!--", search);
       if (found < 0) break;
-      const open = lineStart + search + found;
-      const closeRel = body.indexOf("-->", search + found + 4);
+      const open = lineStart + indent.contentStart + found;
+      const closeRel = rest.indexOf("-->", search + found + 4);
       if (closeRel >= 0) {
-        const close = lineStart + closeRel + 3;
+        const close = lineStart + indent.contentStart + closeRel + 3;
         ranges.push([open, close]);
         search = closeRel + 3;
       } else {
@@ -499,6 +600,11 @@ function protectedRanges(text: string): Array<[number, number]> {
         break;
       }
     }
+
+    const trimmed = rest.trimStart();
+    paragraphOpen =
+      commentStart === null && !trimmed.startsWith("<!--") && !isAtxHeading(rest);
+    index += 1;
   }
   if (fence) ranges.push([fence.start, text.length]);
   if (commentStart !== null) ranges.push([commentStart, text.length]);

@@ -265,8 +265,69 @@ fn unprotected_segments(text_len: usize, protected: &[(usize, usize)]) -> Vec<(u
     segments
 }
 
-/// Ranges that must never be rewritten: YAML frontmatter, fenced code blocks,
-/// HTML comments and inline code spans.
+/// Strip nested blockquote markers (`>`, `> >`, …) from a line body.
+/// Returns `(depth, content_start_byte_offset)`.
+fn parse_quote_prefix(body: &str) -> (usize, usize) {
+    let bytes = body.as_bytes();
+    let mut index = 0usize;
+    let mut depth = 0usize;
+    loop {
+        let mut probe = index;
+        let mut spaces = 0usize;
+        while probe < bytes.len() && bytes[probe] == b' ' && spaces < 3 {
+            probe += 1;
+            spaces += 1;
+        }
+        if probe < bytes.len() && bytes[probe] == b'>' {
+            index = probe + 1;
+            depth += 1;
+            if index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+                index += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    (depth, index)
+}
+
+/// Measure CommonMark indentation columns (tab stops every 4 columns).
+fn leading_indent(body: &str, from: usize) -> (usize, usize) {
+    let bytes = body.as_bytes();
+    let mut index = from;
+    let mut width = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b' ' => {
+                width += 1;
+                index += 1;
+            }
+            b'\t' => {
+                width += 4 - (width % 4);
+                index += 1;
+            }
+            _ => break,
+        }
+    }
+    (index, width)
+}
+
+fn is_atx_heading(rest: &str) -> bool {
+    let trimmed = rest.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut hashes = 0usize;
+    while hashes < bytes.len() && hashes < 6 && bytes[hashes] == b'#' {
+        hashes += 1;
+    }
+    if hashes == 0 {
+        return false;
+    }
+    matches!(bytes.get(hashes), None | Some(b' ') | Some(b'\t'))
+}
+
+/// Ranges that must never be rewritten: YAML frontmatter, fenced code blocks
+/// (including fences inside blockquotes and nested prefixes), CommonMark
+/// four-space indented code blocks, HTML comments and inline code spans.
 fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut lines: Vec<(usize, usize, &str)> = Vec::new();
@@ -300,22 +361,38 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
         }
     }
 
-    let mut fence: Option<(u8, usize, usize)> = None; // (fence char, run length, start offset)
+    // (fence char, run length, start offset, blockquote depth)
+    let mut fence: Option<(u8, usize, usize, usize)> = None;
     let mut comment_start: Option<usize> = None;
+    let mut paragraph_open = false;
     let mut index = first_content_line;
     while index < lines.len() {
         let (line_start, line_end, line) = lines[index];
         let body = line_body(line);
 
-        if let Some((fence_char, fence_len, fence_start)) = fence {
-            let trimmed = body.trim_start();
-            let run = trimmed
-                .bytes()
-                .take_while(|byte| *byte == fence_char)
-                .count();
-            if run >= fence_len && trimmed[run..].trim().is_empty() {
-                ranges.push((fence_start, line_end));
+        if let Some((fence_char, fence_len, fence_start, quote_depth)) = fence {
+            let (depth, content_start) = parse_quote_prefix(body);
+            if depth < quote_depth {
+                // The enclosing blockquote ended, so the fenced block ends at
+                // the previous line; reprocess this line as outer content.
+                ranges.push((fence_start, line_start));
                 fence = None;
+                paragraph_open = false;
+                continue;
+            }
+            if depth == quote_depth {
+                let (rest_start, width) = leading_indent(body, content_start);
+                let rest = &body[rest_start..];
+                let rest_bytes = rest.as_bytes();
+                let run = rest_bytes
+                    .iter()
+                    .take_while(|byte| **byte == fence_char)
+                    .count();
+                if width <= 3 && run >= fence_len && rest[run..].trim().is_empty() {
+                    ranges.push((fence_start, line_end));
+                    fence = None;
+                    paragraph_open = false;
+                }
             }
             index += 1;
             continue;
@@ -325,28 +402,51 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
             if let Some(close) = body.find("-->") {
                 ranges.push((open, line_start + close + 3));
                 comment_start = None;
+                paragraph_open = false;
             }
             index += 1;
             continue;
         }
 
-        let trimmed = body.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fence_char = trimmed.as_bytes()[0];
-            let fence_len = trimmed
-                .bytes()
-                .take_while(|byte| *byte == fence_char)
-                .count();
-            fence = Some((fence_char, fence_len, line_start));
+        let (depth, content_start) = parse_quote_prefix(body);
+        let (rest_start, width) = leading_indent(body, content_start);
+        let rest = &body[rest_start..];
+        if rest.trim().is_empty() {
+            paragraph_open = false;
             index += 1;
             continue;
         }
 
+        // CommonMark indented code (4 columns after any blockquote prefix)
+        // cannot interrupt a paragraph, but at a block start every 4-space
+        // line is code.
+        if width >= 4 && !paragraph_open {
+            ranges.push((line_start, line_end));
+            index += 1;
+            continue;
+        }
+
+        if width <= 3 && (rest.starts_with("```") || rest.starts_with("~~~")) {
+            let rest_bytes = rest.as_bytes();
+            let fence_char = rest_bytes[0];
+            let fence_len = rest_bytes
+                .iter()
+                .take_while(|byte| **byte == fence_char)
+                .count();
+            let info = &rest[fence_len..];
+            if fence_char != b'`' || !info.contains('`') {
+                fence = Some((fence_char, fence_len, line_start, depth));
+                paragraph_open = false;
+                index += 1;
+                continue;
+            }
+        }
+
         let mut search = 0usize;
-        while let Some(found) = body[search..].find("<!--") {
-            let open = line_start + search + found;
-            if let Some(close_rel) = body[search + found + 4..].find("-->") {
-                let close = line_start + search + found + 4 + close_rel + 3;
+        while let Some(found) = rest[search..].find("<!--") {
+            let open = line_start + rest_start + search + found;
+            if let Some(close_rel) = rest[search + found + 4..].find("-->") {
+                let close = line_start + rest_start + search + found + 4 + close_rel + 3;
                 ranges.push((open, close));
                 search += found + 4 + close_rel + 3;
             } else {
@@ -354,9 +454,12 @@ fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
                 break;
             }
         }
+        let trimmed = rest.trim_start();
+        paragraph_open =
+            comment_start.is_none() && !trimmed.starts_with("<!--") && !is_atx_heading(rest);
         index += 1;
     }
-    if let Some((_, _, fence_start)) = fence {
+    if let Some((_, _, fence_start, _)) = fence {
         ranges.push((fence_start, text.len()));
     }
     if let Some(open) = comment_start {
@@ -1831,6 +1934,58 @@ mod tests {
         assert!(result.content.contains("https://example.com/assets/x.png"));
         assert!(result.content.contains("![abs](/assets/x.png)"));
         assert!(result.content.contains("data:image/png;base64,AAA"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scanner_skips_indented_and_blockquoted_code_blocks() {
+        let root = temp_root("scanner-blocks");
+        let doc = root.join("a.md");
+        write(&root.join("assets/indented.png"), "png");
+        write(&root.join("assets/quoted.png"), "png");
+        write(&root.join("assets/real.png"), "png");
+        write(&doc, "");
+        let raw = concat!(
+            "    ![indented](assets/indented.png)\n",
+            "\n",
+            "> ~~~md\n",
+            "> ![quoted](assets/quoted.png)\n",
+            "> ~~~\n",
+            "\n",
+            "> > ```md\n",
+            "> > ![nested](assets/quoted.png)\n",
+            "> > ```\n",
+            "\n",
+            "![real](assets/real.png)\n",
+            "正文\n",
+            "    ![lazy](assets/indented.png)\n",
+        );
+        let new_dir = root.join("moved");
+        fs::create_dir_all(&new_dir).unwrap();
+        let moves = vec![PathMove {
+            from: doc.clone(),
+            to: new_dir.join("a.md"),
+        }];
+        let result = rewrite_markdown_text(raw, &doc, &new_dir.join("a.md"), &moves);
+        assert!(
+            result.content.contains("    ![indented](assets/indented.png)"),
+            "indented code block untouched"
+        );
+        assert!(
+            result.content.contains("> ![quoted](assets/quoted.png)"),
+            "blockquote fence untouched"
+        );
+        assert!(
+            result.content.contains("> > ![nested](assets/quoted.png)"),
+            "nested blockquote fence untouched"
+        );
+        assert!(
+            result.content.contains("![real](../assets/real.png)"),
+            "real reference rewritten"
+        );
+        // A 4-space line continuing an open paragraph is not an indented code
+        // block, so its reference is still rewritten.
+        assert!(result.content.contains("![lazy](../assets/indented.png)"));
         let _ = fs::remove_dir_all(&root);
     }
 

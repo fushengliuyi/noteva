@@ -55,6 +55,7 @@ import {
 import { joinFolderPath, parentDirOf, resolveDocumentLink } from "../core/paths";
 import {
   completeMarkdownExport,
+  markdownExportErrorText,
   markdownExportFileName,
   type MarkdownExportScope,
 } from "../core/markdownExport";
@@ -986,7 +987,8 @@ export function useNotevaApp() {
    * Export a copy of the active Markdown document. This deliberately never
    * changes the current tab's key/path/dirty state, undo history or recents:
    * it snapshots the live editor content, plans attachments, and hands the
-   * write to Rust. Choosing the source file itself requires explicit confirm.
+   * write to Rust. Choosing the source file itself (including a symlink alias)
+   * is rejected by Rust with a Save As hint.
    */
   const exportMarkdownCopy = useCallback(
     async (scope: MarkdownExportScope): Promise<void> => {
@@ -1011,9 +1013,10 @@ export function useNotevaApp() {
         picked = await ipc.pickExportMarkdownLocation(
           defaultPath,
           scope === "all",
+          initial.path,
         );
       } catch (err) {
-        showToast(formatFileActionError("导出失败", err), undefined, {
+        showToast(markdownExportErrorText(err), undefined, {
           type: "error",
         });
         return;
@@ -1031,25 +1034,15 @@ export function useNotevaApp() {
         { path: picked.path, existingAssets: picked.existingAssets ?? [] },
         scope,
         {
-          confirmOverwrite: () =>
-            confirmAction({
-              title: "导出到当前文档位置？",
-              message:
-                "选中的位置就是正在编辑的源文件。继续会覆盖原文件；如果只是想保留一份副本，建议改用「另存为」。",
-              confirmLabel: "仍然覆盖导出",
-              cancelLabel: "取消",
-              destructive: true,
-            }),
           exportCopy: (request) => ipc.exportMarkdownCopy(request),
           notify: (message, type) =>
             showToast(message, undefined, { type }),
-          errorText: (err) => formatFileActionError("导出失败", err),
+          errorText: markdownExportErrorText,
         },
       );
     },
     [
       activeSessionRef,
-      confirmAction,
       flushPendingContent,
       folderRef,
       showToast,

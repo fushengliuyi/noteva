@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -247,8 +247,51 @@ pub fn write_file_atomic(
     })
 }
 
+/// Removes a temporary file unless it was explicitly disarmed after a
+/// successful publish/rename. Shared by atomic writes and attachment copies.
+pub(crate) struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Write raw bytes atomically: temp file in the same directory -> fsync -> rename.
 fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    write_bytes_atomic_with(target, |temp_file| {
+        temp_file.write_all(bytes)?;
+        temp_file.sync_all()?;
+        Ok(())
+    })
+}
+
+/// Testable core of [`write_bytes_atomic`]. The temporary file is guarded so
+/// failures during writing, syncing, or renaming never leave `.noteva-tmp-*`
+/// leftovers; only a successful rename disarms the cleanup guard.
+fn write_bytes_atomic_with<F>(target: &Path, write_temp: F) -> Result<(), AppError>
+where
+    F: FnOnce(&mut File) -> Result<(), AppError>,
+{
     #[cfg(test)]
     ATOMIC_WRITE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let parent = target
@@ -256,14 +299,16 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
         .ok_or_else(|| AppError::InvalidPath(target.display().to_string()))?;
     let temp_path = parent.join(format!(".noteva-tmp-{}", Uuid::new_v4()));
 
-    {
+    let mut guard = {
         let mut temp_file: File = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp_path)?;
-        temp_file.write_all(bytes)?;
-        temp_file.sync_all()?;
-    }
+        let guard = TempFileGuard::new(temp_path.clone());
+        write_temp(&mut temp_file)?;
+        drop(temp_file);
+        guard
+    };
 
     let retry_delays_ms = [50u64, 150, 400];
     let mut last_err = None;
@@ -283,9 +328,9 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
     }
 
     if let Some(err) = last_err {
-        let _ = fs::remove_file(&temp_path);
         return Err(AppError::Io(err));
     }
+    guard.disarm();
     Ok(())
 }
 
@@ -508,6 +553,54 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"changed");
         assert_ne!(updated.sha256, written.sha256);
         cleanup(&path);
+    }
+
+    #[test]
+    fn write_or_sync_failures_remove_temporary_files() {
+        let dir = std::env::temp_dir().join(format!("noteva-atomic-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("out.txt");
+        fs::write(&target, b"old").unwrap();
+
+        let assert_no_temp = || {
+            let leftovers: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".noteva-tmp-"))
+                .collect();
+            assert!(leftovers.is_empty(), "temp files must be removed on failure");
+        };
+
+        // Failure during write after the temp file already exists.
+        let err = write_bytes_atomic_with(&target, |file| {
+            file.write_all(b"partial")?;
+            Err(AppError::Io(std::io::Error::other("injected write failure")))
+        })
+        .unwrap_err();
+        assert!(matches!(err, AppError::Io(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_no_temp();
+
+        // Failure during sync after bytes were written to the temp file.
+        let err = write_bytes_atomic_with(&target, |file| {
+            file.write_all(b"new partial")?;
+            Err(AppError::Io(std::io::Error::other("injected sync failure")))
+        })
+        .unwrap_err();
+        assert!(matches!(err, AppError::Io(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_no_temp();
+
+        // Successful write still publishes and leaves no temp behind.
+        write_bytes_atomic_with(&target, |file| {
+            file.write_all(b"new")?;
+            file.sync_all()?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_no_temp();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

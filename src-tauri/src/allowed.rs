@@ -355,6 +355,56 @@ impl AllowedPaths {
         Ok(canon)
     }
 
+    /// Authorize an export target file chosen in the save dialog without
+    /// following a final symbolic link. A symlink at the target path is
+    /// refused instead of resolving to its destination; only the exact target
+    /// file is trusted (never its parent folder).
+    pub fn grant_export_target(&mut self, path: &Path) -> Result<PathBuf, AppError> {
+        let invalid = || AppError::InvalidPath(path.display().to_string());
+        let parent = path.parent().ok_or_else(invalid)?;
+        let file_name = path.file_name().ok_or_else(invalid)?;
+        if file_name.is_empty() || file_name.to_str().map(|v| v == "." || v == "..").unwrap_or(false) {
+            return Err(invalid());
+        }
+        let parent_canon = std::fs::canonicalize(parent)?;
+        if !parent_canon.is_dir() {
+            return Err(AppError::InvalidPath(format!(
+                "Folder does not exist: {}",
+                parent.display()
+            )));
+        }
+        let target = parent_canon.join(file_name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::InvalidPath(format!(
+                        "Export target cannot be a symbolic link: {}",
+                        target.display()
+                    )));
+                }
+                if meta.is_dir() {
+                    return Err(AppError::InvalidPath(format!(
+                        "Target is a folder: {}",
+                        target.display()
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(AppError::InvalidPath(format!(
+                        "Not a regular file: {}",
+                        target.display()
+                    )));
+                }
+                self.files.insert(target.clone());
+                Ok(target)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.files.insert(target.clone());
+                Ok(target)
+            }
+            Err(err) => Err(AppError::Io(err)),
+        }
+    }
+
     /// Authorize a folder the user implicitly chose by selecting an export
     /// target (the sibling `assets/` directory of the exported Markdown).
     ///
@@ -1453,6 +1503,53 @@ mod tests {
             assert_outside(
                 allowed.ensure(&link.join("secret.png")),
                 "linked planned folder stays untrusted",
+            );
+        } else {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grant_export_target_rejects_final_symlinks_and_folders() {
+        let root = temp_dir();
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut allowed = AllowedPaths::default();
+
+        let new_target = dest.join("copy.md");
+        let granted = allowed.grant_export_target(&new_target).unwrap();
+        assert!(same_path(&granted, &new_target));
+        allowed.ensure(&new_target).unwrap();
+        assert_outside(
+            allowed.ensure(&dest.join("sibling.md")),
+            "export grant is exact to the target file",
+        );
+
+        let existing = dest.join("existing.md");
+        write_file(&existing);
+        let granted = allowed.grant_export_target(&existing).unwrap();
+        assert!(same_path(&granted, &existing));
+
+        let as_dir = dest.join("folder.md");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(matches!(
+            allowed.grant_export_target(&as_dir),
+            Err(AppError::InvalidPath(_))
+        ));
+
+        let link = dest.join("alias.md");
+        let real = root.join("real.md");
+        write_file(&real);
+        if crate::allowed::test_support::try_create_file_symlink(&link, &real) {
+            assert!(matches!(
+                allowed.grant_export_target(&link),
+                Err(AppError::InvalidPath(_))
+            ));
+            assert_outside(
+                allowed.ensure(&real),
+                "symlink alias target must not be granted through the link",
             );
         } else {
             crate::allowed::test_support::assert_symlink_decision_fallback();

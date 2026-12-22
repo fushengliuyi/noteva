@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   completeMarkdownExport,
-  isSameExportPath,
+  EXPORT_CONFLICT_CODE,
+  EXPORT_SAME_FILE_CODE,
+  markdownExportErrorText,
   markdownExportFileName,
   markdownExportToast,
   planMarkdownExport,
@@ -155,6 +157,59 @@ describe("planMarkdownExport", () => {
     expect(plan.content).toContain("![真实](assets/real.png)");
   });
 
+  it("skips CommonMark indented code blocks and blockquoted fences (P1-4)", () => {
+    const markdown = [
+      "    ![indented](assets/indented.png)",
+      "",
+      "> ~~~md",
+      "> ![quoted](assets/quoted.png)",
+      "> ~~~",
+      "",
+      "![real](assets/real.png)",
+    ].join("\n");
+    const plan = planMarkdownExport(markdown, ["indented.png", "quoted.png"]);
+    expect(plan.attachments).toEqual([
+      { sourceRef: "assets/real.png", fileName: "real.png" },
+    ]);
+    expect(plan.content).toContain(
+      "    ![indented](assets/indented.png)",
+    );
+    expect(plan.content).toContain("> ![quoted](assets/quoted.png)");
+    expect(plan.content).toContain("![real](assets/real.png)");
+    expect(plan.content).not.toContain("%20%282%29");
+  });
+
+  it("skips nested blockquote fences, indented blockquote code and preserves lazy paragraphs", () => {
+    const markdown = [
+      "> > ```md",
+      "> > ![nested](assets/nested.png)",
+      "> > ```",
+      "",
+      ">     ![quote-indented](assets/quote-indented.png)",
+      "",
+      "正文",
+      "    ![lazy](assets/lazy.png)",
+      "",
+      "> ~~~md",
+      "> ![no-closing-in-quote](assets/open.png)",
+      "",
+      "![after](assets/after.png)",
+    ].join("\n");
+    const plan = planMarkdownExport(markdown);
+    expect(plan.attachments.map((item) => item.sourceRef)).toEqual([
+      "assets/lazy.png",
+      "assets/after.png",
+    ]);
+    expect(plan.content).toContain("> > ![nested](assets/nested.png)");
+    expect(plan.content).toContain(
+      ">     ![quote-indented](assets/quote-indented.png)",
+    );
+    expect(plan.content).toContain("![lazy](assets/lazy.png)");
+    // The fence inside the quote ends when the quote ends, so the reference
+    // after the blank line is a real one.
+    expect(plan.content).toContain("![after](assets/after.png)");
+  });
+
   it("keeps missing references in the plan and reports the missing count in toast text", () => {
     const markdown = "![存在](assets/a.png)\n![缺失](assets/missing.png)";
     const plan = planMarkdownExport(markdown);
@@ -174,17 +229,20 @@ describe("planMarkdownExport", () => {
 });
 
 describe("markdownExport helpers", () => {
-  it("suggests .md names and compares Windows-style paths", () => {
+  it("suggests .md names and maps Rust export rejection codes to user text", () => {
     expect(markdownExportFileName("周报.md")).toBe("周报.md");
     expect(markdownExportFileName("周报.markdown")).toBe("周报.md");
     expect(markdownExportFileName("周报")).toBe("周报.md");
     expect(markdownExportFileName("notes.txt")).toBe("notes.md");
-    expect(isSameExportPath("F:\\Notes\\a.md", "f:/notes/a.md")).toBe(true);
-    expect(isSameExportPath("\\\\?\\F:\\Notes\\a.md", "F:/notes/a.md")).toBe(
-      true,
+    expect(
+      markdownExportErrorText({ code: EXPORT_SAME_FILE_CODE, message: "raw" }),
+    ).toBe("不能导出到当前文档所在位置，请改用「另存为」");
+    expect(
+      markdownExportErrorText({ code: EXPORT_CONFLICT_CODE, message: "raw" }),
+    ).toBe("导出目标中存在同名附件，导出已取消，请重试导出");
+    expect(markdownExportErrorText({ code: "OTHER", message: "磁盘已满" })).toBe(
+      "导出失败：磁盘已满",
     );
-    expect(isSameExportPath("F:/notes/a.md", "F:/notes/b.md")).toBe(false);
-    expect(isSameExportPath(null, "F:/notes/a.md")).toBe(false);
   });
 
   it("prepares a detached export request without mutating the session", () => {
@@ -219,14 +277,12 @@ describe("completeMarkdownExport", () => {
     });
     const exportCopy = vi.fn().mockResolvedValue({ copied: 0, missing: 1 });
     const notify = vi.fn();
-    const confirmOverwrite = vi.fn();
 
     const outcome = await completeMarkdownExport(
       session,
       { path: "F:/export/周报.md", existingAssets: ["a.png"] },
       "all",
       {
-        confirmOverwrite,
         exportCopy,
         notify,
         errorText: (err) => `导出失败：${String(err)}`,
@@ -234,7 +290,6 @@ describe("completeMarkdownExport", () => {
     );
 
     expect(outcome).toBe("exported");
-    expect(confirmOverwrite).not.toHaveBeenCalled();
     expect(exportCopy).toHaveBeenCalledWith({
       targetPath: "F:/export/周报.md",
       content: "![图](assets/a%20%282%29.png)",
@@ -252,47 +307,49 @@ describe("completeMarkdownExport", () => {
     });
   });
 
-  it("requires confirmation before exporting onto the source file", async () => {
+  it("surfaces the Rust same-file rejection with the Save As hint", async () => {
     const session = Object.freeze({ content: "# 原文", path: "F:/notes/a.md" });
-    const exportCopy = vi.fn().mockResolvedValue({ copied: 0, missing: 0 });
     const notify = vi.fn();
-    const confirmOverwrite = vi.fn().mockResolvedValue(false);
-
-    const cancelled = await completeMarkdownExport(
+    const outcome = await completeMarkdownExport(
       session,
-      { path: "f:\\notes\\a.md", existingAssets: [] },
+      { path: "F:/notes/a.md", existingAssets: [] },
       "text",
       {
-        confirmOverwrite,
-        exportCopy,
+        exportCopy: vi
+          .fn()
+          .mockRejectedValue({ code: EXPORT_SAME_FILE_CODE, message: "raw" }),
         notify,
-        errorText: (err) => String(err),
+        errorText: markdownExportErrorText,
       },
     );
-    expect(cancelled).toBe("cancelled");
-    expect(confirmOverwrite).toHaveBeenCalledWith(
-      "F:/notes/a.md",
-      "f:\\notes\\a.md",
+    expect(outcome).toBe("failed");
+    expect(notify).toHaveBeenCalledWith(
+      "不能导出到当前文档所在位置，请改用「另存为」",
+      "error",
     );
-    expect(exportCopy).not.toHaveBeenCalled();
-    expect(notify).not.toHaveBeenCalled();
-
-    confirmOverwrite.mockResolvedValue(true);
-    const exported = await completeMarkdownExport(
-      session,
-      { path: "f:\\notes\\a.md", existingAssets: [] },
-      "text",
-      {
-        confirmOverwrite,
-        exportCopy,
-        notify,
-        errorText: (err) => String(err),
-      },
-    );
-    expect(exported).toBe("exported");
-    expect(exportCopy).toHaveBeenCalledTimes(1);
-    expect(notify).toHaveBeenCalledWith("已导出 Markdown", "success");
     expect(session).toEqual({ content: "# 原文", path: "F:/notes/a.md" });
+  });
+
+  it("surfaces a late attachment conflict as a cancelled-export error toast", async () => {
+    const session = Object.freeze({ content: "# 原文", path: "F:/notes/a.md" });
+    const notify = vi.fn();
+    const outcome = await completeMarkdownExport(
+      session,
+      { path: "F:/export/a.md", existingAssets: [] },
+      "all",
+      {
+        exportCopy: vi
+          .fn()
+          .mockRejectedValue({ code: EXPORT_CONFLICT_CODE, message: "raw" }),
+        notify,
+        errorText: markdownExportErrorText,
+      },
+    );
+    expect(outcome).toBe("failed");
+    expect(notify).toHaveBeenCalledWith(
+      "导出目标中存在同名附件，导出已取消，请重试导出",
+      "error",
+    );
   });
 
   it("reports a failed Markdown write as an error toast", async () => {
@@ -303,7 +360,6 @@ describe("completeMarkdownExport", () => {
       { path: "F:/export/a.md", existingAssets: [] },
       "all",
       {
-        confirmOverwrite: vi.fn(),
         exportCopy: vi.fn().mockRejectedValue(new Error("disk full")),
         notify,
         errorText: (err) => `导出失败：${(err as Error).message}`,

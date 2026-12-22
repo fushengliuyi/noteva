@@ -24,6 +24,10 @@ pub enum AppError {
     Clipboard(String),
     #[error("Internal state lock poisoned")]
     LockPoisoned,
+    #[error("Export target is the current document; use Save As instead: {0}")]
+    ExportSameFile(String),
+    #[error("Export attachment target already exists: {0}")]
+    ExportConflict(String),
 }
 
 #[derive(Serialize)]
@@ -53,6 +57,8 @@ impl Serialize for AppError {
             AppError::BrokenSymlink(_) => ("BROKEN_SYMLINK", None),
             AppError::Clipboard(_) => ("CLIPBOARD_ERROR", None),
             AppError::LockPoisoned => ("LOCK_POISONED", None),
+            AppError::ExportSameFile(_) => ("EXPORT_SAME_FILE", None),
+            AppError::ExportConflict(_) => ("EXPORT_CONFLICT", None),
         };
         let payload = SerializedError {
             code,
