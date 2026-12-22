@@ -15,7 +15,11 @@ export function customAttachmentFolderLabel(markdownPath: string): string | null
   const parts = dir.split("/").filter((part) => part && part !== ".");
   if (parts.length === 0) return null;
   if (parts.length === 1 && parts[0] === "assets") return null;
-  return parts[parts.length - 1];
+  const last = parts[parts.length - 1];
+  // Document-scoped <name>.assets folders are the default beside-document
+  // placement, so they stay silent like the legacy shared assets/ folder.
+  if (last.toLowerCase().endsWith(".assets")) return null;
+  return last;
 }
 
 /** User-facing toast message for a custom attachment folder, or null for `assets/`. */

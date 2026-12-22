@@ -10,6 +10,7 @@ use crate::fs::atomic::{
     modified_ms, read_text_document, write_binary_atomic, write_file_atomic, ReadDocumentPayload,
     WriteDocumentPayload,
 };
+use crate::fs::relocate::{RelocatedAsset, RelocatedFile};
 use crate::fs::search::{search_workspace, SearchMatch};
 use crate::fs::tree::{scan_any_tree, FileNode};
 use crate::security::display_root_path;
@@ -496,12 +497,15 @@ pub async fn save_image_asset_for_path(
     doc_path: String,
     original_name: String,
     base64_data: String,
+    placement: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<crate::fs::assets::SavedImageAsset, AppError> {
+    let image_placement = crate::fs::assets::ImagePlacement::parse(placement.as_deref());
     let (target, attachment) = {
         let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
         let target = allowed.ensure(Path::new(&doc_path))?;
-        let attachment = crate::fs::assets::resolve_attachment_target(&target, &allowed)?;
+        let attachment =
+            crate::fs::assets::resolve_attachment_target(&target, &allowed, image_placement)?;
         (target, attachment)
     };
     let saved = run_blocking(move || {
@@ -521,8 +525,10 @@ pub async fn archive_image_asset_for_path(
     app: AppHandle,
     doc_path: String,
     source_path: String,
+    placement: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<crate::fs::assets::SavedImageAsset, AppError> {
+    let image_placement = crate::fs::assets::ImagePlacement::parse(placement.as_deref());
     let (doc_target, source_target, attachment) = {
         let allowed = state
             .allowed
@@ -530,7 +536,8 @@ pub async fn archive_image_asset_for_path(
             .map_err(|_| AppError::LockPoisoned)?;
         let doc_target = allowed.ensure(Path::new(&doc_path))?;
         let source_target = allowed.ensure(Path::new(&source_path))?;
-        let attachment = crate::fs::assets::resolve_attachment_target(&doc_target, &allowed)?;
+        let attachment =
+            crate::fs::assets::resolve_attachment_target(&doc_target, &allowed, image_placement)?;
         (doc_target, source_target, attachment)
     };
     let saved = run_blocking(move || {
@@ -854,23 +861,45 @@ fn rename_entry(
     Ok((checked.link_path, dst))
 }
 
+/// Result shared by rename/move: the final display path plus every Markdown
+/// file whose relative references were rewritten on disk (with its new
+/// content and fingerprint) and every resource moved along with it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelocateResult {
+    pub final_path: String,
+    pub updated_files: Vec<RelocatedFile>,
+    pub moved_assets: Vec<RelocatedAsset>,
+    pub warnings: Vec<String>,
+}
+
 #[tauri::command]
 pub async fn rename_path(
     app: AppHandle,
     old_path: String,
     new_path: String,
-) -> Result<String, AppError> {
+) -> Result<RelocateResult, AppError> {
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let (src, dst) = {
+        let (src, dst, outcome) = {
             let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-            rename_entry(&mut allowed, &old_path, &new_path)?
+            let (src, dst) = rename_entry(&mut allowed, &old_path, &new_path)?;
+            // The filesystem rename already happened; rewrite references and
+            // move document-scoped asset folders while the same allow-list
+            // scope is held.
+            let outcome = crate::fs::relocate::relocate_after_rename(&allowed, &src, &dst);
+            (src, dst, outcome)
         };
         let display = display_root_path(&dst);
         if let Ok(db) = state.db.lock() {
             migrate_document_path(&db, &src, &dst);
         }
-        Ok(display)
+        Ok(RelocateResult {
+            final_path: display,
+            updated_files: outcome.updated_files,
+            moved_assets: outcome.moved_assets,
+            warnings: outcome.warnings,
+        })
     })
     .await
 }
@@ -1048,25 +1077,38 @@ pub async fn trash_path(app: AppHandle, path: String) -> Result<(), AppError> {
 
 /// Move a document into another (authorized) sub-folder. Both endpoints are
 /// validated through the allow-list; an existing destination name is refused
-/// so a drag can never overwrite another file. Open tabs, recents, and pins
-/// are migrated by the caller/frontend after this returns the new path.
+/// so a drag can never overwrite another file. Document-scoped asset folders
+/// and exclusive shared images travel with the document, Markdown relative
+/// references are rewritten, and the caller migrates open tabs, recents, and
+/// pins from the returned payload. `restore_assets` carries undo hints from a
+/// previous move so original resource names are restored when possible.
 #[tauri::command]
 pub async fn move_path_entry(
     app: AppHandle,
     source_path: String,
     dest_dir: String,
-) -> Result<String, AppError> {
+    restore_assets: Option<Vec<RelocatedAsset>>,
+) -> Result<RelocateResult, AppError> {
     run_blocking(move || {
         let state = app.state::<AppState>();
-        let (src, target) = {
+        let (src, target, outcome) = {
             let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
-            move_entry_core(&mut allowed, &source_path, &dest_dir)?
+            let (src, target) = move_entry_core(&mut allowed, &source_path, &dest_dir)?;
+            let hints = restore_assets.as_deref().unwrap_or(&[]);
+            let outcome =
+                crate::fs::relocate::relocate_after_move_restoring(&allowed, &src, &target, hints);
+            (src, target, outcome)
         };
         let display = display_root_path(&target);
         if let Ok(db) = state.db.lock() {
             migrate_document_path(&db, &src, &target);
         }
-        Ok(display)
+        Ok(RelocateResult {
+            final_path: display,
+            updated_files: outcome.updated_files,
+            moved_assets: outcome.moved_assets,
+            warnings: outcome.warnings,
+        })
     })
     .await
 }
@@ -1129,7 +1171,7 @@ pub async fn trash_unused_assets(
         let relative_str = relative.to_string_lossy().replace('\\', "/");
         if !crate::fs::assets::is_asset_rel_path(&relative_str, &configured_dirs) {
             return Err(AppError::InvalidPath(format!(
-                "Not inside an assets or attachment folder: {rel}"
+                "Not inside an assets, .assets or attachment folder: {rel}"
             )));
         }
         targets.push((rel, entry_path));

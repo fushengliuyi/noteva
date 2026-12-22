@@ -15,6 +15,7 @@ import { isRelativeMarkdownLink } from "../../core/paths";
 import { looksLikeMarkdown } from "../../core/markdownPaste";
 import { normalizeClipboardHtml } from "../../core/clipboardHtml";
 import { attachmentArchiveMessage } from "../../core/attachmentPath";
+import { loadImagePlacement } from "../../app/appSupport";
 import { pushToast } from "../../core/toastStore";
 import {
   buildImageClipboardFallback,
@@ -258,6 +259,7 @@ export function buildEditorConfig(
           docPath: targetPath,
           originalName: imageFile.name || "clipboard.png",
           base64Data: b64,
+          placement: loadImagePlacement(),
         });
         const archiveNotice = attachmentArchiveMessage(saved.markdownPath);
         if (archiveNotice) {
@@ -354,6 +356,7 @@ export function buildEditorConfig(
       const saved = await ipc.saveImageAssetFromSource({
         docPath: targetPath,
         sourcePath: absolute,
+        placement: loadImagePlacement(),
       });
       const archiveNotice = attachmentArchiveMessage(saved.markdownPath);
       if (archiveNotice) {

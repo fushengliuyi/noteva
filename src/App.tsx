@@ -36,6 +36,7 @@ import { joinFolderPath } from "./core/paths";
 import { EditorHost, editorDocKey } from "./editors/EditorHost";
 import { ipc } from "./ipc/bridge";
 import {
+  IMAGE_PLACEMENT_LABELS,
   PANEL_MAX,
   PANEL_MIN,
   THEME_CYCLE,
@@ -83,6 +84,8 @@ export function App() {
     editorZoom,
     theme,
     setTheme,
+    imagePlacement,
+    cycleImagePlacement,
     folder,
     tree,
     folderLoading,
@@ -553,6 +556,13 @@ export function App() {
       keywords: ["theme", "zhuti", "qiehuan zhuti"],
       state: theme === "paper" ? "宣纸白" : theme === "mist" ? "雾灰青" : "深夜暗",
       run: cycleThemeMode,
+    },
+    {
+      id: "palette.image-placement",
+      title: "切换图片存放位置",
+      keywords: ["image placement", "assets", "tupian", "cunfang", "image"],
+      state: IMAGE_PLACEMENT_LABELS[imagePlacement],
+      run: cycleImagePlacement,
     },
     {
       id: "palette.page-width",

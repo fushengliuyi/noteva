@@ -10,6 +10,13 @@ describe("attachmentPath", () => {
     expect(attachmentArchiveMessage("assets/img-1.png")).toBeNull();
   });
 
+  it("stays silent for document-scoped .assets folders", () => {
+    expect(customAttachmentFolderLabel("周报.assets/img-1.png")).toBeNull();
+    expect(attachmentArchiveMessage("周报.assets/img-1.png")).toBeNull();
+    expect(customAttachmentFolderLabel("docs/周报.md.assets/img-1.png")).toBeNull();
+    expect(customAttachmentFolderLabel("nested/attachments/img-1.png")).toBe("attachments");
+  });
+
   it("labels vault-configured and doc-relative folders", () => {
     expect(customAttachmentFolderLabel("attachments/img-1.png")).toBe("attachments");
     expect(attachmentArchiveMessage("attachments/img-1.png")).toBe(

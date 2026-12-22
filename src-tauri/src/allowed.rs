@@ -369,6 +369,12 @@ impl AllowedPaths {
         self.folders.iter().cloned().collect()
     }
 
+    /// Individually granted files (e.g. a document opened on its own outside
+    /// any opened folder), so markdown link relocation can cover them too.
+    pub fn granted_files(&self) -> Vec<PathBuf> {
+        self.files.iter().cloned().collect()
+    }
+
     fn file_allowed(&self, path: &Path) -> bool {
         let key = path_key(path);
         self.files.iter().any(|file| path_key(file) == key)

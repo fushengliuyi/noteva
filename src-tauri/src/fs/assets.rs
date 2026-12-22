@@ -48,6 +48,97 @@ pub struct SavedImageAsset {
     pub absolute_path: String,
 }
 
+/// Where new images land when no Obsidian vault config overrides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagePlacement {
+    /// `<doc dir>/<doc stem>.assets/` beside the document (default).
+    BesideDocument,
+    /// `<doc dir>/assets/` shared by every document in the folder (legacy).
+    SharedAssets,
+}
+
+impl ImagePlacement {
+    /// Parse the frontend preference; unknown or missing values fall back to
+    /// the beside-document default.
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(value)
+                if value.eq_ignore_ascii_case("assets") || value.eq_ignore_ascii_case("shared") =>
+            {
+                Self::SharedAssets
+            }
+            _ => Self::BesideDocument,
+        }
+    }
+}
+
+/// Name of the document-scoped asset folder for `doc_path`: `<stem>.assets`,
+/// or `<full file name>.assets` when a sibling file in the same folder shares
+/// the stem with a different extension (e.g. `周报.txt` next to `周报.md`).
+fn beside_document_asset_dir(doc_path: &Path, doc_dir: &Path) -> Option<String> {
+    let file_name = doc_path.file_name()?.to_str()?;
+    let stem = doc_path.file_stem()?.to_str()?;
+    if stem.is_empty() {
+        return None;
+    }
+    let mut stem_conflict = false;
+    if let Ok(entries) = fs::read_dir(doc_dir) {
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let sibling = entry.file_name();
+            let sibling = sibling.to_string_lossy();
+            if sibling.eq_ignore_ascii_case(file_name) {
+                continue;
+            }
+            let Some(sibling_stem) = Path::new(sibling.as_ref())
+                .file_stem()
+                .and_then(|s| s.to_str())
+            else {
+                continue;
+            };
+            if sibling_stem.eq_ignore_ascii_case(stem) {
+                stem_conflict = true;
+                break;
+            }
+        }
+    }
+    let base = if stem_conflict { file_name } else { stem };
+    Some(format!("{base}.assets"))
+}
+
+/// The document-scoped `<name>.assets` directory for `doc_path`, beside it.
+/// Public within the crate so relocation can move the folder along when the
+/// document is renamed or moved.
+pub(crate) fn doc_scoped_asset_dir_path(doc_path: &Path) -> Option<PathBuf> {
+    let doc_dir = doc_path.parent()?;
+    let dir_name = beside_document_asset_dir(doc_path, doc_dir)?;
+    Some(doc_dir.join(dir_name))
+}
+
+fn fallback_attachment_target(
+    doc_path: &Path,
+    doc_dir: &Path,
+    placement: ImagePlacement,
+) -> AttachmentTarget {
+    if placement == ImagePlacement::BesideDocument {
+        if let Some(dir_name) = beside_document_asset_dir(doc_path, doc_dir) {
+            return AttachmentTarget {
+                root: doc_dir.to_path_buf(),
+                rel_dir: dir_name.clone(),
+                markdown_prefix: dir_name,
+            };
+        }
+    }
+    AttachmentTarget {
+        root: doc_dir.to_path_buf(),
+        rel_dir: DEFAULT_ATTACHMENT_DIR.to_string(),
+        markdown_prefix: DEFAULT_ATTACHMENT_DIR.to_string(),
+    }
+}
+
 /// Where a new image asset should be written, resolved from the document's
 /// vault configuration when one exists and falling back to `<doc dir>/assets/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,23 +264,22 @@ fn find_authorized_vault_config(
     }
 }
 
-/// Resolve the attachment directory for `doc_path`. Without an authorized
-/// Obsidian vault config this is `<doc dir>/assets/`, identical to Noteva's
-/// previous behavior. Out-of-bounds or `.obsidian` targets fall back silently.
+/// Resolve the attachment directory for `doc_path`. An authorized Obsidian
+/// vault config keeps priority; otherwise `placement` decides between the
+/// document-scoped `<doc stem>.assets/` folder (default) and the shared
+/// `<doc dir>/assets/` folder. Out-of-bounds or `.obsidian` targets fall back
+/// silently.
 pub fn resolve_attachment_target(
     doc_path: &Path,
     allowed: &AllowedPaths,
+    placement: ImagePlacement,
 ) -> Result<AttachmentTarget, AppError> {
     let doc = allowed.ensure(doc_path)?;
     let doc_dir = doc
         .parent()
         .ok_or_else(|| AppError::InvalidPath(doc_path.display().to_string()))?
         .to_path_buf();
-    let fallback = AttachmentTarget {
-        root: doc_dir.clone(),
-        rel_dir: DEFAULT_ATTACHMENT_DIR.to_string(),
-        markdown_prefix: DEFAULT_ATTACHMENT_DIR.to_string(),
-    };
+    let fallback = fallback_attachment_target(&doc, &doc_dir, placement);
 
     let Some((vault_root, setting)) = find_authorized_vault_config(&doc_dir, allowed) else {
         return Ok(fallback);
@@ -686,8 +776,15 @@ pub fn configured_attachment_dirs(root: &Path) -> Result<HashSet<String>, AppErr
     Ok(configured_attachment_dirs_from(&walk.markdowns, &walk.vaults))
 }
 
+/// Whether a directory name is a document-scoped asset folder (`<name>.assets`).
+fn is_doc_scoped_asset_dir(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".assets") && lower.len() > ".assets".len()
+}
+
 /// Whether an image at `rel_path` lives in a cleanup-eligible asset location:
-/// any folder named `assets`, or a directory configured by an Obsidian vault.
+/// a folder named `assets`, a document-scoped `<name>.assets` folder, or a
+/// directory configured by an Obsidian vault.
 pub fn is_asset_rel_path(rel_path: &str, configured_dirs: &HashSet<String>) -> bool {
     let normalized = rel_path.replace('\\', "/");
     let trimmed = normalized.trim_matches('/');
@@ -698,9 +795,9 @@ pub fn is_asset_rel_path(rel_path: &str, configured_dirs: &HashSet<String>) -> b
     if configured_dirs.contains(&parent.to_lowercase()) {
         return true;
     }
-    trimmed
+    parent
         .split('/')
-        .any(|part| part.eq_ignore_ascii_case("assets"))
+        .any(|part| part.eq_ignore_ascii_case("assets") || is_doc_scoped_asset_dir(part))
 }
 
 fn percent_decode_ref(input: &str) -> String {
@@ -1245,7 +1342,8 @@ mod tests {
             write_vault_config(&vault, config);
             let mut allowed = AllowedPaths::default();
             allowed.grant(&vault).unwrap();
-            let target = resolve_attachment_target(&doc, &allowed).unwrap();
+            let target =
+                resolve_attachment_target(&doc, &allowed, ImagePlacement::BesideDocument).unwrap();
             assert_eq!(target.root, expected_root, "root for {config}");
             assert_eq!(target.rel_dir, rel_dir, "rel_dir for {config}");
             assert_eq!(
@@ -1301,8 +1399,9 @@ mod tests {
         let mut allowed = AllowedPaths::default();
         allowed.grant(&vault).unwrap();
 
-        // No `.obsidian` at all: default `<doc dir>/assets/`.
-        let target = resolve_attachment_target(&doc, &allowed).unwrap();
+        // No `.obsidian` at all: shared placement keeps `<doc dir>/assets/`.
+        let target =
+            resolve_attachment_target(&doc, &allowed, ImagePlacement::SharedAssets).unwrap();
         assert_eq!(target.root, canon_doc_dir);
         assert_eq!(target.rel_dir, "assets");
         assert_eq!(target.markdown_prefix, "assets");
@@ -1322,7 +1421,8 @@ mod tests {
             r#"{"attachmentFolderPath":"C:/Windows"}"#,
         ] {
             write_vault_config(&vault, config);
-            let target = resolve_attachment_target(&doc, &allowed).unwrap();
+            let target =
+                resolve_attachment_target(&doc, &allowed, ImagePlacement::SharedAssets).unwrap();
             assert_eq!(target.root, canon_doc_dir, "root for {config}");
             assert_eq!(target.rel_dir, "assets", "rel_dir for {config}");
             assert_eq!(target.markdown_prefix, "assets", "prefix for {config}");
@@ -1333,9 +1433,106 @@ mod tests {
         write_vault_config(&vault, r#"{"attachmentFolderPath":"attachments"}"#);
         let mut single_file = AllowedPaths::default();
         single_file.grant(&doc).unwrap();
-        let target = resolve_attachment_target(&doc, &single_file).unwrap();
+        let target =
+            resolve_attachment_target(&doc, &single_file, ImagePlacement::SharedAssets).unwrap();
         assert_eq!(target.rel_dir, "assets");
         assert_eq!(target.markdown_prefix, "assets");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn beside_document_placement_writes_doc_scoped_assets_folder() {
+        let root = temp_dir();
+        let dir = root.join("docs");
+        fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("周报.md");
+        fs::write(&doc, "# 周报").unwrap();
+        let canon_dir = fs::canonicalize(&dir).unwrap();
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&dir).unwrap();
+
+        // Default: `<stem>.assets/` beside the document; no shared `assets/`.
+        let target =
+            resolve_attachment_target(&doc, &allowed, ImagePlacement::BesideDocument).unwrap();
+        assert_eq!(target.rel_dir, "周报.assets");
+        assert_eq!(target.markdown_prefix, "周报.assets");
+        let saved = save_image_asset_to_folder(&target, "shot.png", &png_base64()).unwrap();
+        assert!(
+            saved.markdown_path.starts_with("周报.assets/img-"),
+            "{}",
+            saved.markdown_path
+        );
+        let file_name = saved.markdown_path.rsplit('/').next().unwrap();
+        let expected_abs = canon_dir.join("周报.assets").join(file_name);
+        assert_eq!(PathBuf::from(&saved.absolute_path), expected_abs);
+        assert_eq!(fs::read(&expected_abs).unwrap(), [0x89, b'P', b'N', b'G']);
+        assert!(!dir.join("assets").exists());
+        // The newly created `周报.assets` directory must not count as a
+        // same-stem sibling and flip later writes to the full-name variant.
+        let again =
+            resolve_attachment_target(&doc, &allowed, ImagePlacement::BesideDocument).unwrap();
+        assert_eq!(again.rel_dir, "周报.assets");
+
+        // A sibling file sharing the stem with another extension switches to
+        // the full document name; old short-name references still resolve.
+        fs::write(dir.join("周报.txt"), "plain").unwrap();
+        let target =
+            resolve_attachment_target(&doc, &allowed, ImagePlacement::BesideDocument).unwrap();
+        assert_eq!(target.rel_dir, "周报.md.assets");
+        assert_eq!(target.markdown_prefix, "周报.md.assets");
+        let saved_full = save_image_asset_to_folder(&target, "shot.png", &png_base64()).unwrap();
+        assert!(saved_full.markdown_path.starts_with("周报.md.assets/img-"));
+        assert_eq!(
+            allowed
+                .resolve_image_for_document(&doc, &saved.markdown_path)
+                .unwrap(),
+            Some(expected_abs)
+        );
+
+        // Shared placement keeps the legacy `assets/` behavior.
+        let shared =
+            resolve_attachment_target(&doc, &allowed, ImagePlacement::SharedAssets).unwrap();
+        assert_eq!(shared.rel_dir, "assets");
+        let legacy = save_image_asset_to_folder(&shared, "shot.png", &png_base64()).unwrap();
+        assert!(legacy.markdown_path.starts_with("assets/img-"));
+
+        // An authorized Obsidian vault config still wins over the preference.
+        write_vault_config(&dir, r#"{"attachmentFolderPath":"attachments"}"#);
+        let configured =
+            resolve_attachment_target(&doc, &allowed, ImagePlacement::BesideDocument).unwrap();
+        assert_eq!(configured.rel_dir, "attachments");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn placement_parse_defaults_to_beside_document() {
+        assert_eq!(ImagePlacement::parse(None), ImagePlacement::BesideDocument);
+        assert_eq!(ImagePlacement::parse(Some("beside")), ImagePlacement::BesideDocument);
+        assert_eq!(ImagePlacement::parse(Some("")), ImagePlacement::BesideDocument);
+        assert_eq!(ImagePlacement::parse(Some("assets")), ImagePlacement::SharedAssets);
+        assert_eq!(ImagePlacement::parse(Some(" Shared ")), ImagePlacement::SharedAssets);
+    }
+
+    #[test]
+    fn unused_assets_scan_covers_doc_scoped_assets_dirs() {
+        let root = temp_dir();
+        let docs = root.join("docs");
+        let doc_assets = docs.join("周报.assets");
+        fs::create_dir_all(&doc_assets).unwrap();
+        fs::write(docs.join("周报.md"), "![x](周报.assets/used.png)").unwrap();
+        fs::write(doc_assets.join("used.png"), b"x").unwrap();
+        fs::write(doc_assets.join("orphan.png"), b"x").unwrap();
+        fs::write(docs.join("partner.assets.png"), b"x").unwrap();
+
+        let unused = find_unused_assets(&root).unwrap();
+        let rel_paths: Vec<String> = unused.iter().map(|asset| asset.rel_path.clone()).collect();
+        assert_eq!(rel_paths, vec!["docs/周报.assets/orphan.png".to_string()]);
+
+        let none: HashSet<String> = HashSet::new();
+        assert!(is_asset_rel_path("docs/周报.assets/orphan.png", &none));
+        assert!(is_asset_rel_path("assets/orphan.png", &none));
+        assert!(!is_asset_rel_path("docs/.assets/orphan.png", &none));
+        assert!(!is_asset_rel_path("docs/周报.assets.png", &none));
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1349,7 +1546,7 @@ mod tests {
         write_vault_config(&vault, r#"{"attachmentFolderPath":"attachments"}"#);
         let mut allowed = AllowedPaths::default();
         allowed.grant(&vault).unwrap();
-        let target = resolve_attachment_target(&doc, &allowed).unwrap();
+        let target = resolve_attachment_target(&doc, &allowed, ImagePlacement::BesideDocument).unwrap();
 
         let oversized = vec![0u8; MAX_IMAGE_BYTES + 1];
         let err = write_asset_bytes(&target, "png", &oversized).unwrap_err();
@@ -1389,7 +1586,8 @@ mod tests {
         }
         let mut allowed = AllowedPaths::default();
         allowed.grant(&vault).unwrap();
-        let target = resolve_attachment_target(&doc, &allowed).unwrap();
+        let target =
+            resolve_attachment_target(&doc, &allowed, ImagePlacement::SharedAssets).unwrap();
         assert_eq!(target.rel_dir, "assets");
         assert_eq!(target.markdown_prefix, "assets");
         assert_eq!(target.root, fs::canonicalize(&vault).unwrap());

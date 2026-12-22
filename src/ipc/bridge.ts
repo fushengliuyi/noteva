@@ -5,6 +5,7 @@ import type {
   CrashDraftRecord,
   DiskFingerprint,
   ReadDocumentPayload,
+  RelocateResult,
   SavedImageAsset,
   SearchMatch,
   SessionSnapshot,
@@ -156,15 +157,19 @@ const tauriClient: NotevaIpcClient = {
   },
 
   renamePath(oldPath, newPath) {
-    return invoke<string>("rename_path", { oldPath, newPath });
+    return invoke<RelocateResult>("rename_path", { oldPath, newPath });
   },
 
   trashPath(path) {
     return invoke<void>("trash_path", { path });
   },
 
-  movePathEntry(sourcePath, destDir) {
-    return invoke<string>("move_path_entry", { sourcePath, destDir });
+  movePathEntry(sourcePath, destDir, restoreAssets) {
+    return invoke<RelocateResult>("move_path_entry", {
+      sourcePath,
+      destDir,
+      restoreAssets: restoreAssets ?? null,
+    });
   },
 
   listPinnedFiles() {
@@ -484,20 +489,54 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async renamePath(oldPath, newPath) {
-      const content = files.get(oldPath);
-      if (content === undefined) throw new Error("文件不存在");
-      files.delete(oldPath);
-      files.set(newPath, content);
-      const mtime = mtimes.get(oldPath) ?? Date.now();
-      mtimes.delete(oldPath);
-      mtimes.set(newPath, mtime);
+      const oldPrefix = `${normalizeMockPath(oldPath).replace(/\/+$/, "")}/`;
+      const entries = Array.from(files.entries()).filter(
+        ([key]) =>
+          sameMockPath(key, oldPath) || normalizeMockPath(key).startsWith(oldPrefix),
+      );
+      if (entries.length === 0) throw new Error("文件不存在");
+      if (entries.some(([key]) => !sameMockPath(key, oldPath) && files.has(newPath))) {
+        throw new Error("目标已存在");
+      }
+      for (const [key, content] of entries) {
+        const nextKey = sameMockPath(key, oldPath)
+          ? newPath
+          : `${newPath}${key.slice(oldPath.replace(/\\/g, "/").length)}`;
+        files.delete(key);
+        files.set(nextKey, content);
+        const mtime = mtimes.get(key) ?? Date.now();
+        mtimes.delete(key);
+        mtimes.set(nextKey, mtime);
+        for (let i = 0; i < pinnedPaths.length; i += 1) {
+          if (sameMockPath(pinnedPaths[i], key)) pinnedPaths[i] = nextKey;
+        }
+      }
       const idx = recents.findIndex((r) => r.path === oldPath);
       if (idx >= 0) recents.splice(idx, 1);
-      for (let i = 0; i < pinnedPaths.length; i += 1) {
-        if (sameMockPath(pinnedPaths[i], oldPath)) pinnedPaths[i] = newPath;
+      const isDirRename = entries.length > 1 || !entries.some(([key]) => sameMockPath(key, oldPath));
+      if (isDirRename) {
+        for (let i = pinnedPaths.length - 1; i >= 0; i -= 1) {
+          if (normalizeMockPath(pinnedPaths[i]).startsWith(oldPrefix)) {
+            pinnedPaths[i] = `${newPath}${pinnedPaths[i].slice(oldPath.length)}`;
+          }
+        }
+        for (const recent of recents) {
+          if (normalizeMockPath(recent.path).startsWith(oldPrefix)) {
+            recent.path = `${newPath}${recent.path.slice(oldPath.length)}`;
+          }
+        }
+      } else {
+        for (let i = 0; i < pinnedPaths.length; i += 1) {
+          if (sameMockPath(pinnedPaths[i], oldPath)) pinnedPaths[i] = newPath;
+        }
+        remember(newPath);
       }
-      remember(newPath);
-      return newPath;
+      return {
+        finalPath: newPath,
+        updatedFiles: [],
+        movedAssets: [],
+        warnings: [],
+      };
     },
 
     async trashPath(path) {
@@ -510,7 +549,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       }
     },
 
-    async movePathEntry(sourcePath, destDir) {
+    async movePathEntry(sourcePath, destDir, restoreAssets) {
       if (!files.has(sourcePath)) throw new Error("文件不存在");
       const name = sourcePath.split("/").pop() ?? sourcePath;
       const normalizedDest = destDir.replace(/[\\/]+$/, "");
@@ -532,7 +571,15 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       const idx = recents.findIndex((r) => r.path === sourcePath);
       if (idx >= 0) recents.splice(idx, 1);
       remember(target);
-      return target;
+      // Browser preview keeps the operation shape; resource migration and
+      // Markdown rewriting are verified against the real Rust backend.
+      void restoreAssets;
+      return {
+        finalPath: target,
+        updatedFiles: [],
+        movedAssets: [],
+        warnings: [],
+      };
     },
 
     async listPinnedFiles() {
@@ -559,7 +606,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         if (!path.startsWith(`${root}/`) || !imageRe.test(path)) continue;
         const relPath = path.slice(root.length + 1);
         const parts = relPath.split("/");
-        if (!parts.some((part) => part.toLowerCase() === "assets")) continue;
+        if (!parts.slice(0, -1).some(isMockAssetDir)) continue;
         const name = parts[parts.length - 1];
         const relLower = relPath.toLowerCase();
         const nameLower = name.toLowerCase();
@@ -589,7 +636,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         const normalized = rel.replace(/\\/g, "/");
         if (normalized.includes("..") || !imageRe.test(normalized)) continue;
         const parts = normalized.split("/");
-        if (!parts.some((part) => part.toLowerCase() === "assets")) continue;
+        if (!parts.slice(0, -1).some(isMockAssetDir)) continue;
         const abs = `${root}/${normalized}`;
         if (!files.has(abs)) continue;
         files.delete(abs);
@@ -604,23 +651,25 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       return trashed;
     },
 
-    async saveImageAssetForPath({ originalName, base64Data }) {
+    async saveImageAssetForPath({ originalName, base64Data, placement }) {
       const ext = originalName.split(".").pop()?.toLowerCase() || "png";
       const mime =
         ext === "jpg" || ext === "jpeg" ? "image/jpeg" : `image/${ext}`;
       const url = `data:${mime};base64,${base64Data}`;
+      const dir = mockAssetDirFor(placement);
       return {
-        relPath: `assets/${Date.now()}.${ext}`,
+        relPath: `${dir}/${Date.now()}.${ext}`,
         markdownPath: url,
         absolutePath: url,
       };
     },
 
-    async saveImageAssetFromSource({ sourcePath }) {
+    async saveImageAssetFromSource({ sourcePath, placement }) {
       // Browser preview has no filesystem or drag-drop; keep the source URL.
       const ext = sourcePath.split(".").pop()?.toLowerCase() || "png";
+      const dir = mockAssetDirFor(placement);
       return {
-        relPath: `assets/${Date.now()}.${ext}`,
+        relPath: `${dir}/${Date.now()}.${ext}`,
         markdownPath: sourcePath,
         absolutePath: sourcePath,
       };
@@ -688,6 +737,15 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
   };
 }
+
+const isMockAssetDir = (name: string): boolean => {
+  const lower = name.toLowerCase();
+  return lower === "assets" || (lower.endsWith(".assets") && lower.length > ".assets".length);
+};
+
+const mockAssetDirFor = (placement?: "beside" | "assets"): string => {
+  return placement === "assets" ? "assets" : "doc.assets";
+};
 
 export const ipc: NotevaIpcClient = isTauriRuntime()
   ? tauriClient

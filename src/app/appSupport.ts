@@ -1,4 +1,9 @@
-import type { DocumentSession, PageWidthMode, ThemeMode } from "../types/document";
+import type {
+  DocumentSession,
+  ImagePlacement,
+  PageWidthMode,
+  ThemeMode,
+} from "../types/document";
 
 export const CRASH_WAL_DEBOUNCE_MS = 400;
 export const AUTO_SAVE_DEBOUNCE_MS = 1500;
@@ -10,6 +15,15 @@ export const PANEL_WIDTH_KEY = "noteva-panel-widths";
 export const AUTO_CHECK_UPDATES_KEY = "noteva-auto-check-updates";
 export const PAGE_WIDTH_KEY = "noteva-page-width";
 export const EDITOR_ZOOM_KEY = "noteva-editor-zoom";
+export const IMAGE_PLACEMENT_KEY = "noteva-image-placement";
+export const IMAGE_PLACEMENT_LABELS: Record<ImagePlacement, string> = {
+  beside: "跟随文档",
+  assets: "共享 assets",
+};
+export const IMAGE_PLACEMENT_HINTS: Record<ImagePlacement, string> = {
+  beside: "文档同名 .assets 文件夹",
+  assets: "文档旁的 assets 文件夹",
+};
 export const UPDATE_CHECK_DELAY_MS = 4000;
 export const PANEL_DEFAULTS = { sidebar: 258, right: 276 };
 export const PANEL_MIN = { sidebar: 200, right: 220 };
@@ -36,6 +50,28 @@ export function loadPageWidth(): PageWidthMode {
   } catch {
     return "standard";
   }
+}
+
+export function loadImagePlacement(): ImagePlacement {
+  try {
+    return localStorage.getItem(IMAGE_PLACEMENT_KEY) === "assets"
+      ? "assets"
+      : "beside";
+  } catch {
+    return "beside";
+  }
+}
+
+export function saveImagePlacement(value: ImagePlacement): void {
+  try {
+    localStorage.setItem(IMAGE_PLACEMENT_KEY, value);
+  } catch {
+    // Persistence is a convenience; ignore storage failures.
+  }
+}
+
+export function nextImagePlacement(current: ImagePlacement): ImagePlacement {
+  return current === "beside" ? "assets" : "beside";
 }
 
 export function loadEditorZoom(): number {

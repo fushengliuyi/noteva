@@ -32,6 +32,28 @@ export interface WriteDocumentPayload {
   modifiedMs: number;
 }
 
+/** A Markdown document whose relative references were rewritten by a move/rename. */
+export interface RelocatedFile {
+  path: string;
+  content: string;
+  sha256: string;
+  sizeBytes: number;
+  modifiedMs: number;
+}
+
+/** A resource file or folder that travelled with its document. */
+export interface RelocatedAsset {
+  from: string;
+  to: string;
+}
+
+export interface RelocateResult {
+  finalPath: string;
+  updatedFiles: RelocatedFile[];
+  movedAssets: RelocatedAsset[];
+  warnings: string[];
+}
+
 /** Cheap disk state used for external-change detection (no file contents). */
 export interface DiskFingerprint {
   exists: boolean;
@@ -73,6 +95,9 @@ export interface SessionSnapshot {
   tabs: SessionTabSnapshot[];
   split?: SessionSplitSnapshot | null;
 }
+
+/** Where new images are placed: beside the document (`<name>.assets`) or the shared `assets/` folder. */
+export type ImagePlacement = "beside" | "assets";
 
 export interface SavedImageAsset {
   relPath: string;

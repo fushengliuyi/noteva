@@ -3,7 +3,10 @@ import type {
   DiskFingerprint,
   FileEncoding,
   FileEol,
+  ImagePlacement,
   ReadDocumentPayload,
+  RelocateResult,
+  RelocatedAsset,
   SavedImageAsset,
   SearchMatch,
   SessionSnapshot,
@@ -56,10 +59,19 @@ export interface NotevaIpcClient {
   listRecentFiles(): Promise<RecentFile[]>;
   removeRecentFile(path: string): Promise<void>;
   openExternal(url: string): Promise<void>;
-  renamePath(oldPath: string, newPath: string): Promise<string>;
+  renamePath(oldPath: string, newPath: string): Promise<RelocateResult>;
   trashPath(path: string): Promise<void>;
-  /** Move an authorized file into an authorized sub-folder (duplicate refused). */
-  movePathEntry(sourcePath: string, destDir: string): Promise<string>;
+  /**
+   * Move an authorized file into an authorized sub-folder (duplicate refused).
+   * Resources referenced only by the document follow it and Markdown relative
+   * references are rewritten; `restoreAssets` carries undo hints that put
+   * migrated resources back under their original names.
+   */
+  movePathEntry(
+    sourcePath: string,
+    destDir: string,
+    restoreAssets?: RelocatedAsset[],
+  ): Promise<RelocateResult>;
   /** Sidebar pins, stored only in AppData/state.db. */
   listPinnedFiles(): Promise<string[]>;
   setFilePinned(path: string, pinned: boolean): Promise<void>;
@@ -71,11 +83,13 @@ export interface NotevaIpcClient {
     docPath: string;
     originalName: string;
     base64Data: string;
+    placement?: ImagePlacement;
   }): Promise<SavedImageAsset>;
   /** Copy a dragged local image from an authorized path into the resolved attachment folder. */
   saveImageAssetFromSource(params: {
     docPath: string;
     sourcePath: string;
+    placement?: ImagePlacement;
   }): Promise<SavedImageAsset>;
   /** Create an empty document or folder inside an authorized folder. */
   createPathEntry(params: {

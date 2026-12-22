@@ -54,6 +54,11 @@ import {
 } from "../core/paneLayout";
 import { joinFolderPath, parentDirOf, resolveDocumentLink } from "../core/paths";
 import { resolveWikiNote } from "../core/wikiLinks";
+import {
+  applyRelocatedFilesToTabs,
+  findOpenTabForRelocatedFile,
+  reverseAssetMoves,
+} from "../core/relocation";
 import { formatFileActionError } from "../core/symlinkPresentation";
 import { editorDocKey } from "../editors/EditorHost";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
@@ -65,7 +70,9 @@ import type {
   FileEncoding,
   FileEol,
   OutlineItem,
+  ImagePlacement,
   PageWidthMode,
+  RelocatedFile,
   SessionSnapshot,
   ThemeMode,
 } from "../types/document";
@@ -82,6 +89,8 @@ import {
   EDITOR_ZOOM_KEY,
   EDITOR_ZOOM_MAX,
   EDITOR_ZOOM_MIN,
+  IMAGE_PLACEMENT_HINTS,
+  IMAGE_PLACEMENT_LABELS,
   PANEL_WIDTH_KEY,
   PAGE_WIDTH_CSS,
   PAGE_WIDTH_KEY,
@@ -90,11 +99,14 @@ import {
   THEME_CYCLE,
   createUntitledSession,
   loadEditorZoom,
+  loadImagePlacement,
   loadPageWidth,
   loadPanelWidth,
+  nextImagePlacement,
   normalizePath,
   pathIsUnder,
   replacePathPrefix,
+  saveImagePlacement,
   type RightPanelTab,
 } from "../app/appSupport";
 import { useAppUpdater } from "./useAppUpdater";
@@ -213,6 +225,8 @@ export function useNotevaApp() {
   const [typewriterMode, setTypewriterMode] = useState(false);
   const [pageWidth, setPageWidth] = useState<PageWidthMode>(loadPageWidth);
   const [editorZoom, setEditorZoom] = useState<number>(loadEditorZoom);
+  const [imagePlacement, setImagePlacementState] =
+    useState<ImagePlacement>(loadImagePlacement);
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("noteva-theme") as ThemeMode | null;
     return saved && THEME_CYCLE.includes(saved) ? saved : "paper";
@@ -461,6 +475,13 @@ export function useNotevaApp() {
       // Persistence is a convenience; ignore storage failures.
     }
   }, [pageWidth, editorZoom]);
+
+  const cycleImagePlacement = useCallback(() => {
+    const next = nextImagePlacement(loadImagePlacement());
+    saveImagePlacement(next);
+    setImagePlacementState(next);
+    showToast(`图片存放位置：${IMAGE_PLACEMENT_LABELS[next]}`);
+  }, [showToast]);
 
   const adjustEditorZoom = useCallback(
     (delta: number) => {
@@ -1400,7 +1421,7 @@ export function useNotevaApp() {
                 if (!promptedUntitled) {
                   promptedUntitled = true;
                   showToast(
-                    "请先保存文档（Ctrl+S）再拖入图片，图片会归档到文档旁的 assets 文件夹",
+                    `请先保存文档（Ctrl+S）再拖入图片，图片会归档到${IMAGE_PLACEMENT_HINTS[loadImagePlacement()]}`,
                   );
                 }
                 continue;
@@ -1409,6 +1430,7 @@ export function useNotevaApp() {
                 const saved = await ipc.saveImageAssetFromSource({
                   docPath: session.path,
                   sourcePath: path,
+                  placement: loadImagePlacement(),
                 });
                 const archiveNotice = attachmentArchiveMessage(saved.markdownPath);
                 if (archiveNotice) {
@@ -1930,6 +1952,90 @@ export function useNotevaApp() {
     setCrashDrafts((prev) => prev.filter((d) => d.path !== draft.path));
   };
 
+  /**
+   * Flush the active editor, then persist every dirty tab under `oldAbs` so
+   * a rename/move never races with unsaved content in a background tab or a
+   * file already marked as externally conflicted.
+   */
+  const saveTabsUnderPath = useCallback(
+    async (oldAbs: string): Promise<boolean> => {
+      const activeOutcome = await flushActiveSave();
+      if (activeOutcome.status === "conflict" || activeOutcome.status === "error") {
+        showToast(`保存失败，已取消操作：${activeOutcome.message || "保存失败"}`, undefined, {
+          type: "error",
+        });
+        return false;
+      }
+      const activeKey = activeSessionRef.current?.key;
+      const remaining = tabsRef.current.filter(
+        (t) =>
+          t.path !== null &&
+          t.key !== activeKey &&
+          pathIsUnder(t.path, oldAbs) &&
+          (t.isDirty || t.saveState === "external_conflict"),
+      );
+      for (const tab of remaining) {
+        if (tab.saveState === "external_conflict") {
+          showToast(`「${tab.fileName}」存在外部修改冲突，已取消操作`, undefined, {
+            type: "error",
+          });
+          return false;
+        }
+        const outcome = await persistPathSession(tab);
+        if (outcome.status === "conflict" || outcome.status === "error") {
+          showToast(`保存失败，已取消操作：${outcome.message || "保存失败"}`, undefined, {
+            type: "error",
+          });
+          return false;
+        }
+      }
+      const conflicted = tabsRef.current.find(
+        (t) =>
+          t.path !== null &&
+          pathIsUnder(t.path, oldAbs) &&
+          t.saveState === "external_conflict",
+      );
+      if (conflicted) {
+        showToast(`「${conflicted.fileName}」存在外部修改冲突，已取消操作`, undefined, {
+          type: "error",
+        });
+        return false;
+      }
+      return true;
+    },
+    [activeSessionRef, flushActiveSave, persistPathSession, showToast, tabsRef],
+  );
+
+  /**
+   * Apply Markdown reference rewrites returned by rename/move to open tabs
+   * (including split panes and background tabs) without marking them dirty or
+   * polluting the undo stack. `migrated` lets us find the tab by its pre-move
+   * path while the queued key migration has not rendered yet.
+   */
+  const applyRelocatedFiles = useCallback(
+    (
+      files: RelocatedFile[],
+      migrated?: { oldAbs: string; newAbs: string },
+    ) => {
+      if (files.length === 0) return;
+      const discardKeys: string[] = [];
+      for (const file of files) {
+        const openTab = findOpenTabForRelocatedFile(tabsRef.current, file, migrated);
+        if (!openTab) continue;
+        discardKeys.push(openTab.key);
+        recordDiskFingerprint(file.path, {
+          exists: true,
+          modifiedMs: file.modifiedMs,
+          sizeBytes: file.sizeBytes,
+        });
+      }
+      if (discardKeys.length === 0) return;
+      for (const key of discardKeys) discardPendingContent(key);
+      setTabs((prev) => applyRelocatedFilesToTabs(prev, files));
+    },
+    [discardPendingContent, recordDiskFingerprint, setTabs, tabsRef],
+  );
+
   const handleRenamePath = async (relPath: string, newName: string) => {
     const currentFolder = folderRef.current;
     if (!currentFolder) return;
@@ -1937,9 +2043,10 @@ export function useNotevaApp() {
     const parentRel = parentDirOf(relPath);
     const newRel = parentRel ? `${parentRel}/${newName}` : newName;
     const newAbs = joinFolderPath(currentFolder.path, newRel);
-    await flushActiveSave();
+    if (!(await saveTabsUnderPath(oldAbs))) return;
     try {
-      const finalPath = await ipc.renamePath(oldAbs, newAbs);
+      const result = await ipc.renamePath(oldAbs, newAbs);
+      const finalPath = result.finalPath;
       // Fingerprints follow their files across the rename (a folder rename
       // moves every file beneath it).
       const movedFingerprints = new Map<string, DiskFingerprint>();
@@ -1985,9 +2092,18 @@ export function useNotevaApp() {
         migrateScrollPositions(oldKey, nextKey);
       }
       await refreshFolder(currentFolder.path);
+      applyRelocatedFiles(result.updatedFiles, { oldAbs, newAbs: finalPath });
+      setUnusedScan(null);
       void refreshRecents();
       void refreshPinnedFiles();
-      showToast("已重命名");
+      if (result.warnings.length > 0) {
+        showToast("已重命名", undefined, {
+          type: "warning",
+          detail: result.warnings.slice(0, 3).join("；"),
+        });
+      } else {
+        showToast("已重命名");
+      }
     } catch (err) {
       showToast(`重命名失败：${(err as Error)?.message ?? err}`);
     }
@@ -2090,15 +2206,18 @@ export function useNotevaApp() {
     if (!currentFolder) return;
     const sourceAbs = joinFolderPath(currentFolder.path, relPath);
     const destAbs = joinFolderPath(currentFolder.path, destRelDir);
-    await flushActiveSave();
-    let finalPath: string;
+    if (!(await saveTabsUnderPath(sourceAbs))) return;
+    let result;
     try {
-      finalPath = await ipc.movePathEntry(sourceAbs, destAbs);
+      result = await ipc.movePathEntry(sourceAbs, destAbs);
     } catch (err) {
       showToast(`移动失败：${(err as Error)?.message ?? err}`);
       return;
     }
+    const finalPath = result.finalPath;
     applyMovedFilePath(sourceAbs, finalPath);
+    applyRelocatedFiles(result.updatedFiles, { oldAbs: sourceAbs, newAbs: finalPath });
+    setUnusedScan(null);
     await refreshFolder(currentFolder.path);
     void refreshRecents();
     void refreshPinnedFiles();
@@ -2107,25 +2226,49 @@ export function useNotevaApp() {
       ? destRelDir.split("/").pop() || destRelDir
       : "根目录";
     const originalParent = parentDirOf(sourceAbs);
-    showToast(`已移动「${fileName}」到 ${destLabel}`, {
-      label: "撤销",
-      onClick: () => {
-        void (async () => {
-          await flushActiveSave();
-          try {
-            const restored = await ipc.movePathEntry(finalPath, originalParent);
-            applyMovedFilePath(finalPath, restored);
-            const activeFolder = folderRef.current;
-            if (activeFolder) await refreshFolder(activeFolder.path);
-            void refreshRecents();
-            void refreshPinnedFiles();
-            showToast(`已撤销移动「${fileName}」`);
-          } catch (err) {
-            showToast(`撤销移动失败：${(err as Error)?.message ?? err}`);
-          }
-        })();
+    const undoHints = reverseAssetMoves(result.movedAssets);
+    const warned = result.warnings.length > 0;
+    showToast(
+      `已移动「${fileName}」到 ${destLabel}`,
+      {
+        label: "撤销",
+        onClick: () => {
+          void (async () => {
+            if (!(await saveTabsUnderPath(finalPath))) return;
+            try {
+              const restored = await ipc.movePathEntry(
+                finalPath,
+                originalParent,
+                undoHints,
+              );
+              applyMovedFilePath(finalPath, restored.finalPath);
+              applyRelocatedFiles(restored.updatedFiles, {
+                oldAbs: finalPath,
+                newAbs: restored.finalPath,
+              });
+              setUnusedScan(null);
+              const activeFolder = folderRef.current;
+              if (activeFolder) await refreshFolder(activeFolder.path);
+              void refreshRecents();
+              void refreshPinnedFiles();
+              if (restored.warnings.length > 0) {
+                showToast(`已撤销移动「${fileName}」`, undefined, {
+                  type: "warning",
+                  detail: restored.warnings.slice(0, 3).join("；"),
+                });
+              } else {
+                showToast(`已撤销移动「${fileName}」`);
+              }
+            } catch (err) {
+              showToast(`撤销移动失败：${(err as Error)?.message ?? err}`);
+            }
+          })();
+        },
       },
-    });
+      warned
+        ? { type: "warning", detail: result.warnings.slice(0, 3).join("；") }
+        : undefined,
+    );
   };
 
   const handleFindUnusedAssets = async () => {
@@ -2383,6 +2526,8 @@ export function useNotevaApp() {
     showToast,
     adjustEditorZoom,
     resetEditorZoom,
+    imagePlacement,
+    cycleImagePlacement,
     revealFocusExit,
     scheduleFocusExitHide,
     cyclePageWidth,
