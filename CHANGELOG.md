@@ -11,6 +11,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### 新增
 
 - CodeMirror 源码与代码视图多光标编辑（Ctrl/Cmd+D 选中下一处、Alt+点击 增删光标、Alt+Shift+拖动 列选区、Alt+Shift+I 按行拆分、Ctrl/Cmd+Alt+↑/↓ 上下加光标、Esc 收回，支持多光标逐行粘贴与单步撤销）（#72）。
