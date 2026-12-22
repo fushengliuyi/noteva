@@ -24,6 +24,9 @@ use super::run_blocking;
 const NOTE_SUMMARY_BYTE_CAP: usize = 16 * 1024;
 const NOTE_SUMMARY_MAX_LINES: usize = 8;
 const NOTE_SUMMARY_MAX_CHARS: usize = 400;
+/// Full-text read-only preview of an embedded note. Anything larger is refused
+/// outright instead of streaming a partial document into the card preview.
+const NOTE_PREVIEW_BYTE_CAP: usize = 256 * 1024;
 
 fn is_markdown_name(path: &Path) -> bool {
     path.extension()
@@ -84,6 +87,38 @@ fn read_note_summary_file(target: &Path) -> Option<String> {
 fn authorized_note_summary(allowed: &AllowedPaths, path: &Path) -> Option<String> {
     let target = allowed.ensure(path).ok()?;
     read_note_summary_file(&target)
+}
+
+/**
+ * Read the complete text of an embedded note for the read-only preview.
+ * Only ordinary `.md` / `.markdown` files at or below the byte cap qualify;
+ * over-cap, missing, non-file, non-UTF-8, and unreadable inputs all yield
+ * `None` so the caller can keep showing the card with a quiet hint.
+ */
+fn read_note_preview_file(target: &Path) -> Option<String> {
+    if !is_markdown_name(target) {
+        return None;
+    }
+    let file = std::fs::File::open(target).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > NOTE_PREVIEW_BYTE_CAP as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(NOTE_PREVIEW_BYTE_CAP as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > NOTE_PREVIEW_BYTE_CAP {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    Some(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+fn authorized_note_preview(allowed: &AllowedPaths, path: &Path) -> Option<String> {
+    let target = allowed.ensure(path).ok()?;
+    read_note_preview_file(&target)
 }
 
 /// Let the asset protocol serve images from the document's own folder.
@@ -815,6 +850,28 @@ pub async fn read_note_summary(
     .await
 }
 
+/**
+ * Read the full, read-only text of an embedded note for the in-card preview.
+ * The target must already be inside the session allow-list; every failure
+ * (denied, missing, not a markdown file, over the byte cap, unreadable,
+ * invalid UTF-8) is a quiet `None`, never an error the UI has to surface.
+ */
+#[tauri::command]
+pub async fn read_note_preview(
+    app: AppHandle,
+    path: String,
+) -> Result<Option<String>, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let allowed = match state.allowed.lock() {
+            Ok(allowed) => allowed,
+            Err(_) => return Ok(None),
+        };
+        Ok(authorized_note_preview(&allowed, Path::new(&path)))
+    })
+    .await
+}
+
 /// Rename an entry in place. For a symlink only the link name changes; the
 /// target's path and bytes are untouched. The allow-list entry, recents, and
 /// pins migrate the link path, never the resolved target.
@@ -1209,12 +1266,12 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        asset_link_path, authorized_note_summary, disk_fingerprint_for_target, empty_fingerprint,
-        fingerprint_target_path, migrate_document_path, move_entry_core, normalized_document_key,
+        asset_link_path, authorized_note_preview, authorized_note_summary,
+        disk_fingerprint_for_target, empty_fingerprint, fingerprint_target_path,
+        migrate_document_path, move_entry_core, normalized_document_key, read_note_preview_file,
         read_note_summary_file, record_document_saved, remove_document_records, remove_link_entry,
-        rename_entry,
-        resolve_document_entry, summarize_note_prefix, trash_entry_core, validate_entry_name,
-        CopiedImagePayload,
+        rename_entry, resolve_document_entry, summarize_note_prefix, trash_entry_core,
+        validate_entry_name, CopiedImagePayload, NOTE_PREVIEW_BYTE_CAP,
     };
     use crate::allowed::AllowedPaths;
     use crate::error::AppError;
@@ -1385,6 +1442,107 @@ mod tests {
         assert!(!summary.contains("after cap"));
         assert!(summary.starts_with("line 1\nline 2"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn note_preview_reads_full_markdown_and_normalizes_line_endings() {
+        let dir = temp_dir();
+        let note = dir.join("完整笔记.md");
+        std::fs::write(&note, "\u{feff}# 标题\r\n\r\n第一段\r\n第二段\r\n").unwrap();
+        assert_eq!(
+            read_note_preview_file(&note).as_deref(),
+            Some("# 标题\n\n第一段\n第二段\n")
+        );
+
+        let markdown = dir.join("UPPER.MARKDOWN");
+        std::fs::write(&markdown, "全文").unwrap();
+        assert_eq!(read_note_preview_file(&markdown).as_deref(), Some("全文"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn note_preview_rejects_non_markdown_missing_and_directories() {
+        let dir = temp_dir();
+        let text = dir.join("notes.txt");
+        std::fs::write(&text, "not markdown").unwrap();
+        assert_eq!(read_note_preview_file(&text), None);
+        assert_eq!(read_note_preview_file(&dir.join("missing.md")), None);
+
+        let folder = dir.join("folder.md");
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(read_note_preview_file(&folder), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn note_preview_enforces_the_byte_cap_including_multibyte_text() {
+        assert_eq!(NOTE_PREVIEW_BYTE_CAP, 256 * 1024);
+        let dir = temp_dir();
+        // 256 KiB exactly: 87,381 three-byte chars + one ASCII byte.
+        let exact = dir.join("exact.md");
+        let mut exact_bytes = "你".repeat((NOTE_PREVIEW_BYTE_CAP - 1) / 3).into_bytes();
+        exact_bytes.push(b'a');
+        assert_eq!(exact_bytes.len(), NOTE_PREVIEW_BYTE_CAP);
+        std::fs::write(&exact, &exact_bytes).unwrap();
+        let text = read_note_preview_file(&exact).unwrap();
+        assert_eq!(text.len(), NOTE_PREVIEW_BYTE_CAP);
+        assert!(text.ends_with('a'));
+
+        // One byte over the cap is refused rather than truncated.
+        let over = dir.join("over.md");
+        let mut over_bytes = exact_bytes.clone();
+        over_bytes.push(b'b');
+        std::fs::write(&over, &over_bytes).unwrap();
+        assert_eq!(read_note_preview_file(&over), None);
+
+        // A multi-byte character that would be cut by the cap must not produce
+        // a replacement-character preview.
+        let cut = dir.join("cut.md");
+        let mut cut_bytes = "你".repeat(NOTE_PREVIEW_BYTE_CAP / 3).into_bytes();
+        cut_bytes.push(0xe4);
+        assert!(cut_bytes.len() <= NOTE_PREVIEW_BYTE_CAP);
+        std::fs::write(&cut, &cut_bytes).unwrap();
+        assert_eq!(read_note_preview_file(&cut), None);
+
+        let invalid = dir.join("invalid.md");
+        std::fs::write(&invalid, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(read_note_preview_file(&invalid), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn note_preview_enforces_the_allow_list() {
+        let root = temp_dir();
+        let granted = root.join("granted");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let note = granted.join("周报.md");
+        std::fs::write(&note, "# 周报\n正文").unwrap();
+        let text = granted.join("notes.txt");
+        std::fs::write(&text, "not markdown").unwrap();
+        let hidden = outside.join("secret.md");
+        std::fs::write(&hidden, "secret").unwrap();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&granted).unwrap();
+        assert_eq!(
+            authorized_note_preview(&allowed, &note).as_deref(),
+            Some("# 周报\n正文")
+        );
+        assert_eq!(authorized_note_preview(&allowed, &text), None);
+        assert_eq!(authorized_note_preview(&allowed, &hidden), None);
+        let escape = granted.join("..").join("outside").join("secret.md");
+        assert_eq!(authorized_note_preview(&allowed, &escape), None);
+
+        // A single-file grant must not authorize a sibling note.
+        let sibling = granted.join("兄弟.md");
+        std::fs::write(&sibling, "sibling").unwrap();
+        let mut single = AllowedPaths::default();
+        single.grant(&note).unwrap();
+        assert!(authorized_note_preview(&single, &note).is_some());
+        assert_eq!(authorized_note_preview(&single, &sibling), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

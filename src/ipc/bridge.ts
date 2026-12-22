@@ -156,6 +156,10 @@ const tauriClient: NotevaIpcClient = {
     return invoke<string | null>("read_note_summary", { path });
   },
 
+  readNotePreview(path) {
+    return invoke<string | null>("read_note_preview", { path });
+  },
+
   renamePath(oldPath, newPath) {
     return invoke<RelocateResult>("rename_path", { oldPath, newPath });
   },
@@ -710,6 +714,14 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async readNoteSummary() {
       return null;
+    },
+
+    async readNotePreview(path) {
+      if (!/\.(?:md|markdown)$/i.test(path)) return null;
+      const content = files.get(path);
+      if (content === undefined) return null;
+      if (new TextEncoder().encode(content).length > 256 * 1024) return null;
+      return content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
     },
 
     async writeCrashDraft(params) {

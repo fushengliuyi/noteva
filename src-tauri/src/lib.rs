@@ -158,6 +158,7 @@ pub fn run() {
             commands::paths::copy_image_to_clipboard,
             commands::paths::clipboard_sequence_number,
             commands::paths::read_note_summary,
+            commands::paths::read_note_preview,
             commands::paths::rename_path,
             commands::paths::trash_path,
             commands::paths::list_pinned_files,

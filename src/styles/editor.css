@@ -1399,14 +1399,25 @@
 
 /* ---- Raw HTML preservation nodes ---- */
 .noteva-note-embed {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
   margin: 14px 0;
   padding: 10px 12px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: color-mix(in srgb, var(--bg-sidebar) 62%, transparent);
+}
+
+.noteva-note-embed-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.noteva-note-embed-actions {
+  flex: none;
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .noteva-note-embed.is-missing {
@@ -1463,9 +1474,9 @@
   word-break: break-word;
 }
 
-.noteva-note-embed-open {
+.noteva-note-embed-open,
+.noteva-note-embed-toggle {
   flex: none;
-  align-self: center;
   padding: 3px 9px;
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
@@ -1475,14 +1486,146 @@
   cursor: pointer;
 }
 
-.noteva-note-embed-open:hover:not(:disabled) {
+.noteva-note-embed-open:hover:not(:disabled),
+.noteva-note-embed-toggle:hover:not(:disabled) {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
-.noteva-note-embed-open:disabled {
+.noteva-note-embed-open:disabled,
+.noteva-note-embed-toggle:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+.noteva-note-embed.is-preview .noteva-note-embed-toggle {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.noteva-note-embed-preview {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.noteva-note-embed-preview[hidden] {
+  display: none;
+}
+
+.noteva-note-embed-preview-scroll {
+  height: 320px;
+  overflow: auto;
+  padding: 2px 6px 6px;
+  border-radius: 6px;
+  overscroll-behavior: contain;
+}
+
+.noteva-note-embed-preview-content {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.noteva-note-embed-preview-content > :first-child {
+  margin-top: 0;
+}
+
+.noteva-note-embed-preview-content > :last-child {
+  margin-bottom: 0;
+}
+
+.noteva-note-embed-preview-loading,
+.noteva-note-embed-preview-failed {
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-style: italic;
+}
+
+.noteva-note-embed.is-resizing {
+  user-select: none;
+}
+
+.noteva-note-embed-resize {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 12px;
+  margin-top: 4px;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.noteva-note-embed-resize::before {
+  content: "";
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  transition: background 0.12s ease;
+}
+
+.noteva-note-embed-resize:hover::before,
+.noteva-note-embed-resize:focus-visible::before,
+.noteva-note-embed.is-resizing .noteva-note-embed-resize::before {
+  background: var(--accent);
+}
+
+.noteva-note-embed-resize:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
+/* Static placeholders inside the read-only preview. */
+.noteva-preview-media {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 7px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  vertical-align: baseline;
+}
+
+.noteva-preview-media::before {
+  content: "▧ ";
+  color: var(--text-muted);
+}
+
+.noteva-preview-embed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--bg-sidebar) 62%, transparent);
+}
+
+.noteva-preview-embed-title {
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.noteva-preview-embed-meta {
+  color: var(--text-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.noteva-preview-link {
+  color: var(--accent);
 }
 
 .noteva-note-embed-source {

@@ -127,6 +127,11 @@ export interface NotevaIpcClient {
   clipboardSequenceNumber(): Promise<number | null>;
   /** Short read-only prefix of an authorized Markdown note for embed cards. */
   readNoteSummary(path: string): Promise<string | null>;
+  /**
+   * Full read-only text of an authorized Markdown note (≤256 KiB) for the
+   * embed card preview. `null` when denied, missing, over cap, or unreadable.
+   */
+  readNotePreview(path: string): Promise<string | null>;
 
   // Crash drafts (keyed by absolute path)
   writeCrashDraft(params: {
