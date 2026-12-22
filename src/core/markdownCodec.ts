@@ -500,6 +500,33 @@ const rawHtmlBlockExtension: TokenizerAndRendererExtension = {
     const start = leadingBlockTagStart(src);
     if (src[start] !== "<") return undefined;
 
+    // Complete HTML documents start with a doctype, which has no tag name for
+    // the generic block path below. Capture the whole `<!doctype html> ...
+    // </html>` document as one raw block so its source round-trips verbatim.
+    if (/^<!doctype\s+html(?=[\s>])/i.test(src.slice(start))) {
+      const doctypeEnd = findHtmlTagEnd(src, start);
+      if (doctypeEnd > 0) {
+        const htmlMatch = /<html(?=[\s/>])/i.exec(src.slice(doctypeEnd));
+        if (htmlMatch) {
+          const htmlStart = doctypeEnd + htmlMatch.index;
+          const htmlTagEnd = findHtmlTagEnd(src, htmlStart);
+          if (htmlTagEnd > 0) {
+            const closeEnd = findMatchingHtmlClose(src, "html", htmlTagEnd);
+            if (closeEnd > 0) {
+              const raw = src.slice(0, closeEnd);
+              const source = src.slice(start, closeEnd);
+              return {
+                type: "rawHtmlBlock",
+                raw,
+                source,
+                kind: classifyRawHtml(source),
+              } satisfies RawHtmlToken;
+            }
+          }
+        }
+      }
+    }
+
     if (src.startsWith("<!--", start)) {
       const close = src.indexOf("-->", start + 4);
       if (close < 0) return undefined;
@@ -1300,7 +1327,10 @@ function serializeBlock(
       return "[TOC]";
     }
     case "rawHtmlBlock": {
-      return protectRawSource(String(node.attrs?.source ?? ""), ctx);
+      // A freshly inserted HTML block is session-only until it has source;
+      // serializing it must not add blank lines or dirty the document.
+      const source = String(node.attrs?.source ?? "");
+      return source ? protectRawSource(source, ctx) : "";
     }
     case "noteEmbed": {
       const source = String(node.attrs?.source ?? "");
@@ -1335,6 +1365,13 @@ function serializeBlock(
     }
     case "blockquote": {
       const inner = (node.content ?? [])
+        .filter(
+          (c) =>
+            !(
+              c.type === "rawHtmlBlock" &&
+              String(c.attrs?.source ?? "") === ""
+            ),
+        )
         .map((c) => serializeBlock(c, listDepth, ctx))
         .join("\n\n");
       const callout = String(node.attrs?.callout ?? "").trim();
@@ -1426,6 +1463,12 @@ function serializeListItem(
 
   for (let idx = startIndex; idx < children.length; idx++) {
     const child = children[idx];
+    if (
+      child.type === "rawHtmlBlock" &&
+      String(child.attrs?.source ?? "") === ""
+    ) {
+      continue;
+    }
     if (isNestedList(child)) {
       // Serialize the nested list relative to zero, then nest it under this
       // item's content column (2 spaces for `-`, 3 for `1.`, 4 for `10.`).
@@ -1447,7 +1490,13 @@ function serializeListItem(
  */
 export function tiptapJsonToMarkdown(doc: JSONContent): string {
   const ctx: SerializeContext = { rawSources: [] };
-  const nodes = doc.content ?? [];
+  const nodes = (doc.content ?? []).filter(
+    (node) =>
+      !(
+        node.type === "rawHtmlBlock" &&
+        String(node.attrs?.source ?? "") === ""
+      ),
+  );
   let joined = "";
   nodes.forEach((node, index) => {
     const block = serializeBlock(node, 0, ctx);

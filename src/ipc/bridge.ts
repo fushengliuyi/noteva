@@ -51,6 +51,10 @@ const tauriClient: NotevaIpcClient = {
     return invoke<AuthorizedPath | null>("pick_open_file");
   },
 
+  pickHtmlFile() {
+    return invoke<AuthorizedPath | null>("pick_html_file");
+  },
+
   pickOpenFolder() {
     return invoke<AuthorizedPath | null>("pick_open_folder");
   },
@@ -172,6 +176,10 @@ const tauriClient: NotevaIpcClient = {
 
   clipboardSequenceNumber() {
     return invoke<number | null>("clipboard_sequence_number");
+  },
+
+  readHtmlSource(path) {
+    return invoke<string>("read_html_source", { path });
   },
 
   readNoteSummary(path) {
@@ -297,6 +305,10 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     ].join("\n"),
   );
   files.set(`${DEMO_FOLDER}/notes.txt`, "随手记：任何文本文件都可以打开编辑。\n");
+  files.set(
+    `${DEMO_FOLDER}/demo.html`,
+    '<!doctype html>\n<html lang="zh">\n<head><meta charset="utf-8"><title>HTML 块示例</title></head>\n<body><h1>HTML 块示例</h1><p>这是浏览器预览中的只读 HTML 示例。</p></body>\n</html>\n',
+  );
   files.set(`${DEMO_FOLDER}/assets/old-diagram.png`, "not-a-real-png");
   files.set(`${DEMO_FOLDER}/sub/assets/old-sketch.jpg`, "not-a-real-jpg");
 
@@ -394,6 +406,10 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async pickOpenFile() {
       return remember(`${DEMO_FOLDER}/欢迎使用.md`);
+    },
+
+    async pickHtmlFile() {
+      return remember(`${DEMO_FOLDER}/demo.html`);
     },
 
     async pickOpenFolder() {
@@ -824,6 +840,22 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       // Browser preview has no OS clipboard sequence counter; the frontend
       // falls back to navigator.clipboard.write when isDesktopRuntime is false.
       return null;
+    },
+
+    async readHtmlSource(path) {
+      if (!/\.(?:html?|htm)$/i.test(path)) {
+        throw new Error("Not an HTML file");
+      }
+      const content = files.get(path);
+      if (content === undefined) {
+        throw new Error("HTML file not found or not authorized");
+      }
+      if (new TextEncoder().encode(content).length > 512 * 1024) {
+        const error = new Error("HTML source too large (limit 512 KiB)");
+        (error as Error & { code?: string }).code = "HTML_SOURCE_TOO_LARGE";
+        throw error;
+      }
+      return content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
     },
 
     async readNoteSummary() {

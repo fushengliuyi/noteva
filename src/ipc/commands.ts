@@ -53,6 +53,8 @@ export interface NotevaIpcClient {
 
   // Editor-first file access (no workspace required)
   pickOpenFile(): Promise<AuthorizedPath | null>;
+  /** Native dialog for an `.html` / `.htm` file used as HTML block source. */
+  pickHtmlFile(): Promise<AuthorizedPath | null>;
   pickOpenFolder(): Promise<AuthorizedPath | null>;
   pickSaveLocation(defaultName: string): Promise<AuthorizedPath | null>;
   /** Native save dialog for standalone HTML export (defaults to `.html`). */
@@ -159,6 +161,11 @@ export interface NotevaIpcClient {
    * lossless internal paste; `null` on platforms without one.
    */
   clipboardSequenceNumber(): Promise<number | null>;
+  /**
+   * Read an authorized `.html` / `.htm` file as UTF-8 source for an HTML
+   * block (≤512 KiB; rejected paths / size / encoding throw `AppError`).
+   */
+  readHtmlSource(path: string): Promise<string>;
   /** Short read-only prefix of an authorized Markdown note for embed cards. */
   readNoteSummary(path: string): Promise<string | null>;
   /**

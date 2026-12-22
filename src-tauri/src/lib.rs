@@ -130,6 +130,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::picker::pick_open_file,
+            commands::picker::pick_html_file,
             commands::picker::pick_open_folder,
             commands::picker::pick_save_location,
             commands::picker::pick_export_html_location,
@@ -161,6 +162,7 @@ pub fn run() {
             commands::paths::clipboard_sequence_number,
             commands::paths::read_note_summary,
             commands::paths::read_note_preview,
+            commands::paths::read_html_source,
             commands::paths::rename_path,
             commands::paths::trash_path,
             commands::paths::list_pinned_files,

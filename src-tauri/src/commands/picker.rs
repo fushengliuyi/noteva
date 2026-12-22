@@ -124,8 +124,14 @@ where
         .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))
 }
 
-/// Grant the dialog's OS-verified choice and record it as recently opened.
-fn grant_chosen(state: &State<'_, AppState>, chosen: Option<PathBuf>) -> Result<Option<AuthorizedPath>, AppError> {
+/// Grant the dialog's OS-verified choice and optionally record it as recently
+/// opened. HTML block source picking reads a file without opening a tab, so it
+/// does not pollute the recent-files list.
+fn grant_chosen_with(
+    state: &State<'_, AppState>,
+    chosen: Option<PathBuf>,
+    record_recent: bool,
+) -> Result<Option<AuthorizedPath>, AppError> {
     let Some(path) = chosen else { return Ok(None) };
     let canon = {
         let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
@@ -135,12 +141,17 @@ fn grant_chosen(state: &State<'_, AppState>, chosen: Option<PathBuf>) -> Result<
 
     // Only remember files that actually exist. A save-dialog target that has not
     // been written yet becomes a recent entry when the writer records it.
-    if !result.is_dir && canon.exists() {
+    if record_recent && !result.is_dir && canon.exists() {
         if let Ok(db) = state.db.lock() {
             let _ = db.record_recent_file(&result.path, &result.name);
         }
     }
     Ok(Some(result))
+}
+
+/// Grant the dialog's OS-verified choice and record it as recently opened.
+fn grant_chosen(state: &State<'_, AppState>, chosen: Option<PathBuf>) -> Result<Option<AuthorizedPath>, AppError> {
+    grant_chosen_with(state, chosen, true)
 }
 
 /// Open-file dialog, run by Rust so the chosen path is granted before the
@@ -163,6 +174,42 @@ pub async fn pick_open_file(
     })
     .await?;
     grant_chosen(&state, chosen)
+}
+
+/// Choose a local `.html` / `.htm` file as the source of an HTML block. The
+/// dialog grant is the only path authority; the file is read through
+/// `read_html_source`, never opened as an editor tab.
+#[tauri::command]
+pub async fn pick_html_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<AuthorizedPath>, AppError> {
+    let dialog_app = app.clone();
+    let chosen = run_dialog(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .set_title("选择 HTML 文件")
+            .add_filter("HTML", &["html", "htm"])
+            .add_filter("所有文件", &["*"])
+            .blocking_pick_file()
+            .and_then(|picked| picked.into_path().ok())
+    })
+    .await?;
+    if let Some(path) = chosen.as_ref() {
+        let is_html = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm"))
+            .unwrap_or(false);
+        if !is_html {
+            return Err(AppError::InvalidPath(format!(
+                "Not an HTML file: {}",
+                path.display()
+            )));
+        }
+    }
+    grant_chosen_with(&state, chosen, false)
 }
 
 #[tauri::command]

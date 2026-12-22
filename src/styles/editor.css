@@ -1717,6 +1717,225 @@ code.noteva-raw-html-fallback {
   font-size: 0.86em;
 }
 
+/* ---- Embedded HTML blocks (#78) ---- */
+.noteva-html-block {
+  margin: 14px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-sidebar) 48%, transparent);
+  overflow: hidden;
+}
+
+.noteva-html-block.is-link {
+  margin: 6px 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.noteva-html-block.is-card {
+  margin: 10px 0;
+}
+
+.noteva-html-block.is-preview,
+.noteva-html-block.is-interactive {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border-subtle));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.noteva-html-block.ProseMirror-selectednode {
+  outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: 1px;
+}
+
+.noteva-html-block-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-elevated) 70%, transparent);
+}
+
+.noteva-html-block-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.noteva-html-block-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.noteva-html-block-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.noteva-html-block-meta {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.noteva-html-block-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.noteva-html-block-action {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.noteva-html-block-action:hover {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.noteva-html-block-link,
+.noteva-html-block-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.noteva-html-block-link:hover,
+.noteva-html-block-card:hover {
+  background: var(--bg-hover);
+}
+
+.noteva-html-block-link {
+  width: auto;
+  max-width: 100%;
+  padding: 2px 6px;
+  margin-left: -6px;
+}
+
+.noteva-html-block-link-name {
+  color: var(--accent);
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.noteva-html-block-card {
+  padding: 9px 10px;
+  border-color: var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-elevated) 65%, transparent);
+}
+
+.noteva-html-block-card-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.noteva-html-block-frame {
+  display: block;
+  width: 100%;
+  height: 320px;
+  border: 0;
+  background: #fff;
+}
+
+.noteva-html-block-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.noteva-html-block-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 12px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--bg-sidebar) 40%, transparent);
+}
+
+.noteva-html-block-empty-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.noteva-html-block-empty-body strong {
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.noteva-html-block-empty-body span {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.noteva-html-block-source-input {
+  display: block;
+  width: 100%;
+  min-height: 220px;
+  padding: 10px 12px;
+  border: 0;
+  outline: none;
+  resize: vertical;
+  background: var(--bg-code);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  box-sizing: border-box;
+}
+
+.noteva-html-block-source {
+  display: none;
+}
+
 /* ---- Footnote references and definitions ---- */
 .noteva-footnote-ref {
   display: inline;

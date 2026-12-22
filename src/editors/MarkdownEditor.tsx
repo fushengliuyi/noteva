@@ -27,6 +27,7 @@ import { useFindReplace } from "./markdown/useFindReplace";
 import { useWikiMenu } from "./markdown/useWikiMenu";
 import { useSlashCommands, useSlashMenuState } from "./markdown/useSlashMenu";
 import { useImageOverlay } from "./markdown/useImageOverlay";
+import { useHtmlBlockToolbar } from "./markdown/useHtmlBlockToolbar";
 import { useSelectionBubble } from "./markdown/useSelectionBubble";
 import { useBlockHandles } from "./markdown/useBlockHandles";
 import { useEditorLifecycle } from "./markdown/useEditorLifecycle";
@@ -42,6 +43,7 @@ import { SlashMenu } from "./markdown/SlashMenu";
 import { WikiMenu } from "./markdown/WikiMenu";
 import { BlockHandleOverlay } from "./markdown/BlockHandleOverlay";
 import { ImageOverlay } from "./markdown/ImageOverlay";
+import { HtmlBlockBar } from "./markdown/HtmlBlockBar";
 import type { BlockAnchor, BlockDropLine } from "./markdown/types";
 import { WORKSPACE_NOTES_CHANGED_EVENT } from "./extensions/NoteEmbed";
 
@@ -677,6 +679,8 @@ export function MarkdownEditor({
     setBlockDropLine,
   });
 
+  const htmlBlock = useHtmlBlockToolbar(editor, readingMode);
+
   useEditorLifecycle({
     editor,
     docKey,
@@ -942,6 +946,10 @@ export function MarkdownEditor({
         setImageViewer={image.setImageViewer}
         copyViewerImage={image.copyViewerImage}
       />
+
+      {!readingMode && (
+        <HtmlBlockBar bar={htmlBlock.bar} setView={htmlBlock.setView} />
+      )}
     </div>
   );
 }

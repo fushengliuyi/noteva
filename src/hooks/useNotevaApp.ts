@@ -116,6 +116,10 @@ import {
   saveImagePlacement,
   type RightPanelTab,
 } from "../app/appSupport";
+import {
+  HTML_BLOCK_LOAD_SOURCE_EVENT,
+  htmlSourceLoadErrorMessage,
+} from "../core/htmlBlock";
 import { useAppUpdater } from "./useAppUpdater";
 import { useAutoSave } from "./useAutoSave";
 import { useExternalSync } from "./useExternalSync";
@@ -1481,7 +1485,38 @@ export function useNotevaApp() {
               !markdownSourceModeRef.current;
             let promptedUntitled = false;
             for (const path of payload.paths) {
-              if (!DROPPABLE_IMAGE_EXTS.has(extensionOf(path))) {
+              const ext = extensionOf(path);
+              if (ext === "html" || ext === "htm") {
+                // Only a drop landing on an empty HTML block consumes the
+                // file; everywhere else `.html`/`.htm` keeps opening a tab.
+                const position = (
+                  payload as { position?: { x: number; y: number } }
+                ).position;
+                if (position) {
+                  const dpr = window.devicePixelRatio || 1;
+                  const hit = document.elementFromPoint(
+                    position.x / dpr,
+                    position.y / dpr,
+                  );
+                  const block = hit?.closest(
+                    ".noteva-html-block.is-empty",
+                  );
+                  if (block instanceof HTMLElement) {
+                    try {
+                      const source = await ipc.readHtmlSource(path);
+                      block.dispatchEvent(
+                        new CustomEvent(HTML_BLOCK_LOAD_SOURCE_EVENT, {
+                          detail: { source, name: baseNameOf(path) },
+                        }),
+                      );
+                    } catch (err) {
+                      showToast(htmlSourceLoadErrorMessage(err));
+                    }
+                    continue;
+                  }
+                }
+              }
+              if (!DROPPABLE_IMAGE_EXTS.has(ext)) {
                 await openPathRef.current(path);
                 continue;
               }

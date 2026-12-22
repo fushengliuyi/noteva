@@ -125,6 +125,58 @@ fn authorized_note_preview(allowed: &AllowedPaths, path: &Path) -> Option<String
     read_note_preview_file(&target)
 }
 
+/// Size ceiling for an HTML block source read (mirrors HTML_PREVIEW_MAX_BYTES).
+const HTML_SOURCE_BYTE_CAP: usize = 512 * 1024;
+
+fn is_html_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm"))
+        .unwrap_or(false)
+}
+
+/// Read an authorized `.html` / `.htm` file as UTF-8 source for an embedded
+/// HTML block. Explicit failures (denied, wrong extension, over cap, invalid
+/// UTF-8) surface as `AppError` so the UI can show a clear message.
+fn read_html_source_file(target: &Path) -> Result<String, AppError> {
+    if !is_html_name(target) {
+        return Err(AppError::InvalidPath(format!(
+            "Not an HTML file: {}",
+            target.display()
+        )));
+    }
+    let file = std::fs::File::open(target)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(AppError::InvalidPath(format!(
+            "Not a file: {}",
+            target.display()
+        )));
+    }
+    if meta.len() > HTML_SOURCE_BYTE_CAP as u64 {
+        return Err(AppError::HtmlSourceTooLarge(
+            target.display().to_string(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(HTML_SOURCE_BYTE_CAP as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > HTML_SOURCE_BYTE_CAP {
+        return Err(AppError::HtmlSourceTooLarge(
+            target.display().to_string(),
+        ));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| AppError::InvalidPath("HTML file is not valid UTF-8".to_string()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+fn authorized_html_source(allowed: &AllowedPaths, path: &Path) -> Result<String, AppError> {
+    let target = allowed.ensure(path)?;
+    read_html_source_file(&target)
+}
+
 /// Let the asset protocol serve images from the document's own folder.
 /// `tauri.conf.json` ships an empty asset scope; every folder becomes loadable
 /// only here, as a result of the user having opened a document inside it.
@@ -904,6 +956,21 @@ pub async fn read_note_preview(
     .await
 }
 
+/**
+ * Read the source of an `.html` / `.htm` file for an embedded HTML block. The
+ * path must already be authorized by the session allow-list (file dialog or
+ * window drag-drop); reads happen on a blocking worker thread.
+ */
+#[tauri::command]
+pub async fn read_html_source(app: AppHandle, path: String) -> Result<String, AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        authorized_html_source(&allowed, Path::new(&path))
+    })
+    .await
+}
+
 /// Rename an entry in place. For a symlink only the link name changes; the
 /// target's path and bytes are untouched. The allow-list entry, recents, and
 /// pins migrate the link path, never the resolved target.
@@ -1298,12 +1365,13 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        asset_link_path, authorized_note_preview, authorized_note_summary,
+        asset_link_path, authorized_html_source, authorized_note_preview, authorized_note_summary,
         disk_fingerprint_for_target, empty_fingerprint, fingerprint_target_path,
-        migrate_document_path, move_entry_core, normalized_document_key, read_note_preview_file,
+        is_html_name, migrate_document_path, move_entry_core, normalized_document_key,
+        read_html_source_file, read_note_preview_file,
         read_note_summary_file, record_document_saved, remove_document_records, remove_link_entry,
         rename_entry, resolve_document_entry, summarize_note_prefix, trash_entry_core,
-        validate_entry_name, CopiedImagePayload, NOTE_PREVIEW_BYTE_CAP,
+        validate_entry_name, CopiedImagePayload, HTML_SOURCE_BYTE_CAP, NOTE_PREVIEW_BYTE_CAP,
     };
     use crate::allowed::AllowedPaths;
     use crate::error::AppError;
@@ -2069,5 +2137,95 @@ mod tests {
         };
         let value = serde_json::to_value(&without_seq).unwrap();
         assert!(value["clipboardSeq"].is_null());
+    }
+
+    #[test]
+    fn html_source_reads_normalizes_bom_and_newlines() {
+        let dir = temp_dir();
+        let file = dir.join("卡片.HTML");
+        fs::write(&file, "\u{feff}<!doctype html>\r\n<html><body>\rhi</body></html>").unwrap();
+        assert_eq!(
+            read_html_source_file(&file).unwrap(),
+            "<!doctype html>\n<html><body>\nhi</body></html>"
+        );
+        assert!(is_html_name(Path::new("a/b.htm")));
+        assert!(is_html_name(Path::new("a/b.HtM")));
+        assert!(!is_html_name(Path::new("a/b.md")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn html_source_rejects_wrong_extension_and_invalid_utf8() {
+        let dir = temp_dir();
+        let text = dir.join("notes.txt");
+        fs::write(&text, "<div>hi</div>").unwrap();
+        assert!(matches!(
+            read_html_source_file(&text),
+            Err(AppError::InvalidPath(_))
+        ));
+        let binary = dir.join("bad.html");
+        fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(matches!(
+            read_html_source_file(&binary),
+            Err(AppError::InvalidPath(_))
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn html_source_enforces_the_size_cap() {
+        let dir = temp_dir();
+        let exact = dir.join("exact.html");
+        fs::write(&exact, vec![b'a'; HTML_SOURCE_BYTE_CAP]).unwrap();
+        assert_eq!(read_html_source_file(&exact).unwrap().len(), HTML_SOURCE_BYTE_CAP);
+        let over = dir.join("over.html");
+        fs::write(&over, vec![b'a'; HTML_SOURCE_BYTE_CAP + 1]).unwrap();
+        assert!(matches!(
+            read_html_source_file(&over),
+            Err(AppError::HtmlSourceTooLarge(_))
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn html_source_requires_allow_list_authorization() {
+        let root = temp_dir();
+        let granted = root.join("granted");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let allowed_file = granted.join("page.html");
+        fs::write(&allowed_file, "<div>ok</div>").unwrap();
+        let hidden = outside.join("secret.html");
+        fs::write(&hidden, "<div>secret</div>").unwrap();
+        let note = granted.join("note.md");
+        fs::write(&note, "# note").unwrap();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&granted).unwrap();
+        assert_eq!(
+            authorized_html_source(&allowed, &allowed_file).unwrap(),
+            "<div>ok</div>"
+        );
+        assert!(matches!(
+            authorized_html_source(&allowed, &hidden),
+            Err(AppError::PathOutsideWorkspace(_))
+        ));
+        assert!(matches!(
+            authorized_html_source(&allowed, &note),
+            Err(AppError::InvalidPath(_))
+        ));
+
+        // A single-file grant must not authorize a sibling HTML file.
+        let sibling = granted.join("sibling.html");
+        fs::write(&sibling, "<div>sibling</div>").unwrap();
+        let mut single = AllowedPaths::default();
+        single.grant(&allowed_file).unwrap();
+        assert!(authorized_html_source(&single, &allowed_file).is_ok());
+        assert!(matches!(
+            authorized_html_source(&single, &sibling),
+            Err(AppError::PathOutsideWorkspace(_))
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

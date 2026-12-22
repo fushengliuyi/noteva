@@ -8,6 +8,8 @@ pub enum AppError {
     InvalidPath(String),
     #[error("Image asset too large: {0}")]
     AssetTooLarge(String),
+    #[error("HTML source too large (limit 512 KiB): {0}")]
+    HtmlSourceTooLarge(String),
     #[error("Unsupported binary file: {0}")]
     BinaryFile(String),
     #[error("External file conflict: disk hash changed since load")]
@@ -47,6 +49,7 @@ impl Serialize for AppError {
             AppError::PathOutsideWorkspace(_) => ("PATH_OUTSIDE_WORKSPACE", None),
             AppError::InvalidPath(_) => ("INVALID_PATH", None),
             AppError::AssetTooLarge(_) => ("ASSET_TOO_LARGE", None),
+            AppError::HtmlSourceTooLarge(_) => ("HTML_SOURCE_TOO_LARGE", None),
             AppError::BinaryFile(_) => ("BINARY_FILE", None),
             AppError::ExternalConflict { disk_sha256 } => {
                 ("EXTERNAL_CONFLICT", Some(disk_sha256.clone()))

@@ -5,6 +5,7 @@ import {
 } from "@tiptap/core";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import type { NodeView } from "@tiptap/pm/view";
+import { isHtmlBlockSource } from "../../core/htmlBlock";
 import {
   decodeHtmlSource,
   encodeHtmlSource,
@@ -13,6 +14,12 @@ import {
   sanitizeRawHtmlFragment,
   type RawHtmlKind,
 } from "../../core/htmlSafety";
+import {
+  createHtmlBlockController,
+  defaultHtmlBlockDeps,
+  type HtmlBlockController,
+  type HtmlBlockViewDeps,
+} from "./HtmlBlockView";
 
 function normalizeRawHtmlKind(raw: string | null): RawHtmlKind {
   if (raw === "renderable" || raw === "hidden" || raw === "comment") {
@@ -77,16 +84,13 @@ function paintRawHtml(
 }
 
 function createRawHtmlNodeView(
-  { node }: NodeViewRendererProps,
+  { node, editor, getPos }: NodeViewRendererProps,
   inline: boolean,
+  deps: HtmlBlockViewDeps = defaultHtmlBlockDeps,
 ): NodeView {
   let current: PMNode = node;
   const root = document.createElement(inline ? "span" : "div");
-  root.className = inline
-    ? "noteva-raw-html noteva-raw-html-inline"
-    : "noteva-raw-html noteva-raw-html-block";
-  root.setAttribute("data-type", inline ? "raw-html-inline" : "raw-html-block");
-  root.setAttribute("contenteditable", "false");
+  let htmlController: HtmlBlockController | null = null;
 
   const preventLinkNavigation = (event: Event) => {
     const target = event.target instanceof Element ? event.target : null;
@@ -95,18 +99,57 @@ function createRawHtmlNodeView(
   root.addEventListener("click", preventLinkNavigation);
   root.addEventListener("auxclick", preventLinkNavigation);
 
+  const paintRaw = () => {
+    root.className = inline
+      ? "noteva-raw-html noteva-raw-html-inline"
+      : "noteva-raw-html noteva-raw-html-block";
+    root.setAttribute(
+      "data-type",
+      inline ? "raw-html-inline" : "raw-html-block",
+    );
+    root.setAttribute("contenteditable", "false");
+    root.removeAttribute("data-html-block");
+    root.removeAttribute("data-html-view");
+    root.classList.remove(
+      "noteva-html-block",
+      "is-empty",
+      "is-link",
+      "is-card",
+      "is-preview",
+      "is-interactive",
+      "is-source",
+    );
+    const source = String(current.attrs.source ?? "");
+    const kind = normalizeRawHtmlKind(String(current.attrs.kind ?? "fallback"));
+    paintRawHtml(root, source, kind, inline);
+    root.classList.toggle("is-fallback", kind === "fallback");
+  };
+
   const paint = () => {
-    paintRawHtml(
-      root,
-      String(current.attrs.source ?? ""),
-      normalizeRawHtmlKind(String(current.attrs.kind ?? "fallback")),
-      inline,
-    );
-    root.classList.toggle(
-      "is-fallback",
-      normalizeRawHtmlKind(String(current.attrs.kind ?? "fallback")) ===
-        "fallback",
-    );
+    const source = String(current.attrs.source ?? "");
+    if (!inline && isHtmlBlockSource(source)) {
+      if (!htmlController) {
+        root.className =
+          "noteva-raw-html noteva-raw-html-block noteva-html-block";
+        root.setAttribute("data-type", "raw-html-block");
+        root.setAttribute("contenteditable", "false");
+        htmlController = createHtmlBlockController(
+          root,
+          editor,
+          getPos,
+          current,
+          deps,
+        );
+      } else {
+        htmlController.update(current);
+      }
+      return;
+    }
+    if (htmlController) {
+      htmlController.destroy();
+      htmlController = null;
+    }
+    paintRaw();
   };
 
   paint();
@@ -131,6 +174,8 @@ function createRawHtmlNodeView(
       return true;
     },
     destroy() {
+      htmlController?.destroy();
+      htmlController = null;
       root.removeEventListener("click", preventLinkNavigation);
       root.removeEventListener("auxclick", preventLinkNavigation);
     },

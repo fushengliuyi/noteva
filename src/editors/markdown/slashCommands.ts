@@ -249,6 +249,23 @@ export function createSlashCommands(
       icon: FileText,
       run: wrap(() => onRequestEmbed?.()),
     },
+    {
+      id: "html",
+      label: "HTML 块",
+      hint: "HTML",
+      keywords: "html embed web page block 网页 内嵌 html块",
+      icon: Code2,
+      run: wrap(() =>
+        editor
+          .chain()
+          .focus()
+          .insertContent({
+            type: "rawHtmlBlock",
+            attrs: { source: "", kind: "fallback" },
+          })
+          .run(),
+      ),
+    },
   ];
 }
 

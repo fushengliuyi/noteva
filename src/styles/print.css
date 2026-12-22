@@ -27,6 +27,7 @@
   .block-drop-indicator,
   .image-width-bar,
   .image-lightbox,
+  .html-block-bar,
   .tab-menu,
   .drop-overlay,
   .focus-exit-btn,
@@ -88,6 +89,24 @@
   }
 
   .noteva-note-embed-source {
+    display: inline !important;
+    white-space: pre-wrap !important;
+  }
+
+  /* HTML blocks print their original source, never the iframe/card chrome. */
+  .noteva-html-block {
+    display: block !important;
+    margin: 0 !important;
+    border: 0 !important;
+    background: none !important;
+    box-shadow: none !important;
+  }
+
+  .noteva-html-block > :not(.noteva-html-block-source) {
+    display: none !important;
+  }
+
+  .noteva-html-block-source {
     display: inline !important;
     white-space: pre-wrap !important;
   }

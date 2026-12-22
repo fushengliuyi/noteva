@@ -1,0 +1,200 @@
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  buildHtmlBlockInteractiveDocument,
+  buildHtmlBlockPreviewDocument,
+  formatHtmlBlockSize,
+  HTML_BLOCK_INTERACTIVE_CSP,
+  HTML_INTERACTIVE_VIEW_SUPPORTED,
+  htmlSourceLoadErrorMessage,
+  isHtmlBlockSource,
+  isHtmlDocumentSource,
+  isPlainTextHtmlSnippet,
+  markHtmlBlockSource,
+  resetHtmlBlockSession,
+} from "./htmlBlock";
+import { decodeHtmlSource, encodeHtmlSource } from "./htmlSafety";
+import { markdownToHtml, tiptapJsonToMarkdown } from "./markdownCodec";
+import { HTML_PREVIEW_CSP } from "./staticHtmlSafety";
+
+const FULL_DOCUMENT = [
+  "<!doctype html>",
+  '<html lang="zh">',
+  "<head><meta charset=\"utf-8\"><title>示例</title></head>",
+  "<body><h1>标题</h1><p>正文</p></body>",
+  "</html>",
+].join("\n");
+
+afterEach(() => {
+  resetHtmlBlockSession();
+});
+
+describe("htmlBlock recognition", () => {
+  it("recognises complete HTML documents only by doctype or html root", () => {
+    expect(isHtmlDocumentSource(FULL_DOCUMENT)).toBe(true);
+    expect(isHtmlDocumentSource('<html lang="en"><body>x</body></html>')).toBe(
+      true,
+    );
+    expect(isHtmlDocumentSource("  <!DOCTYPE html><html></html>")).toBe(true);
+    expect(isHtmlDocumentSource("<div>fragment</div>")).toBe(false);
+    expect(isHtmlDocumentSource("<details><summary>x</summary></details>")).toBe(
+      false,
+    );
+    expect(isHtmlDocumentSource("plain text <html>")).toBe(false);
+  });
+
+  it("keeps #33 fragments as raw HTML unless marked in this session", () => {
+    const fragment = "<details><summary>摘要</summary>内容</details>";
+    expect(isHtmlBlockSource(fragment)).toBe(false);
+    markHtmlBlockSource(fragment);
+    expect(isHtmlBlockSource(fragment)).toBe(true);
+    resetHtmlBlockSession();
+    expect(isHtmlBlockSource(fragment)).toBe(false);
+    expect(isHtmlBlockSource("")).toBe(true);
+  });
+
+  it("accepts balanced plain-text HTML and rejects incomplete or non-HTML", () => {
+    expect(isPlainTextHtmlSnippet("<div>你好</div>")).toBe(true);
+    expect(isPlainTextHtmlSnippet("<div><span>a</span></div>")).toBe(true);
+    expect(isPlainTextHtmlSnippet("<script>window.x = 1</script>")).toBe(true);
+    expect(isPlainTextHtmlSnippet(FULL_DOCUMENT)).toBe(true);
+    expect(isPlainTextHtmlSnippet("<div><br></div>")).toBe(true);
+
+    expect(isPlainTextHtmlSnippet("<div>未闭合")).toBe(false);
+    expect(isPlainTextHtmlSnippet('<div class="x"')).toBe(false);
+    expect(isPlainTextHtmlSnippet("<div><span>x</span>")).toBe(false);
+    expect(isPlainTextHtmlSnippet("<div>a</div><span>")).toBe(false);
+    expect(isPlainTextHtmlSnippet("<br>")).toBe(false);
+    expect(isPlainTextHtmlSnippet("<!-- 注释 -->")).toBe(false);
+    expect(isPlainTextHtmlSnippet("<https://example.com>")).toBe(false);
+    expect(isPlainTextHtmlSnippet("a < b > c")).toBe(false);
+    expect(isPlainTextHtmlSnippet("普通文本")).toBe(false);
+    expect(isPlainTextHtmlSnippet("![[周报]]")).toBe(false);
+    expect(isPlainTextHtmlSnippet("```html\n<div>x</div>\n```")).toBe(false);
+  });
+
+  it("formats source sizes from UTF-8 bytes", () => {
+    expect(formatHtmlBlockSize("<p>a</p>")).toBe("8 B");
+    expect(formatHtmlBlockSize("a".repeat(2048))).toBe("2.0 KB");
+  });
+
+  it("maps Rust HTML load errors to clear messages", () => {
+    expect(
+      htmlSourceLoadErrorMessage({ code: "HTML_SOURCE_TOO_LARGE" }),
+    ).toContain("512 KiB");
+    expect(
+      htmlSourceLoadErrorMessage({ code: "PATH_OUTSIDE_WORKSPACE" }),
+    ).toContain("未授权");
+    expect(htmlSourceLoadErrorMessage({ code: "INVALID_PATH" })).toContain(
+      ".html",
+    );
+    expect(htmlSourceLoadErrorMessage(new Error("boom"))).toContain("boom");
+  });
+});
+
+describe("htmlBlock Markdown round trip", () => {
+  it("captures a full HTML document as one raw block and round-trips verbatim", () => {
+    const html = markdownToHtml(FULL_DOCUMENT);
+    expect(html).toContain('data-type="raw-html-block"');
+    expect(html).toContain(`data-raw-html-source="${encodeHtmlSource(FULL_DOCUMENT)}"`);
+    const sourceMatch = /data-raw-html-source="([0-9a-f]+)"/i.exec(html);
+    expect(sourceMatch).not.toBeNull();
+    expect(decodeHtmlSource(sourceMatch![1])).toBe(FULL_DOCUMENT);
+
+    const serialized = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        { type: "rawHtmlBlock", attrs: { source: FULL_DOCUMENT, kind: "fallback" } },
+      ],
+    });
+    expect(serialized).toBe(`${FULL_DOCUMENT}\n`);
+  });
+
+  it("omits empty HTML blocks from Markdown so placeholders are never persisted", () => {
+    const md = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "前" }] },
+        { type: "rawHtmlBlock", attrs: { source: "", kind: "fallback" } },
+        { type: "paragraph", content: [{ type: "text", text: "后" }] },
+      ],
+    });
+    expect(md).toBe("前\n\n后\n");
+    expect(md).not.toContain("raw-html");
+  });
+
+  it("keeps ordinary Markdown without HTML blocks byte-identical", () => {
+    const md = "# 标题\n\n普通段落，含 **粗体** 与 `code`。\n\n- 列表\n";
+    const serialized = tiptapJsonToMarkdown({
+      type: "doc",
+      content: [
+        { type: "heading", attrs: { level: 1 }, content: [{ type: "text", text: "标题" }] },
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "普通段落，含 " },
+            { type: "text", text: "粗体", marks: [{ type: "bold" }] },
+            { type: "text", text: " 与 " },
+            { type: "text", text: "code", marks: [{ type: "code" }] },
+            { type: "text", text: "。" },
+          ],
+        },
+        {
+          type: "bulletList",
+          content: [
+            {
+              type: "listItem",
+              content: [
+                { type: "paragraph", content: [{ type: "text", text: "列表" }] },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(serialized).toBe(md);
+  });
+});
+
+describe("htmlBlock document builders", () => {
+  it("builds a static preview with the CSP meta as the first head child", () => {
+    const doc = buildHtmlBlockPreviewDocument(
+      '<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://evil"><style>@import url(https://evil/x.css); body{color:red}</style></head><body><script>window.x=1</script><div onclick="window.x=1">安全</div><img src="https://evil/x.png" alt="x"><iframe src="https://evil"></iframe></body></html>',
+    );
+    expect(doc).not.toBeNull();
+    const parsed = new DOMParser().parseFromString(doc!, "text/html");
+    const firstHead = parsed.head.firstElementChild;
+    expect(firstHead?.tagName).toBe("META");
+    expect(firstHead?.getAttribute("http-equiv")).toBe("Content-Security-Policy");
+    expect(firstHead?.getAttribute("content")).toBe(HTML_PREVIEW_CSP);
+    expect(doc).not.toContain("<script");
+    expect(doc).not.toContain("onclick");
+    expect(doc).not.toContain("evil");
+    expect(doc).not.toContain("<iframe");
+    expect(doc).toContain("安全");
+  });
+
+  it("returns null for empty or oversized preview source", () => {
+    expect(buildHtmlBlockPreviewDocument("")).toBeNull();
+    const huge = `<html><body>${"a".repeat(512 * 1024 + 1)}</body></html>`;
+    expect(buildHtmlBlockPreviewDocument(huge)).toBeNull();
+  });
+
+  it("builds a locked-down interactive document behind the disabled gate", () => {
+    expect(HTML_INTERACTIVE_VIEW_SUPPORTED).toBe(false);
+    const doc = buildHtmlBlockInteractiveDocument(
+      '<!doctype html><html><head><link rel="stylesheet" href="https://evil/a.css"><style>@import url(https://evil/x.css);</style></head><body><script>window.ok=1</script><img src="https://evil/x.png" alt="x"><form action="https://evil/post"><button>提交</button></form><a href="https://evil">链接</a></body></html>',
+    );
+    expect(doc).not.toBeNull();
+    const parsed = new DOMParser().parseFromString(doc!, "text/html");
+    const firstHead = parsed.head.firstElementChild;
+    expect(firstHead?.tagName).toBe("META");
+    expect(firstHead?.getAttribute("content")).toBe(HTML_BLOCK_INTERACTIVE_CSP);
+    expect(HTML_BLOCK_INTERACTIVE_CSP).toContain("default-src 'none'");
+    expect(HTML_BLOCK_INTERACTIVE_CSP).toContain("connect-src 'none'");
+    expect(HTML_BLOCK_INTERACTIVE_CSP).toContain("form-action 'none'");
+    expect(doc).toContain("<script>window.ok=1</script>");
+    expect(doc).not.toContain("https://evil");
+    expect(doc).not.toContain("action=");
+    expect(doc).toContain("提交");
+  });
+});
