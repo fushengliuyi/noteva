@@ -45,7 +45,7 @@ import {
   normalizeSortPrefs,
   normalizeTreePath,
   reconcileManualOrder,
-  resolveFolderSortMode,
+  resolveFolderSortOrigin,
   resolvePinnedEntries,
   sortTreeWithPrefs,
   type FolderSortOverride,
@@ -134,6 +134,21 @@ function findDirChildren(nodes: FileNode[], relDir: string): FileNode[] | null {
         const found = findDirChildren(node.children, relDir);
         if (found) return found;
       }
+    }
+  }
+  return null;
+}
+
+function findNodeByRelPath(nodes: FileNode[], relPath: string): FileNode | null {
+  for (const node of nodes) {
+    if (node.relPath === relPath) return node;
+    if (
+      node.isDir &&
+      node.children &&
+      relPath.startsWith(`${node.relPath}/`)
+    ) {
+      const found = findNodeByRelPath(node.children, relPath);
+      if (found) return found;
     }
   }
   return null;
@@ -241,6 +256,8 @@ function SidebarComponent({
   const [createValue, setCreateValue] = useState("");
   /** Relative path of the file/folder currently being dragged. */
   const [dragRelPath, setDragRelPath] = useState<string | null>(null);
+  /** Row kind of the dragged path; folders may only reorder at same-level gaps. */
+  const [dragKind, setDragKind] = useState<"dir" | "file" | null>(null);
   /** Relative path of the folder under the drag (" " for root); null = none. */
   const [dropDirRel, setDropDirRel] = useState<string | null>(null);
   /** Insertion line for manual reorder (upper/lower half of a row). */
@@ -302,17 +319,27 @@ function SidebarComponent({
     );
   }, [folder, tree, pinnedPaths, trimmedFilter]);
 
+  const dragSourceNode = dragRelPath
+    ? findNodeByRelPath(tree, dragRelPath)
+    : null;
+  const dragSourceIsDirectory =
+    dragKind === "dir" || dragSourceNode?.isDir === true;
+
   const clearDragState = () => {
     dragEndedAtRef.current = Date.now();
     setDragRelPath(null);
+    setDragKind(null);
     setDropDirRel(null);
     setDropGap(null);
   };
 
   const finishDropOn = (destRelDir: string) => {
     const source = dragRelPath;
+    const isDirectory =
+      dragKind === "dir" ||
+      (source ? findNodeByRelPath(tree, source)?.isDir === true : false);
     clearDragState();
-    if (!source) return;
+    if (!source || isDirectory) return;
     if (parentDirOf(source) === destRelDir) return;
     onMovePath(source, destRelDir);
   };
@@ -321,12 +348,11 @@ function SidebarComponent({
     const abs = absoluteOf(relDir);
     return {
       absolutePath: abs,
-      effective: resolveFolderSortMode(
+      ...resolveFolderSortOrigin(
         abs,
         normalizedPrefs.globalMode,
         normalizedPrefs.folderOverrides,
       ),
-      override: getFolderOverride(normalizedPrefs, abs),
     };
   };
 
@@ -381,9 +407,17 @@ function SidebarComponent({
     }
     if (mode === "manual") {
       // Manual at folder level means "follow global manual": clear the override.
+      // A folder inheriting an ancestor override cannot hand itself back to
+      // manual until that ancestor is changed first.
+      const origin = resolveFolderSortOrigin(
+        abs,
+        normalizedPrefs.globalMode,
+        normalizedPrefs.folderOverrides,
+      );
       if (
         normalizedPrefs.globalMode === "manual" &&
-        getFolderOverride(normalizedPrefs, abs) !== undefined
+        !origin.inherited &&
+        origin.ownOverride !== undefined
       ) {
         onSetFolderSortOverride(abs, null);
       }
@@ -466,8 +500,13 @@ function SidebarComponent({
     };
   }, [sortMenu]);
 
-  const startRowDrag = (e: React.DragEvent<HTMLDivElement>, relPath: string) => {
+  const startRowDrag = (
+    e: React.DragEvent<HTMLDivElement>,
+    relPath: string,
+    kind: "dir" | "file",
+  ) => {
     setDragRelPath(relPath);
+    setDragKind(kind);
     setDropDirRel(null);
     setDropGap(null);
     e.dataTransfer.effectAllowed = "move";
@@ -641,8 +680,11 @@ function SidebarComponent({
       if (node.isDir) {
         const isCollapsed = !expandedDirs[node.relPath] && !trimmedFilter;
         const sortInfo = folderSortInfo(node.relPath);
-        const sortLabel = SORT_MODE_SHORT_LABEL[sortInfo.effective];
-        const sortAria = `排序：${sortLabel}${sortInfo.override ? "（独立）" : "（跟随全局）"}`;
+        const sortAria = sortInfo.ownOverride
+          ? `排序：${SORT_MODE_SHORT_LABEL[sortInfo.effective]}（独立）`
+          : sortInfo.inherited
+            ? `排序：${SORT_MODE_SHORT_LABEL[sortInfo.inherited.mode]}（跟随上级 ${baseNameOf(sortInfo.inherited.fromPath)}）`
+            : `排序：${SORT_MODE_SHORT_LABEL[sortInfo.effective]}（跟随全局）`;
         const gapClass =
           dropGap?.relPath === node.relPath ? ` drop-${dropGap.position}` : "";
         const menuAnchor =
@@ -661,12 +703,30 @@ function SidebarComponent({
               draggable={!isRenaming}
               onDragStart={(e) => {
                 if (isRenaming) return;
-                startRowDrag(e, node.relPath);
+                startRowDrag(e, node.relPath, "dir");
               }}
               onDragEnd={clearDragState}
               onDragOver={(e) => {
                 if (!dragRelPath) return;
                 const position = gapPositionFor(e, node);
+                if (dragSourceIsDirectory) {
+                  if (!position || dragRelPath === node.relPath) {
+                    setDropGap((prev) => (prev ? null : prev));
+                    if (dropDirRel === node.relPath) setDropDirRel(null);
+                    return;
+                  }
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dropDirRel !== null) setDropDirRel(null);
+                  setDropGap((prev) =>
+                    prev?.relPath === node.relPath &&
+                    prev.position === position
+                      ? prev
+                      : { relPath: node.relPath, position },
+                  );
+                  return;
+                }
                 if (position) {
                   if (dragRelPath === node.relPath) return;
                   e.preventDefault();
@@ -700,9 +760,16 @@ function SidebarComponent({
               }}
               onDrop={(e) => {
                 if (!dragRelPath) return;
+                const position = gapPositionFor(e, node);
+                if (dragSourceIsDirectory && !position) {
+                  // Folder sources never move into a folder body: no
+                  // preventDefault, highlight or move; finishDropOn clears the
+                  // drag and returns without invoking onMovePath.
+                  finishDropOn(node.relPath);
+                  return;
+                }
                 e.preventDefault();
                 e.stopPropagation();
-                const position = gapPositionFor(e, node);
                 if (position) {
                   handleGapDrop(node, position, dragRelPath);
                 } else {
@@ -747,7 +814,7 @@ function SidebarComponent({
                     <button
                       type="button"
                       className={`folder-sort-action${
-                        sortInfo.override ? " is-override" : ""
+                        sortInfo.ownOverride ? " is-override" : ""
                       }`}
                       title={`${sortAria}；点击设置文件夹排序`}
                       aria-label={sortAria}
@@ -775,7 +842,7 @@ function SidebarComponent({
                       }}
                     >
                       <SortModeIcon mode={sortInfo.effective} size={12} />
-                      {sortInfo.override && (
+                      {sortInfo.ownOverride && (
                         <span className="folder-sort-override-dot" aria-hidden="true" />
                       )}
                     </button>
@@ -852,7 +919,7 @@ function SidebarComponent({
           draggable={!isRenaming}
           onDragStart={(e) => {
             if (isRenaming) return;
-            startRowDrag(e, node.relPath);
+            startRowDrag(e, node.relPath, "file");
           }}
           onDragEnd={clearDragState}
           onDragOver={(e) => {
@@ -1107,13 +1174,15 @@ function SidebarComponent({
           ) : (
             <>
               {creating?.parent === "" && renderCreateRow(0)}
-              {dragRelPath && parentDirOf(dragRelPath) !== "" && (
+              {dragRelPath &&
+                !dragSourceIsDirectory &&
+                parentDirOf(dragRelPath) !== "" && (
                 <div
                   className={`tree-root-drop${
                     dropDirRel === "" ? " drag-over" : ""
                   }`}
                   onDragOver={(e) => {
-                    if (!dragRelPath) return;
+                    if (!dragRelPath || dragSourceIsDirectory) return;
                     e.preventDefault();
                     e.dataTransfer.dropEffect = "move";
                     setDropGap((prev) => (prev ? null : prev));
@@ -1125,7 +1194,7 @@ function SidebarComponent({
                     }
                   }}
                   onDrop={(e) => {
-                    if (!dragRelPath) return;
+                    if (!dragRelPath || dragSourceIsDirectory) return;
                     e.preventDefault();
                     finishDropOn("");
                   }}
@@ -1307,7 +1376,17 @@ function SidebarComponent({
               : (() => {
                   const relPath = sortMenu.relPath ?? "";
                   const info = folderSortInfo(relPath);
-                  const manualDisabled = globalSortMode !== "manual";
+                  const inherited = info.inherited;
+                  const ancestorName = inherited
+                    ? baseNameOf(inherited.fromPath)
+                    : "";
+                  const manualDisabled =
+                    globalSortMode !== "manual" || inherited !== null;
+                  const manualHint = manualDisabled
+                    ? inherited
+                      ? `上级文件夹正在使用${SORT_MODE_LABEL[inherited.mode]}（来自 ${ancestorName}），请先在上级文件夹改为跟随全局或手动排序`
+                      : "全局排序不是手动排序，请先将全局切换为手动排序"
+                    : undefined;
                   const items: {
                     key: string;
                     mode: SidebarSortMode | null;
@@ -1319,20 +1398,22 @@ function SidebarComponent({
                     {
                       key: "follow",
                       mode: null,
-                      label: `跟随全局（全局：${SORT_MODE_LABEL[globalSortMode]}）`,
-                      checked: info.override === undefined,
+                      label: inherited
+                        ? `跟随上级：${SORT_MODE_LABEL[inherited.mode]}（来自 ${ancestorName}）`
+                        : `跟随全局（全局：${SORT_MODE_LABEL[globalSortMode]}）`,
+                      checked: info.ownOverride === undefined,
                     },
                     {
                       key: "name",
                       mode: "name",
                       label: SORT_MODE_LABEL.name,
-                      checked: info.override === "name",
+                      checked: info.ownOverride === "name",
                     },
                     {
                       key: "modified",
                       mode: "modified",
                       label: SORT_MODE_LABEL.modified,
-                      checked: info.override === "modified",
+                      checked: info.ownOverride === "modified",
                     },
                     {
                       key: "manual",
@@ -1340,9 +1421,7 @@ function SidebarComponent({
                       label: SORT_MODE_LABEL.manual,
                       checked: false,
                       disabled: manualDisabled,
-                      hint: manualDisabled
-                        ? "全局排序不是手动排序，请先将全局切换为手动排序"
-                        : undefined,
+                      hint: manualHint,
                     },
                   ];
                   return items.map((item) => (

@@ -586,6 +586,235 @@ describe("Sidebar sorting (#74)", () => {
     fireDragEvent(row("z.md"), "dragend", { dataTransfer: dt2 });
   });
 
+  it("folder drag sources only reorder at gaps and never move into folder bodies or the root", () => {
+    render({ initialPrefs: { ...defaultSidebarSortPrefs(), globalMode: "manual" } });
+    const docsRow = row("docs");
+    const otherRow = row("other");
+    mockRect(docsRow, 100, 20);
+    mockRect(otherRow, 200, 20);
+
+    // Middle 50% of another folder row: no preventDefault, highlight, drop or toast.
+    const dt = makeDataTransfer();
+    fireDragEvent(otherRow, "dragstart", { dataTransfer: dt });
+    const overOther = fireDragEvent(docsRow, "dragover", {
+      clientY: 110,
+      dataTransfer: dt,
+    });
+    expect(overOther.defaultPrevented).toBe(false);
+    expect(docsRow.classList.contains("drag-over")).toBe(false);
+    fireDragEvent(otherRow, "dragend", { dataTransfer: dt });
+
+    const dtSelf = makeDataTransfer();
+    fireDragEvent(otherRow, "dragstart", { dataTransfer: dtSelf });
+    const overSelf = fireDragEvent(otherRow, "dragover", {
+      clientY: 210,
+      dataTransfer: dtSelf,
+    });
+    expect(overSelf.defaultPrevented).toBe(false);
+    expect(otherRow.classList.contains("drag-over")).toBe(false);
+    fireDragEvent(otherRow, "dragend", { dataTransfer: dtSelf });
+
+    const dtDrop = makeDataTransfer();
+    fireDragEvent(otherRow, "dragstart", { dataTransfer: dtDrop });
+    fireDragEvent(docsRow, "dragover", { clientY: 110, dataTransfer: dtDrop });
+    const dropEvent = fireDragEvent(docsRow, "drop", {
+      clientY: 110,
+      dataTransfer: dtDrop,
+    });
+    expect(dropEvent.defaultPrevented).toBe(false);
+    expect(calls.move).not.toHaveBeenCalled();
+    expect(calls.setManual).not.toHaveBeenCalled();
+    expect(getToastsSnapshot()).toHaveLength(0);
+  });
+
+  it("hides the root drop zone for nested folder drags but keeps it for nested files", () => {
+    const tree: FileNode[] = [
+      node("docs", "docs", true, 500, [
+        node("sub", "docs/sub", true, 400, [
+          node("note.md", "docs/sub/note.md", false, 10),
+        ]),
+      ]),
+      node("a.md", "a.md", false, 300),
+    ];
+    render({
+      tree,
+      initialPrefs: { ...defaultSidebarSortPrefs(), globalMode: "manual" },
+    });
+    act(() => row("docs").querySelector<HTMLButtonElement>(".tree-row.dir")!.click());
+    act(() => row("docs/sub").querySelector<HTMLButtonElement>(".tree-row.dir")!.click());
+
+    const folderDt = makeDataTransfer();
+    fireDragEvent(row("docs/sub"), "dragstart", { dataTransfer: folderDt });
+    expect(container.querySelector(".tree-root-drop")).toBeNull();
+    fireDragEvent(row("docs/sub"), "dragend", { dataTransfer: folderDt });
+    expect(calls.move).not.toHaveBeenCalled();
+
+    const fileDt = makeDataTransfer();
+    fireDragEvent(row("docs/sub/note.md"), "dragstart", { dataTransfer: fileDt });
+    const rootDrop = container.querySelector<HTMLDivElement>(".tree-root-drop");
+    expect(rootDrop).not.toBeNull();
+    fireDragEvent(rootDrop!, "dragover", { dataTransfer: fileDt });
+    expect(rootDrop!.classList.contains("drag-over")).toBe(true);
+    fireDragEvent(rootDrop!, "drop", { dataTransfer: fileDt });
+    expect(calls.move).toHaveBeenLastCalledWith("docs/sub/note.md", "");
+  });
+
+  it("inherited folder overrides drive menu state, aria and a disabled manual option with hint", () => {
+    const tree: FileNode[] = [
+      node("docs", "docs", true, 500, [
+        node("sub", "docs/sub", true, 300, [
+          node("inner.md", "docs/sub/inner.md", false, 10),
+          node("other.md", "docs/sub/other.md", false, 20),
+        ]),
+      ]),
+      node("other", "other", true, 400, []),
+    ];
+    const prefs: SidebarSortPrefs = {
+      globalMode: "manual",
+      manualOrders: {},
+      folderOverrides: {
+        [normalizeTreePath("F:/Notes/docs")]: "modified",
+      },
+    };
+    render({ tree, initialPrefs: prefs });
+    act(() => row("docs").querySelector<HTMLButtonElement>(".tree-row.dir")!.click());
+
+    const docsSort = row("docs").querySelector<HTMLButtonElement>(
+      "button.folder-sort-action",
+    )!;
+    expect(docsSort.getAttribute("aria-label")).toBe("排序：最近修改（独立）");
+    expect(docsSort.classList.contains("is-override")).toBe(true);
+
+    const subSort = row("docs/sub").querySelector<HTMLButtonElement>(
+      "button.folder-sort-action",
+    )!;
+    expect(subSort.getAttribute("aria-label")).toBe(
+      "排序：最近修改（跟随上级 docs）",
+    );
+    expect(subSort.getAttribute("aria-label")).not.toContain("跟随全局");
+    expect(subSort.classList.contains("is-override")).toBe(false);
+    expect(subSort.querySelector(".folder-sort-override-dot")).toBeNull();
+
+    act(() => subSort.click());
+    const buttons = menuButtons();
+    expect(buttons).toHaveLength(4);
+    expect(buttons[0].textContent).toBe("跟随上级：最近修改（来自 docs）");
+    expect(buttons.map((b) => b.getAttribute("aria-checked"))).toEqual([
+      "true",
+      "false",
+      "false",
+      "false",
+    ]);
+    expect(buttons[0].getAttribute("aria-checked")).toBe("true");
+    expect(buttons[3].disabled).toBe(true);
+    expect(buttons[3].getAttribute("title")).toContain(
+      "上级文件夹正在使用最近修改（来自 docs），请先在上级文件夹改为跟随全局或手动排序",
+    );
+    const before = latestPrefs();
+    act(() => buttons[3].click());
+    expect(calls.setFolder).not.toHaveBeenCalled();
+    expect(latestPrefs()).toEqual(before);
+  });
+
+  it("clearing an own override under an ancestor returns to inheritance, and global manual without an ancestor allows manual restore", () => {
+    const tree: FileNode[] = [
+      node("docs", "docs", true, 500, [
+        node("sub", "docs/sub", true, 300, [
+          node("inner.md", "docs/sub/inner.md", false, 10),
+          node("other.md", "docs/sub/other.md", false, 20),
+        ]),
+      ]),
+      node("plain", "plain", true, 400, []),
+    ];
+    const prefs: SidebarSortPrefs = {
+      globalMode: "manual",
+      manualOrders: {
+        [normalizeTreePath("F:/Notes/plain")]: [],
+      },
+      folderOverrides: {
+        [normalizeTreePath("F:/Notes/docs")]: "modified",
+        [normalizeTreePath("F:/Notes/docs/sub")]: "name",
+        [normalizeTreePath("F:/Notes/plain")]: "name",
+      },
+    };
+    render({ tree, initialPrefs: prefs });
+    act(() => row("docs").querySelector<HTMLButtonElement>(".tree-row.dir")!.click());
+
+    const subSort = row("docs/sub").querySelector<HTMLButtonElement>(
+      "button.folder-sort-action",
+    )!;
+    expect(subSort.getAttribute("aria-label")).toBe("排序：名称（独立）");
+    act(() => subSort.click());
+    let buttons = menuButtons();
+    expect(buttons[0].textContent).toBe("跟随上级：最近修改（来自 docs）");
+    expect(buttons.map((b) => b.getAttribute("aria-checked"))).toEqual([
+      "false",
+      "true",
+      "false",
+      "false",
+    ]);
+    expect(buttons[3].disabled).toBe(true);
+    expect(buttons[3].getAttribute("title")).toContain(
+      "上级文件夹正在使用最近修改（来自 docs）",
+    );
+    act(() => buttons[0].click());
+    expect(calls.setFolder).toHaveBeenLastCalledWith("F:/Notes/docs/sub", null);
+    expect(latestPrefs().folderOverrides).toEqual({
+      [normalizeTreePath("F:/Notes/docs")]: "modified",
+      [normalizeTreePath("F:/Notes/plain")]: "name",
+    });
+    const inheritedSort = row("docs/sub").querySelector<HTMLButtonElement>(
+      "button.folder-sort-action",
+    )!;
+    expect(inheritedSort.getAttribute("aria-label")).toBe(
+      "排序：最近修改（跟随上级 docs）",
+    );
+    expect(inheritedSort.getAttribute("aria-label")).not.toContain("跟随全局");
+    act(() => inheritedSort.click());
+    buttons = menuButtons();
+    expect(buttons[0].textContent).toBe("跟随上级：最近修改（来自 docs）");
+    expect(buttons[0].getAttribute("aria-checked")).toBe("true");
+    expect(buttons[1].getAttribute("aria-checked")).toBe("false");
+    expect(buttons[2].getAttribute("aria-checked")).toBe("false");
+    expect(buttons[3].disabled).toBe(true);
+    act(() => buttons[0].click());
+    expect(calls.setFolder).toHaveBeenCalledTimes(1);
+
+    // `plain` has an own override but no ancestor: global manual enables the
+    // manual action, which clears the override and restores its manual order.
+    const plainSort = row("plain").querySelector<HTMLButtonElement>(
+      "button.folder-sort-action",
+    )!;
+    expect(plainSort.getAttribute("aria-label")).toBe("排序：名称（独立）");
+    act(() => plainSort.click());
+    buttons = menuButtons();
+    expect(buttons[0].textContent).toBe("跟随全局（全局：手动排序）");
+    expect(buttons.map((b) => b.getAttribute("aria-checked"))).toEqual([
+      "false",
+      "true",
+      "false",
+      "false",
+    ]);
+    expect(buttons[3].disabled).toBe(false);
+    expect(buttons[3].getAttribute("title")).toBeNull();
+    act(() => buttons[3].click());
+    expect(calls.setFolder).toHaveBeenLastCalledWith("F:/Notes/plain", null);
+    expect(latestPrefs().folderOverrides).toEqual({
+      [normalizeTreePath("F:/Notes/docs")]: "modified",
+    });
+    expect(latestPrefs().manualOrders[normalizeTreePath("F:/Notes/plain")]).toEqual([]);
+    const restoredSort = row("plain").querySelector<HTMLButtonElement>(
+      "button.folder-sort-action",
+    )!;
+    expect(restoredSort.getAttribute("aria-label")).toBe("排序：手动（跟随全局）");
+    act(() => restoredSort.click());
+    buttons = menuButtons();
+    expect(buttons[0].getAttribute("aria-checked")).toBe("true");
+    expect(buttons[3].disabled).toBe(false);
+    act(() => buttons[3].click());
+    expect(calls.setFolder).toHaveBeenCalledTimes(2);
+  });
+
   it("reveals the active file's ancestors without disturbing pinned order", () => {
     render({
       activePath: "F:/Notes/docs/inner-z.md",

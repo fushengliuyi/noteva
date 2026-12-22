@@ -12,6 +12,7 @@ import {
   removeSortStateUnder,
   renameSortStateUnder,
   resolveFolderSortMode,
+  resolveFolderSortOrigin,
   resolvePinnedEntries,
   sortFileTree,
   sortTreeWithPrefs,
@@ -366,6 +367,71 @@ describe("sort state cleanup and migration", () => {
       "docs",
       "b.md",
     ]);
+  });
+});
+
+describe("resolveFolderSortOrigin", () => {
+  it("distinguishes own overrides, inherited overrides and the global fallback", () => {
+    const overrides = {
+      [normalizeTreePath("F:/Notes/docs")]: "modified" as const,
+      [normalizeTreePath("F:/Notes/docs/sub")]: "name" as const,
+    };
+    expect(resolveFolderSortOrigin("F:/Notes/docs", "name", overrides)).toEqual({
+      effective: "modified",
+      ownOverride: "modified",
+      inherited: null,
+    });
+    expect(
+      resolveFolderSortOrigin("F:/Notes/docs/sub/deep", "manual", overrides),
+    ).toEqual({
+      effective: "name",
+      ownOverride: undefined,
+      inherited: { mode: "name", fromPath: "f:/notes/docs/sub" },
+    });
+    expect(
+      resolveFolderSortOrigin("F:/Notes/docs/sub", "name", overrides),
+    ).toEqual({
+      effective: "name",
+      ownOverride: "name",
+      inherited: { mode: "modified", fromPath: "f:/notes/docs" },
+    });
+    expect(resolveFolderSortOrigin("F:/Notes/other", "manual", overrides)).toEqual({
+      effective: "manual",
+      ownOverride: undefined,
+      inherited: null,
+    });
+  });
+
+  it("normalizes ancestor prefixes across case, separators, root and lookalike siblings", () => {
+    const overrides = {
+      "C:\\Notes\\Docs\\": "modified" as const,
+      "/Root/": "name" as const,
+      "/": "modified" as const,
+    };
+    expect(
+      resolveFolderSortOrigin("c:/notes/docs/sub/", "manual", overrides),
+    ).toMatchObject({
+      effective: "modified",
+      inherited: { mode: "modified", fromPath: "c:/notes/docs" },
+    });
+    expect(
+      resolveFolderSortOrigin("C:/NOTES/DOCS2", "manual", overrides),
+    ).toEqual({ effective: "manual", ownOverride: undefined, inherited: null });
+    expect(resolveFolderSortOrigin("/root/child", "manual", overrides)).toMatchObject({
+      effective: "name",
+      inherited: { mode: "name", fromPath: "/root" },
+    });
+    expect(resolveFolderSortOrigin("/Root", "manual", overrides)).toEqual({
+      effective: "name",
+      ownOverride: "name",
+      inherited: null,
+    });
+    expect(resolveFolderSortOrigin("C:/", "name", overrides).effective).toBe("name");
+    expect(resolveFolderSortOrigin("C:/Notes", "manual", overrides)).toEqual({
+      effective: "manual",
+      ownOverride: undefined,
+      inherited: null,
+    });
   });
 });
 

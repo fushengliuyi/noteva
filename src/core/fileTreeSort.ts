@@ -171,6 +171,51 @@ export function getManualOrder(
   return normalizeSortPrefs(prefs).manualOrders[key] ?? [];
 }
 
+export interface FolderSortOrigin {
+  /** Effective sort mode shown in the UI and applied to children. */
+  effective: SidebarSortMode;
+  /** Override stored directly on this folder, if any. */
+  ownOverride: FolderSortOverride | undefined;
+  /** Nearest strict ancestor override, if any. */
+  inherited: { mode: FolderSortOverride; fromPath: string } | null;
+}
+
+/**
+ * Resolve where a folder's effective sort mode comes from: its own override,
+ * the nearest strict ancestor override, or the global mode. Paths are compared
+ * with the shared normalized path key so case, separators, trailing slashes,
+ * root folders and lookalike siblings (`docs` vs `docs2`) never collide.
+ */
+export function resolveFolderSortOrigin(
+  folderPath: string,
+  globalMode: SidebarSortMode,
+  folderOverrides: Record<string, FolderSortOverride>,
+): FolderSortOrigin {
+  const normalized = normalizeSortPrefs({
+    globalMode,
+    folderOverrides,
+  });
+  const key = normalizeTreePath(folderPath);
+  const ownOverride = normalized.folderOverrides[key];
+  let inherited: FolderSortOrigin["inherited"] = null;
+  let ancestor = key ? parentKeyOf(key) : "";
+  while (ancestor) {
+    const mode = normalized.folderOverrides[ancestor];
+    if (mode) {
+      inherited = { mode, fromPath: ancestor };
+      break;
+    }
+    const parent = parentKeyOf(ancestor);
+    if (parent === ancestor) break;
+    ancestor = parent;
+  }
+  return {
+    effective: ownOverride ?? inherited?.mode ?? normalized.globalMode,
+    ownOverride,
+    inherited,
+  };
+}
+
 /**
  * Effective sort mode of a directory: nearest ancestor override (including the
  * directory itself) wins, otherwise the global mode. A directory's own manual
@@ -181,20 +226,7 @@ export function resolveFolderSortMode(
   globalMode: SidebarSortMode,
   folderOverrides: Record<string, FolderSortOverride>,
 ): SidebarSortMode {
-  const normalized = normalizeSortPrefs({
-    globalMode,
-    folderOverrides,
-  });
-  let key = normalizeTreePath(folderPath);
-  for (;;) {
-    const override = normalized.folderOverrides[key];
-    if (override) return override;
-    if (!key) break;
-    const parent = parentKeyOf(key);
-    if (parent === key) break;
-    key = parent;
-  }
-  return normalized.globalMode;
+  return resolveFolderSortOrigin(folderPath, globalMode, folderOverrides).effective;
 }
 
 /** Sort the whole tree using per-directory effective modes and manual orders. */

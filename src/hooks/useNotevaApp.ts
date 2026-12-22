@@ -55,12 +55,14 @@ import {
 import { joinFolderPath, parentDirOf, resolveDocumentLink } from "../core/paths";
 import {
   defaultSidebarSortPrefs,
-  normalizeSortPrefs,
-  normalizeTreePath,
   type FolderSortOverride,
   type SidebarSortMode,
   type SidebarSortPrefs,
 } from "../core/fileTreeSort";
+import {
+  SidebarSortPrefsStore,
+  type SidebarSortPrefsIo,
+} from "../core/sidebarSortPrefsStore";
 import {
   completeMarkdownExport,
   markdownExportErrorText,
@@ -703,87 +705,53 @@ export function useNotevaApp() {
   }, []);
 
   const applySidebarSortPrefs = useCallback((next: SidebarSortPrefs) => {
-    const normalized = normalizeSortPrefs(next);
-    sidebarSortPrefsRef.current = normalized;
-    setSidebarSortPrefs(normalized);
-    return normalized;
+    sidebarSortPrefsRef.current = next;
+    setSidebarSortPrefs(next);
   }, []);
 
-  const refreshSidebarSortPrefs = useCallback(async () => {
-    try {
-      const prefs = await ipc.getSidebarSortPrefs();
-      applySidebarSortPrefs(prefs);
-    } catch {
-      // Sort prefs are an AppData convenience; keep the last known state.
-    }
-  }, [applySidebarSortPrefs]);
+  // One serialized store owns optimistic writes, readback ordering, rollback
+  // and the confirmed persisted baseline for all sort preference mutations.
+  const sortPrefsStoreRef = useRef<SidebarSortPrefsStore | null>(null);
+  if (!sortPrefsStoreRef.current) {
+    const sortPrefsIo: SidebarSortPrefsIo = {
+      getPrefs: () => ipc.getSidebarSortPrefs(),
+      setGlobalMode: (mode) => ipc.setSidebarSortMode(mode),
+      setFolderOverride: (folderPath, mode) =>
+        ipc.setFolderSortOverride(folderPath, mode),
+      setManualOrder: (parentPath, names) =>
+        ipc.setManualSortOrder(parentPath, names),
+    };
+    sortPrefsStoreRef.current = new SidebarSortPrefsStore({
+      initialPrefs: sidebarSortPrefsRef.current,
+      io: sortPrefsIo,
+      onChange: applySidebarSortPrefs,
+      onError: showToast,
+    });
+  }
 
-  /** Optimistic persist with rollback + toast when state.db rejects the write. */
-  const persistSidebarSortPrefs = useCallback(
-    async (
-      next: SidebarSortPrefs,
-      persist: () => Promise<void>,
-      failurePrefix: string,
-    ) => {
-      const previous = sidebarSortPrefsRef.current;
-      applySidebarSortPrefs(next);
-      try {
-        await persist();
-        try {
-          applySidebarSortPrefs(await ipc.getSidebarSortPrefs());
-        } catch {
-          // The write succeeded; keep the optimistic state if re-reading fails.
-        }
-      } catch (err) {
-        applySidebarSortPrefs(previous);
-        showToast(`${failurePrefix}：${(err as Error)?.message ?? err}`);
-      }
-    },
-    [applySidebarSortPrefs, showToast],
-  );
+  const refreshSidebarSortPrefs = useCallback(async () => {
+    await sortPrefsStoreRef.current?.refresh();
+  }, []);
 
   const handleSetGlobalSortMode = useCallback(
     async (mode: SidebarSortMode) => {
-      const current = normalizeSortPrefs(sidebarSortPrefsRef.current);
-      await persistSidebarSortPrefs(
-        { ...current, globalMode: mode },
-        () => ipc.setSidebarSortMode(mode),
-        "保存侧栏排序失败",
-      );
+      await sortPrefsStoreRef.current?.setGlobalSortMode(mode);
     },
-    [persistSidebarSortPrefs],
+    [],
   );
 
   const handleSetFolderSortOverride = useCallback(
     async (folderPath: string, mode: FolderSortOverride | null) => {
-      const current = normalizeSortPrefs(sidebarSortPrefsRef.current);
-      const key = normalizeTreePath(folderPath);
-      const folderOverrides = { ...current.folderOverrides };
-      if (mode === null) delete folderOverrides[key];
-      else folderOverrides[key] = mode;
-      await persistSidebarSortPrefs(
-        { ...current, folderOverrides },
-        () => ipc.setFolderSortOverride(folderPath, mode),
-        "保存文件夹排序失败",
-      );
+      await sortPrefsStoreRef.current?.setFolderSortOverride(folderPath, mode);
     },
-    [persistSidebarSortPrefs],
+    [],
   );
 
   const handleSetManualSortOrder = useCallback(
     async (parentPath: string, names: string[]) => {
-      const current = normalizeSortPrefs(sidebarSortPrefsRef.current);
-      const key = normalizeTreePath(parentPath);
-      const manualOrders = { ...current.manualOrders };
-      if (names.length === 0) delete manualOrders[key];
-      else manualOrders[key] = [...names];
-      await persistSidebarSortPrefs(
-        { ...current, manualOrders },
-        () => ipc.setManualSortOrder(parentPath, names),
-        "保存手动排序失败",
-      );
+      await sortPrefsStoreRef.current?.setManualSortOrder(parentPath, names);
     },
-    [persistSidebarSortPrefs],
+    [],
   );
 
   const handleTogglePinned = useCallback(
@@ -1530,7 +1498,7 @@ export function useNotevaApp() {
       setRecentFiles(recent);
       setCrashDrafts(drafts);
       setPinnedPaths(pins);
-      applySidebarSortPrefs(sortPrefs);
+      sortPrefsStoreRef.current?.initialize(sortPrefs);
 
       const restored = savedSession
         ? await restoreSession(savedSession, () => active)
