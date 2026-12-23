@@ -537,7 +537,11 @@ export function useBlockSelection({
           : target instanceof Node
             ? target.parentElement
             : null;
-      if (element?.closest(".block-menu, .block-handle, .fold-anchor")) {
+      if (
+        element?.closest(
+          ".block-menu, .block-handle, .fold-anchor, .table-controls-layer, .table-drag-indicator",
+        )
+      ) {
         // Keep the range alive across the focus shift that follows a click on
         // the portal handle/menu (onBlur may report a null relatedTarget).
         portalPointerDownRef.current = true;
@@ -1207,7 +1211,7 @@ export function useBlockSelection({
     if (!element) return false;
     if (
       element.closest(
-        ".noteva-prose, .frontmatter-card, button, a, input, textarea, select, .block-handle, .fold-anchor, .block-menu, .block-drop-indicator, .block-selection-layer, .floating-toolbar, .slash-menu, .wiki-menu, .find-replace-bar, .editor-find-bar, .table-context-bar, .image-width-bar, .html-block-bar",
+        ".noteva-prose, .frontmatter-card, button, a, input, textarea, select, .block-handle, .fold-anchor, .block-menu, .block-drop-indicator, .block-selection-layer, .floating-toolbar, .slash-menu, .wiki-menu, .find-replace-bar, .editor-find-bar, .table-context-bar, .image-width-bar, .html-block-bar, .table-controls-layer, .table-drag-indicator",
       )
     ) {
       return false;

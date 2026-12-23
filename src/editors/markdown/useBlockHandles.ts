@@ -40,6 +40,8 @@ interface UseBlockHandlesOptions {
   blockDropLine: BlockDropLine | null;
   setBlockDropLine: Dispatch<SetStateAction<BlockDropLine | null>>;
   blockSelection: BlockSelectionApi;
+  /** Table drag handles/plus own the pointer; keep the block handle out of the way. */
+  suppressBlockHandle?: boolean;
 }
 
 export function useBlockHandles({
@@ -57,9 +59,11 @@ export function useBlockHandles({
   blockDropLine,
   setBlockDropLine,
   blockSelection,
+  suppressBlockHandle = false,
 }: UseBlockHandlesOptions) {
   /** Range of the block being dragged by its handle (before-coordinates). */
   const blockDragRef = useRef<{ from: number; to: number } | null>(null);
+  const lastPointRef = useRef<{ x: number; y: number } | null>(null);
 
   const topLevelBlocks = () => domTopLevelBlocks(editorRef.current);
 
@@ -91,7 +95,7 @@ export function useBlockHandles({
     return null;
   };
 
-  const handleBlockMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+  const evaluateBlockHandleAt = (clientX: number, clientY: number) => {
     if (!visible || immersiveFocus || blockMenu) return;
     const instance = editorRef.current;
     if (!instance) return;
@@ -106,8 +110,8 @@ export function useBlockHandles({
       return;
     }
     const block =
-      blockAtPoint(e.clientX, e.clientY) ??
-      blockFromBridge(e.clientX, e.clientY);
+      blockAtPoint(clientX, clientY) ??
+      blockFromBridge(clientX, clientY);
     if (!block) {
       setBlockHandle((prev) => (prev ? null : prev));
       return;
@@ -141,6 +145,27 @@ export function useBlockHandles({
     );
   };
 
+  const handleBlockMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    lastPointRef.current = { x: e.clientX, y: e.clientY };
+    if (suppressBlockHandle) {
+      setBlockHandle((prev) => (prev ? null : prev));
+      return;
+    }
+    evaluateBlockHandleAt(e.clientX, e.clientY);
+  };
+
+  // Table handles/plus take priority in the gutter; hide the block handle as
+  // soon as they appear and restore it when the pointer leaves their hot zone.
+  useEffect(() => {
+    if (suppressBlockHandle) {
+      setBlockHandle((prev) => (prev ? null : prev));
+      return;
+    }
+    const last = lastPointRef.current;
+    if (last) evaluateBlockHandleAt(last.x, last.y);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [suppressBlockHandle]);
+
   /** Keep the handle while the pointer moves into the portal; hide otherwise. */
   const handleBlockHandleLeave = (e: React.MouseEvent<HTMLDivElement>) => {
     if (blockMenu) return;
@@ -152,7 +177,13 @@ export function useBlockHandles({
   /** Leaving the scroll container into the handle/menu portals keeps it alive. */
   const handleScrollMouseLeave = (e: React.MouseEvent<HTMLDivElement>) => {
     const related = e.relatedTarget instanceof Element ? e.relatedTarget : null;
-    if (related?.closest(".block-handle, .block-menu, .fold-anchor")) return;
+    if (
+      related?.closest(
+        ".block-handle, .block-menu, .fold-anchor, .table-controls-layer, .table-drag-indicator",
+      )
+    ) {
+      return;
+    }
     setBlockHandle(null);
   };
 
@@ -169,7 +200,13 @@ export function useBlockHandles({
     if (!target) return;
     // Portal events bubble through React; clicks in body-level block UI are
     // not blank-canvas clicks.
-    if (target.closest(".block-menu, .block-handle, .fold-anchor")) return;
+    if (
+      target.closest(
+        ".block-menu, .block-handle, .fold-anchor, .table-controls-layer, .table-drag-indicator",
+      )
+    ) {
+      return;
+    }
     if (
       target.closest(
         ".noteva-prose, .frontmatter-card, .editor-find-bar, .table-context-bar, button, a, input, textarea, select",

@@ -44,6 +44,11 @@ import {
 } from "./markdown/useJumpToMatch";
 import { FindReplaceBar } from "./markdown/FindReplaceBar";
 import { TableContextBar } from "./markdown/TableContextBar";
+import { TableControlsOverlay } from "./markdown/TableControlsOverlay";
+import {
+  useTableControls,
+  type TableControlsApi,
+} from "./markdown/useTableControls";
 import { FrontmatterCard } from "./markdown/FrontmatterCard";
 import { FloatingToolbar } from "./markdown/FloatingToolbar";
 import { SlashMenu } from "./markdown/SlashMenu";
@@ -244,6 +249,9 @@ export function MarkdownEditor({
   const emitDirtyRef = useRef(false);
   const editorRef = useRef<ReturnType<typeof useEditor>>(null);
   const blockSelectionRef = useRef<BlockSelectionApi | null>(null);
+  const tableKeyDownRef = useRef<TableControlsApi["handleTableKeyDown"] | null>(
+    null,
+  );
   const onOpenTagRef = useRef(onOpenTag);
   onOpenTagRef.current = onOpenTag;
   const onReadingEditAttemptRef = useRef(onReadingEditAttempt);
@@ -535,6 +543,7 @@ export function MarkdownEditor({
       isComposingRef,
       plainPasteRef,
       blockSelectionRef,
+      handleTableKeyDownRef: tableKeyDownRef,
       lastInputRef,
       typewriterPausedRef,
       setBlockHandle,
@@ -573,6 +582,32 @@ export function MarkdownEditor({
     isBlockMenuOpen: () => blockMenuRef.current !== null,
   });
   blockSelectionRef.current = blockSelection;
+
+  const tableControls = useTableControls({
+    editor,
+    editorRef,
+    scrollWrapRef,
+    visible,
+    docKey,
+    isReadOnly,
+    readingMode,
+    immersiveFocus,
+    blocked:
+      slash.slashState.open ||
+      wiki.wikiState.open ||
+      bubble.linkInputOpen ||
+      find.findOpen ||
+      blockMenu !== null ||
+      blockSelection.active,
+  });
+  tableKeyDownRef.current = tableControls.handleTableKeyDown;
+
+  // Table drag owns the pointer: the text selection toolbar must not hover over
+  // the drag line, and it stays hidden after the drop until a new selection.
+  useEffect(() => {
+    if (tableControls.dragging) bubble.suppressBubble();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tableControls.dragging, bubble]);
 
   // Block selection owns the visible selection: the text toolbar stays hidden
   // while it is active, and while the block menu is open.
@@ -929,6 +964,7 @@ export function MarkdownEditor({
     blockDropLine,
     setBlockDropLine,
     blockSelection,
+    suppressBlockHandle: tableControls.hoverVisible,
   });
 
   const htmlBlock = useHtmlBlockToolbar(editor, readingMode);
@@ -1038,7 +1074,13 @@ export function MarkdownEditor({
         // ignore clicks on body-level overlays (handles/menus/folds) so the
         // active block range survives opening the batch menu.
         const target = e.target instanceof Element ? e.target : null;
-        if (target?.closest(".block-menu, .block-handle, .fold-anchor")) return;
+        if (
+          target?.closest(
+            ".block-menu, .block-handle, .fold-anchor, .table-controls-layer, .table-drag-indicator",
+          )
+        ) {
+          return;
+        }
         if (blockSelection.handleGutterPointerDown(e)) return;
         if (blockSelection.activeRef.current) blockSelection.clear();
       }}
@@ -1182,6 +1224,7 @@ export function MarkdownEditor({
         clearFormatting={clearFormatting}
         painterMode={bubble.painterMode}
         onPainterClick={bubble.handlePainterClick}
+        tableDragActive={tableControls.dragging}
       />
       )}
 
@@ -1284,6 +1327,17 @@ export function MarkdownEditor({
       {!readingMode && (
         <HtmlBlockBar bar={htmlBlock.bar} setView={htmlBlock.setView} />
       )}
+
+      <TableControlsOverlay
+        instanceId={tableControls.instanceId}
+        rowHandle={tableControls.rowHandle}
+        colHandle={tableControls.colHandle}
+        plus={tableControls.plus}
+        drag={tableControls.drag}
+        indicator={tableControls.indicator}
+        onHandlePointerDown={tableControls.handleHandlePointerDown}
+        onInsertPlus={tableControls.handleInsertPlus}
+      />
     </div>
   );
 }

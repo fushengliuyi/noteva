@@ -2321,3 +2321,101 @@ code.noteva-raw-html-fallback {
 .doc-info-row.doc-info-top {
   margin: 0 0 16px;
 }
+
+/* Table advanced controls: body-portalled handles, edge "+" and drop line.
+   The layer itself is transparent to the pointer; only its buttons receive
+   events, so the editor table DOM is never touched by React. */
+.table-controls-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 52;
+}
+
+.table-handle {
+  position: fixed;
+  width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  cursor: grab;
+  pointer-events: auto;
+  user-select: none;
+  touch-action: none;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.table-handle:hover,
+.table-handle:focus-visible {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.table-handle:active,
+.table-handle.is-dragging {
+  cursor: grabbing;
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.table-handle svg,
+.table-insert-plus svg {
+  pointer-events: none;
+}
+
+.table-insert-plus {
+  position: fixed;
+  width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  color: var(--accent);
+  cursor: pointer;
+  pointer-events: auto;
+  user-select: none;
+  touch-action: none;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.table-insert-plus:hover,
+.table-insert-plus:focus-visible {
+  background: var(--accent-soft);
+}
+
+.table-drag-indicator {
+  position: fixed;
+  pointer-events: none;
+  z-index: 53;
+  background: var(--accent);
+  border-radius: 1px;
+}
+
+.md-editor-scroll.is-table-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.md-editor-scroll.is-table-dragging * {
+  cursor: grabbing;
+  user-select: none;
+}

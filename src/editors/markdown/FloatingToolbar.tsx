@@ -35,6 +35,8 @@ interface FloatingToolbarProps {
   clearFormatting: () => void;
   painterMode: FormatPainterMode;
   onPainterClick: (detail: number) => void;
+  /** Table row/column drag hides the text selection toolbar until a new selection. */
+  tableDragActive?: boolean;
 }
 
 export function FloatingToolbar({
@@ -53,9 +55,10 @@ export function FloatingToolbar({
   clearFormatting,
   painterMode,
   onPainterClick,
+  tableDragActive = false,
 }: FloatingToolbarProps) {
   return createPortal(
-    bubbleState.visible && !readOnly ? (
+    bubbleState.visible && !readOnly && !tableDragActive ? (
       <div
         className="floating-toolbar"
         ref={toolbarRef}

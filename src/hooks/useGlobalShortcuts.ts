@@ -9,6 +9,7 @@ import type { AuthorizedPath } from "../types/workspace";
 import type { DocumentSession } from "../types/document";
 import type { ToastType } from "../core/toastStore";
 import type { SaveOutcome } from "../core/saveQueue";
+import { isEditableTableCellTarget } from "../core/tableOps";
 
 /** Overlays that own keyboard/mouse input; navigation shortcuts ignore them. */
 const OVERLAY_SELECTOR =
@@ -257,6 +258,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
         else if (e.key === "]") direction = 1;
       }
       if (direction === null) return;
+      if (altOnly && isEditableTableCellTarget(e.target)) return;
       e.preventDefault();
       if (direction < 0) handleNavigateBack();
       else handleNavigateForward();

@@ -1,6 +1,7 @@
 import type { MutableRefObject } from "react";
 import type { UseEditorOptions } from "@tiptap/react";
 import { NodeSelection, TextSelection } from "@tiptap/pm/state";
+import type { EditorView } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import TaskList from "@tiptap/extension-task-list";
@@ -103,6 +104,9 @@ export interface EditorConfigContext {
   isComposingRef: MutableRefObject<boolean>;
   plainPasteRef: MutableRefObject<boolean>;
   blockSelectionRef: MutableRefObject<BlockSelectionApi | null>;
+  handleTableKeyDownRef: MutableRefObject<
+    ((view: EditorView, event: KeyboardEvent) => boolean) | null
+  >;
   lastInputRef: MutableRefObject<"keyboard" | "mouse" | null>;
   typewriterPausedRef: MutableRefObject<boolean>;
   setBlockHandle: (value: null) => void;
@@ -172,6 +176,7 @@ export function buildEditorConfig(
     isComposingRef,
     plainPasteRef,
     blockSelectionRef,
+    handleTableKeyDownRef,
     lastInputRef,
     typewriterPausedRef,
     setBlockHandle,
@@ -672,6 +677,8 @@ export function buildEditorConfig(
 
         const blockSelection = blockSelectionRef.current;
         if (blockSelection?.handleKeyDown(view, event)) return true;
+        const tableKeyDown = handleTableKeyDownRef.current;
+        if (tableKeyDown?.(view, event)) return true;
 
         // A real keystroke re-enables typewriter centring after a wheel scroll.
         lastInputRef.current = "keyboard";

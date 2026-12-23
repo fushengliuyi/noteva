@@ -1,4 +1,4 @@
-import { AlignCenter, AlignLeft, AlignRight, Columns, Rows, Trash2 } from "lucide-react";
+import { AlignCenter, AlignLeft, AlignRight, Trash2 } from "lucide-react";
 import type { EditorInstance } from "./helpers";
 
 interface TableContextBarProps {
@@ -62,21 +62,9 @@ export function TableContextBar({
       <span className="table-bar-divider" />
       <button
         type="button"
-        onClick={() => editor.chain().focus().addRowAfter().run()}
-      >
-        <Rows size={13} /> 下方插行
-      </button>
-      <button
-        type="button"
         onClick={() => editor.chain().focus().deleteRow().run()}
       >
         删行
-      </button>
-      <button
-        type="button"
-        onClick={() => editor.chain().focus().addColumnAfter().run()}
-      >
-        <Columns size={13} /> 右侧插列
       </button>
       <button
         type="button"

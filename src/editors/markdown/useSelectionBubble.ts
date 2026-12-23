@@ -51,6 +51,8 @@ export interface SelectionBubbleApi {
   resetFormatPainter: () => void;
   copyFormatFromSelection: () => boolean;
   applyCopiedFormat: () => boolean;
+  /** Hide the text toolbar (and link popover) while a table drag owns the pointer. */
+  suppressBubble: () => void;
 }
 
 function snapshotFromSelection(
@@ -359,6 +361,13 @@ export function useSelectionBubble(
     return () => observer?.disconnect();
   }, [bubbleState.visible, linkInputOpen]);
 
+  const suppressBubble = () => {
+    setLinkInputOpen(false);
+    setBubbleState((prev) =>
+      prev.visible ? { ...prev, visible: false } : prev,
+    );
+  };
+
   return {
     linkInputOpen,
     setLinkInputOpen,
@@ -378,5 +387,6 @@ export function useSelectionBubble(
     resetFormatPainter,
     copyFormatFromSelection,
     applyCopiedFormat,
+    suppressBubble,
   };
 }
