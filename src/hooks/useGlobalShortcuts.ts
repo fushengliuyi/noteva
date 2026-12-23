@@ -13,7 +13,7 @@ import { isEditableTableCellTarget } from "../core/tableOps";
 
 /** Overlays that own keyboard/mouse input; navigation shortcuts ignore them. */
 const OVERLAY_SELECTOR =
-  ".modal-backdrop, .slash-menu, .floating-toolbar, .status-menu, .editor-find-bar, .block-menu, .tab-menu";
+  ".modal-backdrop, .slash-menu, .floating-toolbar, .status-menu, .editor-find-bar, .block-menu, .tab-menu, .comment-hover-card, .comment-margin-layer, .comment-margin-marker";
 
 function overlayOpen(): boolean {
   return Boolean(document.querySelector(OVERLAY_SELECTOR));

@@ -1,7 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { TextSelection, type Transaction } from "@tiptap/pm/state";
+import { DecorationSet } from "@tiptap/pm/view";
 import { Paintbrush } from "lucide-react";
+import {
+  extractBlockAnchor,
+  extractSelectionAnchor,
+  type AnchorResolution,
+  type CommentAnchor,
+  type CommentKind,
+} from "../core/commentAnchor";
+import { buildCommentThreads } from "../core/commentThreads";
+import type { CommentRecord } from "../ipc/commands";
+import { CommentHoverCard, type HoverAnchorRect } from "../components/CommentHoverCard";
+import { CommentMarginOverlay } from "./markdown/CommentMarginOverlay";
+import {
+  buildCommentDecorationModel,
+  commentDecorationsKey,
+  type CommentDecorationModel,
+  type LocatedCommentEntry,
+} from "./markdown/commentDecorations";
+import {
+  buildCommentPositionSnapshot,
+  pmRangeToTextRange,
+  topLevelBlockAtPos,
+  type CommentPositionSnapshot,
+} from "./markdown/commentPositions";
 import {
   combineFrontmatter,
   extractFrontmatter,
@@ -25,7 +49,10 @@ import {
   isNonTextBlock,
   type EditorInstance,
 } from "./markdown/helpers";
-import { buildEditorConfig } from "./markdown/editorConfig";
+import {
+  buildEditorConfig,
+  type CommentShortcutTarget,
+} from "./markdown/editorConfig";
 import { useFindReplace } from "./markdown/useFindReplace";
 import { useWikiMenu } from "./markdown/useWikiMenu";
 import { useSlashCommands, useSlashMenuState } from "./markdown/useSlashMenu";
@@ -66,6 +93,7 @@ import {
   headingFoldKey,
   resetHeadingFolds,
   toggleHeadingFold,
+  unfoldHeadingFoldsForRange,
 } from "./extensions/HeadingFold";
 import {
   getDocInfoRowState,
@@ -81,6 +109,44 @@ import {
 const EMIT_DEBOUNCE_MS = 120;
 /** Shorter trailing delay while the outline drawer is visible (<=250 ms budget). */
 const EMIT_DEBOUNCE_OUTLINE_OPEN_MS = 60;
+const COMMENT_RECALC_DEBOUNCE_MS = 120;
+const COMMENT_HOVER_SHOW_DELAY_MS = 180;
+const COMMENT_HOVER_HIDE_DELAY_MS = 220;
+const EMPTY_COMMENTS: CommentRecord[] = [];
+
+export interface EditorCommentCreatePayload {
+  kind: CommentKind;
+  anchor: CommentAnchor;
+  preview: string;
+}
+
+const COMMENT_BLOCK_TYPE_LABELS: Record<string, string> = {
+  paragraph: "空段落",
+  heading: "标题",
+  image: "图片",
+  horizontalRule: "分隔线",
+  table: "表格",
+  codeBlock: "代码块",
+  blockquote: "引用块",
+  bulletList: "无序列表",
+  orderedList: "有序列表",
+  taskList: "待办列表",
+  mathBlock: "公式块",
+  rawHtmlBlock: "HTML 块",
+};
+
+function describeBlockCommentPreview(
+  snapshot: CommentPositionSnapshot,
+  ordinal: number,
+): string {
+  const block = snapshot.topBlocks[ordinal];
+  if (!block) return "块评论";
+  const text = block.text.trim();
+  if (text.length > 0) {
+    return text.length > 240 ? `${text.slice(0, 240)}…` : text;
+  }
+  return COMMENT_BLOCK_TYPE_LABELS[block.type] ?? "空块";
+}
 
 export {
   MarkdownImage,
@@ -170,6 +236,30 @@ interface MarkdownEditorProps {
   onSelectionTextChange?: (text: string) => void;
   /** Index of the heading at the caret / viewport top (outline scroll-spy). */
   onActiveHeadingChange?: (index: number) => void;
+  /** All comment records (roots + replies) for this document. */
+  comments?: CommentRecord[];
+  /** True for a saved Markdown document that is not in large-file protection. */
+  commentsEnabled?: boolean;
+  /** Why comment creation is unavailable (unsaved doc, reading mode, …). */
+  commentCreateDisabledReason?: string | null;
+  activeCommentId?: string | null;
+  relocatingCommentId?: string | null;
+  commentsPanelOpen?: boolean;
+  commentsOnDemand?: boolean;
+  pendingCommentFocus?: { commentId: string; seq: number } | null;
+  onPendingCommentFocusConsumed?: (seq: number) => void;
+  onCreateComment?: (payload: EditorCommentCreatePayload) => void;
+  onRelocateComment?: (id: string, anchor: CommentAnchor) => void;
+  onReplyComment?: (
+    rootId: string,
+    body: string,
+  ) => Promise<boolean> | boolean;
+  onResolveComment?: (
+    id: string,
+    resolved: boolean,
+  ) => Promise<boolean> | boolean;
+  onOpenComment?: (id: string) => void;
+  onResolutionsReported?: (resolutions: Map<string, AnchorResolution>) => void;
   onChange: (markdown: string) => void;
 }
 
@@ -207,6 +297,21 @@ export function MarkdownEditor({
   onReadingEditAttempt,
   onSelectionTextChange,
   onActiveHeadingChange,
+  comments = EMPTY_COMMENTS,
+  commentsEnabled = false,
+  commentCreateDisabledReason = null,
+  activeCommentId = null,
+  relocatingCommentId = null,
+  commentsPanelOpen = false,
+  commentsOnDemand = false,
+  pendingCommentFocus = null,
+  onPendingCommentFocusConsumed,
+  onCreateComment,
+  onRelocateComment,
+  onReplyComment,
+  onResolveComment,
+  onOpenComment,
+  onResolutionsReported,
   onChange,
 }: MarkdownEditorProps) {
   const initialSplit = useMemo(
@@ -297,6 +402,67 @@ export function MarkdownEditor({
   const lastInputRef = useRef<"keyboard" | "mouse" | null>(null);
   /** Set after a wheel scroll so typing does not yank the view back mid-read. */
   const typewriterPausedRef = useRef(false);
+
+  // ----- Document comments (v0.6.8 #51) -----
+  const commentsRef = useRef<CommentRecord[]>(comments);
+  commentsRef.current = comments;
+  const activeCommentIdRef = useRef<string | null>(activeCommentId);
+  activeCommentIdRef.current = activeCommentId;
+  const relocatingCommentIdRef = useRef<string | null>(relocatingCommentId);
+  relocatingCommentIdRef.current = relocatingCommentId;
+  const commentsOnDemandRef = useRef(commentsOnDemand);
+  commentsOnDemandRef.current = commentsOnDemand;
+  const commentsPanelOpenRef = useRef(commentsPanelOpen);
+  commentsPanelOpenRef.current = commentsPanelOpen;
+  const commentsAvailable = commentsEnabled && !readOnly;
+  const commentsShowMarks =
+    commentsAvailable && !immersiveFocus && visible;
+  const commentsEnabledRef = useRef(false);
+  commentsEnabledRef.current =
+    commentsAvailable &&
+    !readingMode &&
+    !immersiveFocus &&
+    !commentCreateDisabledReason;
+  const commentShortcutRef = useRef<
+    ((target: CommentShortcutTarget) => void) | null
+  >(null);
+  const onCreateCommentRef = useRef(onCreateComment);
+  onCreateCommentRef.current = onCreateComment;
+  const onRelocateCommentRef = useRef(onRelocateComment);
+  onRelocateCommentRef.current = onRelocateComment;
+  const onReplyCommentRef = useRef(onReplyComment);
+  onReplyCommentRef.current = onReplyComment;
+  const onResolveCommentRef = useRef(onResolveComment);
+  onResolveCommentRef.current = onResolveComment;
+  const onOpenCommentRef = useRef(onOpenComment);
+  onOpenCommentRef.current = onOpenComment;
+  const onResolutionsReportedRef = useRef(onResolutionsReported);
+  onResolutionsReportedRef.current = onResolutionsReported;
+  const onPendingCommentFocusConsumedRef = useRef(
+    onPendingCommentFocusConsumed,
+  );
+  onPendingCommentFocusConsumedRef.current = onPendingCommentFocusConsumed;
+  const [commentModel, setCommentModel] =
+    useState<CommentDecorationModel | null>(null);
+  const commentModelRef = useRef<CommentDecorationModel | null>(null);
+  commentModelRef.current = commentModel;
+  const [hoverComment, setHoverComment] = useState<{
+    commentId: string;
+    rect: HoverAnchorRect;
+  } | null>(null);
+  const hoverCommentRef = useRef(hoverComment);
+  hoverCommentRef.current = hoverComment;
+  const hoverShowTimerRef = useRef<number | null>(null);
+  const hoverHideTimerRef = useRef<number | null>(null);
+  // Set by explicit dismissals (Esc, outside click, scroll, palette/modal).
+  // Removing the card under a stationary pointer makes the browser re-hit-test
+  // the mark beneath it and emit mouseover without any pointer movement; this
+  // flag blocks that synthetic re-open until the pointer actually moves.
+  const hoverDismissedRef = useRef(false);
+  const [narrowViewport, setNarrowViewport] = useState<boolean>(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return false;
+    return window.matchMedia("(max-width: 720px)").matches;
+  });
 
   useEffect(() => {
     fmUndoRef.current = [];
@@ -544,6 +710,8 @@ export function MarkdownEditor({
       plainPasteRef,
       blockSelectionRef,
       handleTableKeyDownRef: tableKeyDownRef,
+      commentsEnabledRef,
+      commentShortcutRef,
       lastInputRef,
       typewriterPausedRef,
       setBlockHandle,
@@ -1003,7 +1171,625 @@ export function MarkdownEditor({
     resetFindForDoc: find.resetFindForDoc,
   });
 
+  // ----- Document comments: hover, decorations, locate, margin markers -----
+  const clearCommentHoverTimers = () => {
+    if (hoverShowTimerRef.current !== null) {
+      window.clearTimeout(hoverShowTimerRef.current);
+      hoverShowTimerRef.current = null;
+    }
+    if (hoverHideTimerRef.current !== null) {
+      window.clearTimeout(hoverHideTimerRef.current);
+      hoverHideTimerRef.current = null;
+    }
+  };
+  const hideCommentHoverNow = () => {
+    clearCommentHoverTimers();
+    setHoverComment((prev) => (prev ? null : prev));
+  };
+  const dismissCommentHoverNow = () => {
+    hoverDismissedRef.current = true;
+    hideCommentHoverNow();
+  };
+  const cancelCommentHoverHide = () => {
+    if (hoverHideTimerRef.current !== null) {
+      window.clearTimeout(hoverHideTimerRef.current);
+      hoverHideTimerRef.current = null;
+    }
+  };
+  const scheduleCommentHoverShow = (
+    commentId: string,
+    rect: HoverAnchorRect,
+    immediate: boolean,
+  ) => {
+    if (hoverDismissedRef.current) return;
+    clearCommentHoverTimers();
+    const show = () => {
+      hoverShowTimerRef.current = null;
+      setHoverComment({ commentId, rect });
+    };
+    if (immediate) {
+      show();
+      return;
+    }
+    hoverShowTimerRef.current = window.setTimeout(
+      show,
+      COMMENT_HOVER_SHOW_DELAY_MS,
+    );
+  };
+  const scheduleCommentHoverHide = () => {
+    if (hoverShowTimerRef.current !== null) {
+      window.clearTimeout(hoverShowTimerRef.current);
+      hoverShowTimerRef.current = null;
+    }
+    if (hoverHideTimerRef.current !== null) {
+      window.clearTimeout(hoverHideTimerRef.current);
+    }
+    hoverHideTimerRef.current = window.setTimeout(() => {
+      hoverHideTimerRef.current = null;
+      setHoverComment((prev) => (prev ? null : prev));
+    }, COMMENT_HOVER_HIDE_DELAY_MS);
+  };
+
+  const commentEntryRect = (
+    instance: EditorInstance,
+    entry: LocatedCommentEntry,
+  ): HoverAnchorRect | null => {
+    let pos: number | null = null;
+    if (entry.kind === "block" && entry.blockRange) {
+      pos = Math.min(
+        entry.blockRange.from + 1,
+        entry.blockRange.to,
+        instance.state.doc.content.size,
+      );
+    } else if (entry.ranges.length > 0) {
+      pos = entry.ranges[0].from;
+    }
+    if (pos === null) return null;
+    try {
+      const coords = instance.view.coordsAtPos(
+        Math.max(0, Math.min(pos, instance.state.doc.content.size)),
+      );
+      return {
+        left: coords.left,
+        right: Math.max(coords.right, coords.left + 1),
+        top: coords.top,
+        bottom: Math.max(coords.bottom, coords.top + 12),
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const hitTestCommentEntry = (
+    entries: LocatedCommentEntry[],
+    pmPos: number,
+  ): LocatedCommentEntry | null => {
+    let best: LocatedCommentEntry | null = null;
+    let bestSpan = Number.POSITIVE_INFINITY;
+    for (const entry of entries) {
+      if (entry.kind === "document") continue;
+      if (entry.kind === "block") {
+        if (
+          entry.blockRange &&
+          pmPos >= entry.blockRange.from &&
+          pmPos <= entry.blockRange.to
+        ) {
+          const span = entry.blockRange.to - entry.blockRange.from;
+          if (span < bestSpan) {
+            best = entry;
+            bestSpan = span;
+          }
+        }
+        continue;
+      }
+      for (const range of entry.ranges) {
+        if (pmPos >= range.from && pmPos <= range.to) {
+          const span = range.to - range.from;
+          if (span < bestSpan) {
+            best = entry;
+            bestSpan = span;
+          }
+        }
+      }
+    }
+    return best;
+  };
+
+  const buildSelectionAnchorForTarget = (
+    instance: EditorInstance,
+    from: number,
+    to: number,
+    reportEmpty: boolean,
+  ): CommentAnchor | null => {
+    const snapshot = buildCommentPositionSnapshot(instance.state.doc);
+    const range = pmRangeToTextRange(snapshot, from, to);
+    if (!range) {
+      if (reportEmpty) {
+        pushToast({ message: "请先选择文字后再添加评论", type: "info" });
+      }
+      return null;
+    }
+    const anchor = extractSelectionAnchor(snapshot.text, range.from, range.to);
+    if (!anchor && reportEmpty) {
+      pushToast({ message: "请先选择文字后再添加评论", type: "info" });
+    }
+    return anchor;
+  };
+
+  const buildBlockAnchorForOrdinal = (
+    instance: EditorInstance,
+    ordinal: number,
+  ): { anchor: CommentAnchor; preview: string } | null => {
+    if (ordinal < 0) return null;
+    const snapshot = buildCommentPositionSnapshot(instance.state.doc);
+    if (!snapshot.topBlocks[ordinal]) return null;
+    const anchor = extractBlockAnchor(
+      { text: snapshot.text, blocks: snapshot.blocks },
+      ordinal,
+    );
+    if (!anchor) return null;
+    return {
+      anchor,
+      preview: describeBlockCommentPreview(snapshot, ordinal),
+    };
+  };
+
+  const createCommentForTarget = (
+    instance: EditorInstance,
+    target: CommentShortcutTarget,
+  ) => {
+    const callback = onCreateCommentRef.current;
+    if (!callback) return;
+    if (target.kind === "selection") {
+      const anchor = buildSelectionAnchorForTarget(
+        instance,
+        target.from,
+        target.to,
+        true,
+      );
+      if (!anchor) return;
+      const preview = anchor.quote.trim().replace(/\s+/g, " ").slice(0, 240);
+      callback({ kind: "selection", anchor, preview });
+      return;
+    }
+    const block = buildBlockAnchorForOrdinal(instance, target.blockOrdinal);
+    if (!block) return;
+    callback({ kind: "block", anchor: block.anchor, preview: block.preview });
+  };
+
+  const relocateCommentForTarget = (
+    instance: EditorInstance,
+    target: CommentShortcutTarget,
+  ) => {
+    const commentId = relocatingCommentIdRef.current;
+    const callback = onRelocateCommentRef.current;
+    if (!commentId || !callback) return;
+    const comment = commentsRef.current.find((item) => item.id === commentId);
+    if (!comment || comment.kind === "document") return;
+    const snapshot = buildCommentPositionSnapshot(instance.state.doc);
+
+    if (comment.kind === "block") {
+      let ordinal: number | null = null;
+      if (target.kind === "block") {
+        ordinal = target.blockOrdinal;
+      } else {
+        const containing = topLevelBlockAtPos(
+          instance.state.doc,
+          Math.min(target.from, target.to),
+        );
+        ordinal = containing?.ordinal ?? null;
+      }
+      if (ordinal === null || !snapshot.topBlocks[ordinal]) return;
+      const anchor = extractBlockAnchor(
+        { text: snapshot.text, blocks: snapshot.blocks },
+        ordinal,
+      );
+      if (!anchor) return;
+      callback(commentId, anchor);
+      return;
+    }
+
+    if (target.kind === "selection") {
+      const range = pmRangeToTextRange(snapshot, target.from, target.to);
+      if (!range) {
+        pushToast({ message: "请先选择文字后再重新定位", type: "info" });
+        return;
+      }
+      const anchor = extractSelectionAnchor(
+        snapshot.text,
+        range.from,
+        range.to,
+      );
+      if (!anchor) {
+        pushToast({ message: "请先选择文字后再重新定位", type: "info" });
+        return;
+      }
+      callback(commentId, anchor);
+      return;
+    }
+
+    const block = snapshot.topBlocks[target.blockOrdinal];
+    if (!block) return;
+    const anchor = extractSelectionAnchor(
+      snapshot.text,
+      block.textFrom,
+      block.textTo,
+    );
+    if (!anchor) {
+      pushToast({ message: "请先选择文字后再重新定位", type: "info" });
+      return;
+    }
+    callback(commentId, anchor);
+  };
+
+  commentShortcutRef.current = (target) => {
+    const instance = editorRef.current;
+    if (!instance || instance.isDestroyed) return;
+    if (relocatingCommentIdRef.current) {
+      relocateCommentForTarget(instance, target);
+    } else {
+      createCommentForTarget(instance, target);
+    }
+  };
+
+  const hoverThread = useMemo(() => {
+    if (!hoverComment) return null;
+    const threads = buildCommentThreads(commentsRef.current);
+    return (
+      threads.find((thread) => thread.root.id === hoverComment.commentId) ?? null
+    );
+  }, [hoverComment, comments]);
+
+  // Track the <720px breakpoint: the comments panel becomes a bottom sheet and
+  // margin markers are hidden while it is open.
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const query = window.matchMedia("(max-width: 719.98px)");
+    const update = () => setNarrowViewport(query.matches);
+    update();
+    if (typeof query.addEventListener === "function") {
+      query.addEventListener("change", update);
+      return () => query.removeEventListener("change", update);
+    }
+    query.addListener(update);
+    return () => query.removeListener(update);
+  }, []);
+
+  // Rebuild decorations + anchor resolutions. Edits coalesce behind a 120 ms
+  // trailing debounce; comment/active/mode changes update immediately. The
+  // transaction only carries plugin meta, so history and dirty state stay
+  // untouched.
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    const rebuild = () => {
+      const instance = editorRef.current;
+      if (!instance || instance.isDestroyed) return;
+      const model = buildCommentDecorationModel(
+        instance.state.doc,
+        commentsAvailable ? commentsRef.current : EMPTY_COMMENTS,
+        commentsAvailable ? activeCommentIdRef.current : null,
+      );
+      commentModelRef.current = model;
+      setCommentModel(model);
+      if (commentsAvailable) {
+        onResolutionsReportedRef.current?.(model.resolutions);
+      }
+      try {
+        const tr = instance.state.tr
+          .setMeta(
+            commentDecorationsKey,
+            commentsShowMarks ? model.decorations : DecorationSet.empty,
+          )
+          .setMeta("addToHistory", false);
+        instance.view.dispatch(tr);
+      } catch {
+        // View not mounted yet (first paint); the next effect re-run covers it.
+      }
+    };
+    rebuild();
+    let timer: number | null = null;
+    const onUpdate = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        rebuild();
+      }, COMMENT_RECALC_DEBOUNCE_MS);
+    };
+    editor.on("update", onUpdate);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      editor.off("update", onUpdate);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor, docKey, comments, activeCommentId, commentsAvailable, commentsShowMarks]);
+
+  // Hide transient hover UI when switching documents or unmounting.
+  useEffect(() => {
+    return () => {
+      clearCommentHoverTimers();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [docKey]);
+
+  useEffect(() => {
+    if (!commentsShowMarks) dismissCommentHoverNow();
+    if (hoverComment && (!hoverThread || hoverThread.root.resolved)) {
+      dismissCommentHoverNow();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [commentsShowMarks, hoverComment, hoverThread]);
+
+  // Hover preview + click-through on editor decorations. Mouse hover waits
+  // 180 ms; marking-span clicks open the comments panel (unless the user is
+  // selecting text or relocating a comment).
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || !commentsShowMarks) return;
+    const dom = editor.view.dom;
+    const onMouseOver = (event: MouseEvent) => {
+      const model = commentModelRef.current;
+      if (!model) return;
+      const coords = editor.view.posAtCoords({
+        left: event.clientX,
+        top: event.clientY,
+      });
+      if (!coords) {
+        scheduleCommentHoverHide();
+        return;
+      }
+      const entry = hitTestCommentEntry(model.entries, coords.pos);
+      if (!entry) {
+        scheduleCommentHoverHide();
+        return;
+      }
+      const rect = commentEntryRect(editor, entry);
+      if (!rect) return;
+      scheduleCommentHoverShow(entry.id, rect, false);
+    };
+    const onMouseOut = (event: MouseEvent) => {
+      const related = event.relatedTarget;
+      if (
+        related instanceof Element &&
+        related.closest(".comment-hover-card")
+      ) {
+        cancelCommentHoverHide();
+        return;
+      }
+      scheduleCommentHoverHide();
+    };
+    const onClick = (event: MouseEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey
+      ) {
+        return;
+      }
+      if (relocatingCommentIdRef.current) return;
+      if (!editor.state.selection.empty) return;
+      const model = commentModelRef.current;
+      if (!model) return;
+      const coords = editor.view.posAtCoords({
+        left: event.clientX,
+        top: event.clientY,
+      });
+      if (!coords) return;
+      const entry = hitTestCommentEntry(model.entries, coords.pos);
+      if (!entry) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismissCommentHoverNow();
+      onOpenCommentRef.current?.(entry.id);
+    };
+    const onPointerMove = () => {
+      hoverDismissedRef.current = false;
+    };
+    dom.addEventListener("mouseover", onMouseOver);
+    dom.addEventListener("mouseout", onMouseOut);
+    dom.addEventListener("click", onClick, true);
+    // A real pointer movement clears the explicit-dismiss guard. The browser's
+    // synthetic mouseover after a card unmount never carries pointermove.
+    window.addEventListener("pointermove", onPointerMove, true);
+    return () => {
+      dom.removeEventListener("mouseover", onMouseOver);
+      dom.removeEventListener("mouseout", onMouseOut);
+      dom.removeEventListener("click", onClick, true);
+      window.removeEventListener("pointermove", onPointerMove, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor, commentsShowMarks, docKey]);
+
+  // Scrolling, window blur, outside clicks, Escape and modal/palette opens
+  // dismiss the hover preview immediately.
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    const wrap = scrollWrapRef.current;
+    const onScroll = () => dismissCommentHoverNow();
+    wrap?.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("blur", onScroll);
+    return () => {
+      wrap?.removeEventListener("scroll", onScroll);
+      window.removeEventListener("blur", onScroll);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor, docKey]);
+
+  useEffect(() => {
+    if (!hoverComment) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest(
+          ".comment-hover-card textarea, .comment-hover-card input, .comment-hover-card select",
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      dismissCommentHoverNow();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (
+        target.closest(
+          ".comment-hover-card, .comment-margin-marker, .comment-margin-layer",
+        )
+      ) {
+        return;
+      }
+      dismissCommentHoverNow();
+    };
+    const observer = new MutationObserver(() => {
+      if (
+        document.querySelector(
+          ".modal-backdrop, .command-palette, .slash-menu, .wiki-menu",
+        )
+      ) {
+        dismissCommentHoverNow();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    window.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hoverComment]);
+
+  // Locate an active comment from the panel (or folder dialog): unfold any
+  // collapsed heading that hides it, then scroll it into the upper third.
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || !pendingCommentFocus) return;
+    const root = commentsRef.current.find(
+      (item) =>
+        item.id === pendingCommentFocus.commentId && item.parentId === null,
+    );
+    if (!root) return;
+    const seq = pendingCommentFocus.seq;
+    if (root.resolved) {
+      onPendingCommentFocusConsumedRef.current?.(seq);
+      return;
+    }
+    const model = commentModelRef.current;
+    if (!model) return;
+    const resolution = model.resolutions.get(root.id);
+    if (!resolution) return;
+    if (resolution.status !== "located") {
+      onPendingCommentFocusConsumedRef.current?.(seq);
+      return;
+    }
+
+    let pmFrom: number | null = null;
+    let pmTo: number | null = null;
+    if (root.kind === "document") {
+      pmFrom = 0;
+      pmTo = 0;
+    } else {
+      const entry = model.entries.find((item) => item.id === root.id);
+      if (!entry) return;
+      if (entry.kind === "block" && entry.blockRange) {
+        pmFrom = entry.blockRange.from;
+        pmTo = entry.blockRange.to;
+      } else if (entry.ranges.length > 0) {
+        pmFrom = entry.ranges[0].from;
+        pmTo = entry.ranges[entry.ranges.length - 1].to;
+      }
+    }
+    if (pmFrom === null || pmTo === null) return;
+
+    let cancelled = false;
+    let frame = 0;
+    const perform = () => {
+      if (cancelled) return;
+      const instance = editorRef.current;
+      if (!instance || instance.isDestroyed) return;
+      if (root.kind !== "document") {
+        try {
+          unfoldHeadingFoldsForRange(instance.view, pmFrom ?? 0, pmTo ?? 0);
+        } catch {
+          // Fold meta is best-effort; scrolling still runs.
+        }
+      }
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        if (cancelled) return;
+        const current = editorRef.current;
+        if (!current || current.isDestroyed) return;
+        const container = scrollWrapRef.current;
+        if (container) {
+          if (root.kind === "document") {
+            if (typeof container.scrollTo === "function") {
+              container.scrollTo({ top: 0, behavior: "smooth" });
+            } else {
+              container.scrollTop = 0;
+            }
+          } else {
+            try {
+              const coords = current.view.coordsAtPos(
+                Math.max(
+                  0,
+                  Math.min(pmFrom ?? 0, current.state.doc.content.size),
+                ),
+              );
+              const rect = container.getBoundingClientRect();
+              const targetTop = rect.top + Math.max(48, rect.height / 3);
+              const nextTop = container.scrollTop + (coords.top - targetTop);
+              if (typeof container.scrollTo === "function") {
+                container.scrollTo({ top: Math.max(0, nextTop), behavior: "smooth" });
+              } else {
+                container.scrollTop = Math.max(0, nextTop);
+              }
+            } catch {
+              // Layout not ready; still mark the locate request consumed.
+            }
+          }
+        }
+        onPendingCommentFocusConsumedRef.current?.(seq);
+      });
+    };
+    perform();
+    return () => {
+      cancelled = true;
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor, pendingCommentFocus, commentModel, docKey]);
+
   if (!editor) return null;
+
+  const commentCreationUnavailableReason =
+    commentCreateDisabledReason ??
+    (commentsEnabled ? null : "请先保存文档后再添加评论");
+  const commentToolbarMode: "add" | "relocate" | null = immersiveFocus
+    ? null
+    : relocatingCommentId
+      ? "relocate"
+      : "add";
+  const commentToolbarDisabledReason = relocatingCommentId
+    ? null
+    : commentCreationUnavailableReason;
+  const commentBlockMode: "add" | "relocate" | null =
+    immersiveFocus || readingMode
+      ? null
+      : relocatingCommentId
+        ? "relocate"
+        : "add";
+  const commentBlockDisabledReason = relocatingCommentId
+    ? null
+    : commentCreationUnavailableReason;
+  const commentMarkersVisible =
+    commentsShowMarks &&
+    !readingMode &&
+    !(commentsOnDemand && !commentsPanelOpen) &&
+    !(commentsPanelOpen && narrowViewport);
 
   const bubbleWidth = bubble.toolbarWidth || BUBBLE_WIDTH_EST;
   const bubbleLeft = Math.max(
@@ -1225,6 +2011,22 @@ export function MarkdownEditor({
         painterMode={bubble.painterMode}
         onPainterClick={bubble.handlePainterClick}
         tableDragActive={tableControls.dragging}
+        commentMode={commentToolbarMode}
+        commentDisabledReason={commentToolbarDisabledReason}
+        onCommentAction={() => {
+          const instance = editorRef.current;
+          if (!instance || instance.isDestroyed) return;
+          const target: CommentShortcutTarget = {
+            kind: "selection",
+            from: instance.state.selection.from,
+            to: instance.state.selection.to,
+          };
+          if (relocatingCommentId) {
+            relocateCommentForTarget(instance, target);
+          } else {
+            createCommentForTarget(instance, target);
+          }
+        }}
       />
       )}
 
@@ -1312,6 +2114,25 @@ export function MarkdownEditor({
         insertParagraphBelow={block.insertParagraphBelow}
         copyBlockMarkdown={block.copyBlockMarkdown}
         deleteBlock={block.deleteBlock}
+        commentMode={commentBlockMode}
+        commentDisabledReason={commentBlockDisabledReason}
+        onCommentBlock={() => {
+          const instance = editorRef.current;
+          if (!instance || instance.isDestroyed) return;
+          const ordinal = block.menuBlockIndex;
+          setBlockMenu(null);
+          setBlockHandle(null);
+          if (ordinal < 0) return;
+          const target: CommentShortcutTarget = {
+            kind: "block",
+            blockOrdinal: ordinal,
+          };
+          if (relocatingCommentId) {
+            relocateCommentForTarget(instance, target);
+          } else {
+            createCommentForTarget(instance, target);
+          }
+        }}
       />
 
       <ImageOverlay
@@ -1338,6 +2159,46 @@ export function MarkdownEditor({
         onHandlePointerDown={tableControls.handleHandlePointerDown}
         onInsertPlus={tableControls.handleInsertPlus}
       />
+
+      {visible && (
+        <CommentMarginOverlay
+          editor={editor}
+          entries={commentModel?.entries ?? []}
+          visible={commentMarkersVisible}
+          activeCommentId={activeCommentId}
+          onHoverStart={(id, rect, immediate) => {
+            scheduleCommentHoverShow(id, rect, immediate);
+          }}
+          onHoverEnd={() => scheduleCommentHoverHide()}
+          onOpen={(id) => {
+            dismissCommentHoverNow();
+            onOpenCommentRef.current?.(id);
+          }}
+        />
+      )}
+
+      {commentsShowMarks &&
+        hoverComment &&
+        hoverThread &&
+        !hoverThread.root.resolved && (
+          <CommentHoverCard
+            thread={hoverThread}
+            anchorRect={hoverComment.rect}
+            onHoverEnter={cancelCommentHoverHide}
+            onHoverLeave={scheduleCommentHoverHide}
+            onReply={(rootId, body) =>
+              onReplyCommentRef.current?.(rootId, body) ?? false
+            }
+            onResolve={(rootId) =>
+              onResolveCommentRef.current?.(rootId, true) ?? false
+            }
+            onOpen={(rootId) => {
+              dismissCommentHoverNow();
+              onOpenCommentRef.current?.(rootId);
+            }}
+            onClose={dismissCommentHoverNow}
+          />
+        )}
     </div>
   );
 }

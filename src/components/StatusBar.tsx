@@ -14,6 +14,7 @@ import {
   Info,
   Keyboard,
   Maximize2,
+  MessageSquare,
   MoreHorizontal,
   Palette,
   Pilcrow,
@@ -46,6 +47,12 @@ interface StatusBarProps {
   pageWidth: PageWidthMode;
   editorZoom: number;
   readingMode: boolean;
+  /** Comments panel uses the "open on demand" preference. */
+  commentsOnDemand: boolean;
+  /** Reason document comments cannot be created right now, if any. */
+  commentCreateDisabledReason: string | null;
+  onCommentDocument: () => void;
+  onToggleCommentsOnDemand: () => void;
   /** Active pane has an older / newer entry in its navigation history. */
   canGoBack?: boolean;
   canGoForward?: boolean;
@@ -141,6 +148,10 @@ export function StatusBar({
   pageWidth,
   editorZoom,
   readingMode,
+  commentsOnDemand,
+  commentCreateDisabledReason,
+  onCommentDocument,
+  onToggleCommentsOnDemand,
   canGoBack = false,
   canGoForward = false,
   onNavigateBack,
@@ -472,6 +483,26 @@ export function StatusBar({
                 ) : (
                   <span className="status-menu-value">Ctrl+\</span>
                 )}
+              </button>
+              <div className="status-menu-divider" />
+              <div className="status-menu-section">批注</div>
+              <button
+                type="button"
+                disabled={commentCreateDisabledReason !== null}
+                title={commentCreateDisabledReason ?? "评论整篇文档"}
+                onClick={runAndClose(onCommentDocument)}
+              >
+                <MessageSquare size={13} />
+                <span>评论整篇文档</span>
+              </button>
+              <button
+                type="button"
+                onClick={runAndClose(onToggleCommentsOnDemand)}
+              >
+                <span>评论栏：需要时打开</span>
+                <span className="status-menu-value">
+                  {commentsOnDemand ? "开" : "关"}
+                </span>
               </button>
               <div className="status-menu-divider" />
               <div className="status-menu-section">界面</div>

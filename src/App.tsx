@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   FilePlus2,
+  MessageSquare,
   PanelLeft,
   PanelRight,
   Search,
@@ -12,7 +13,9 @@ import {
   type PaletteCommand,
 } from "./components/CommandPalette";
 import { ConfirmHost } from "./components/ConfirmDialog";
+import { CommentsPanel } from "./components/CommentsPanel";
 import { ExportMarkdownModal } from "./components/ExportMarkdownModal";
+import { FolderCommentsDialog } from "./components/FolderCommentsDialog";
 import { LogoMark } from "./components/LogoMark";
 import { OutlinePanel } from "./components/OutlinePanel";
 import { PanelResizer } from "./components/PanelResizer";
@@ -34,9 +37,14 @@ import {
 } from "./core/paneLayout";
 import { toOpenPathIntent } from "./core/linkOpenAction";
 import { isJumpRequestForTarget } from "./core/jumpRequest";
-import { joinFolderPath } from "./core/paths";
+import { docPathKey, joinFolderPath } from "./core/paths";
+import {
+  buildCommentThreads,
+  countUnresolvedThreads,
+} from "./core/commentThreads";
 import { EditorHost, editorDocKey } from "./editors/EditorHost";
 import { ipc } from "./ipc/bridge";
+import type { CommentRecord } from "./ipc/commands";
 import {
   IMAGE_PLACEMENT_LABELS,
   PANEL_MAX,
@@ -45,12 +53,20 @@ import {
   type RightPanelTab,
 } from "./app/appSupport";
 import { getToastsSnapshot, pushToast } from "./core/toastStore";
-import { useNotevaApp } from "./hooks/useNotevaApp";
+import { useNotevaApp, type CommentsPathChange } from "./hooks/useNotevaApp";
+import {
+  getCommentCreationBlockReason,
+  useComments,
+} from "./hooks/useComments";
 
 /** Keep up to this many visited editors mounted (undo history + caret). */
 const EDITOR_INSTANCE_LIMIT = 8;
+const EMPTY_COMMENT_RECORDS: CommentRecord[] = [];
 
 export function App() {
+  const commentsPathChangeRef = useRef<
+    ((change: CommentsPathChange) => void) | null
+  >(null);
   const {
     handleScrollTopChange,
     persistPathSession,
@@ -188,7 +204,111 @@ export function App() {
     handleCopyTabPath,
     handleRemoveRecent,
     activeLocationLabel,
-  } = useNotevaApp();
+  } = useNotevaApp({ onCommentsPathChangedRef: commentsPathChangeRef });
+
+  const comments = useComments({
+    activeSession,
+    activeSessionRef,
+    tabs,
+    rightPanel,
+    setRightPanel,
+    readingMode,
+    markdownSourceMode,
+    showToast,
+    openPath: (path) => openPath(path),
+  });
+  commentsPathChangeRef.current = comments.handlePathChangedRef.current;
+  const {
+    commentsByDoc,
+    activeDocKey,
+    activeComments,
+    activeLoading,
+    activeError,
+    activeDraft,
+    activeCommentId,
+    activeResolutions,
+    draftFocusSeq,
+    relocatingCommentId,
+    pendingCommentFocus,
+    commentsOpenMode,
+    folderComments,
+    setActiveComment,
+    retryActiveComments,
+    reportResolutions,
+    createDraft,
+    createDocumentDraft,
+    updateDraftBody,
+    cancelDraft,
+    submitDraft,
+    replyComment,
+    editComment,
+    resolveComment,
+    deleteComment,
+    copyQuote,
+    startRelocate,
+    cancelRelocate,
+    relocateComment,
+    consumePendingCommentFocus,
+    requestLocateComment,
+    toggleCommentsOpenMode,
+    openFolderComments,
+    closeFolderComments,
+    retryFolderComments,
+    jumpToFolderComment,
+  } = comments;
+
+  const unresolvedCommentCount = useMemo(
+    () => countUnresolvedThreads(buildCommentThreads(activeComments)),
+    [activeComments],
+  );
+  const commentCreateDisabledReason =
+    getCommentCreationBlockReason(activeSession, readingMode) ??
+    (markdownSourceMode && activeSession?.editorKind === "md"
+      ? "请切回所见即所得视图以添加评论"
+      : null);
+  const commentDocumentCommandState = !activeSession
+    ? undefined
+    : activeSession.editorKind !== "md"
+      ? "需 Markdown"
+      : !activeSession.path
+        ? "需先保存文档"
+        : commentCreateDisabledReason
+          ? "不可用"
+          : undefined;
+
+  // Source view has no ProseMirror decorations: a pending locate request that
+  // targets the active Markdown source editor is explained and consumed here.
+  useEffect(() => {
+    if (!pendingCommentFocus || !activeDocKey) return;
+    if (pendingCommentFocus.docKey !== activeDocKey) return;
+    if (!markdownSourceMode) return;
+    if (
+      !activeSession ||
+      activeSession.editorKind !== "md" ||
+      !activeSession.path ||
+      activeSession.isLargeFile
+    ) {
+      return;
+    }
+    const records = commentsByDoc[activeDocKey];
+    if (!records) return;
+    const root = records.find(
+      (record) =>
+        record.id === pendingCommentFocus.commentId &&
+        record.parentId === null,
+    );
+    if (!root) return;
+    showToast("请切回所见即所得视图以定位批注", null, { type: "info" });
+    consumePendingCommentFocus(pendingCommentFocus.seq);
+  }, [
+    pendingCommentFocus,
+    activeDocKey,
+    activeSession,
+    markdownSourceMode,
+    commentsByDoc,
+    consumePendingCommentFocus,
+    showToast,
+  ]);
 
   const [exportMarkdownOpen, setExportMarkdownOpen] = useState(false);
 
@@ -359,6 +479,39 @@ export function App() {
                 const sessionCrashDraft = session.path
                   ? (crashDrafts.find((d) => d.path === session.path) ?? null)
                   : null;
+                const sessionDocKey = session.path
+                  ? docPathKey(session.path)
+                  : null;
+                const sessionComments = sessionDocKey
+                  ? (commentsByDoc[sessionDocKey] ?? EMPTY_COMMENT_RECORDS)
+                  : EMPTY_COMMENT_RECORDS;
+                const sessionCommentsEnabled =
+                  session.editorKind === "md" &&
+                  Boolean(session.path) &&
+                  !session.isLargeFile;
+                const sessionReadingMode =
+                  readingMode &&
+                  session.editorKind === "md" &&
+                  isActivePane &&
+                  visible;
+                const sessionCommentDisabledReason =
+                  getCommentCreationBlockReason(
+                    session,
+                    sessionReadingMode,
+                  ) ??
+                  (markdownSourceMode && session.editorKind === "md"
+                    ? "请切回所见即所得视图以添加评论"
+                    : null);
+                const sessionIsActiveDoc =
+                  sessionDocKey !== null && sessionDocKey === activeDocKey;
+                const sessionPendingFocus =
+                  isActivePane &&
+                  visible &&
+                  sessionDocKey &&
+                  pendingCommentFocus &&
+                  pendingCommentFocus.docKey === sessionDocKey
+                    ? pendingCommentFocus
+                    : null;
                 return (
                   <div
                     key={session.key}
@@ -392,12 +545,7 @@ export function App() {
                         untitled: !session.path,
                       }}
                       immersiveFocus={focusMode && isActivePane && visible}
-                      readingMode={
-                        readingMode &&
-                        session.editorKind === "md" &&
-                        isActivePane &&
-                        visible
-                      }
+                      readingMode={sessionReadingMode}
                       addFrontmatterSeq={
                         isActivePane && visible ? addFrontmatterSeq : 0
                       }
@@ -481,6 +629,35 @@ export function App() {
                       }
                       onDiscardCrashDraft={(draft) =>
                         void handleDiscardCrashDraft(draft)
+                      }
+                      comments={sessionComments}
+                      commentsEnabled={sessionCommentsEnabled}
+                      commentCreateDisabledReason={sessionCommentDisabledReason}
+                      activeCommentId={
+                        sessionIsActiveDoc ? activeCommentId : null
+                      }
+                      relocatingCommentId={
+                        sessionIsActiveDoc ? relocatingCommentId : null
+                      }
+                      commentsPanelOpen={rightPanel === "comments"}
+                      commentsOnDemand={commentsOpenMode === "on-demand"}
+                      pendingCommentFocus={sessionPendingFocus}
+                      onPendingCommentFocusConsumed={consumePendingCommentFocus}
+                      onCreateComment={createDraft}
+                      onRelocateComment={(id, anchor) => {
+                        void relocateComment(id, anchor);
+                      }}
+                      onReplyComment={replyComment}
+                      onResolveComment={resolveComment}
+                      onOpenComment={(id) => {
+                        setActiveComment(id);
+                        setRightPanel("comments");
+                      }}
+                      onResolutionsReported={
+                        sessionDocKey
+                          ? (resolutions) =>
+                              reportResolutions(sessionDocKey, resolutions)
+                          : undefined
                       }
                     />
                   </div>
@@ -752,7 +929,53 @@ export function App() {
       keywords: ["outline", "dagang"],
       state: rightPanel === "outline" ? "开" : "关",
       run: () =>
-        setRightPanel((prev) => (prev === "none" ? "outline" : "none")),
+        setRightPanel((prev) => (prev === "outline" ? "none" : "outline")),
+    },
+    {
+      id: "palette.comments-panel",
+      title: "切换评论面板",
+      keywords: ["comments", "comment", "pinglun", "pizhu"],
+      state:
+        rightPanel === "comments"
+          ? "开"
+          : unresolvedCommentCount > 0
+            ? `${unresolvedCommentCount} 条未解决`
+            : "关",
+      run: () =>
+        setRightPanel((prev) => (prev === "comments" ? "none" : "comments")),
+    },
+    {
+      id: "palette.comment-document",
+      title: "评论整篇文档",
+      keywords: ["comment document", "comments document", "zhengpian", "pinglun"],
+      state: commentDocumentCommandState,
+      run: () => {
+        if (commentCreateDisabledReason) {
+          showToast(commentCreateDisabledReason, null, { type: "warning" });
+          return;
+        }
+        createDocumentDraft();
+      },
+    },
+    {
+      id: "palette.comments-on-demand",
+      title: "评论栏：需要时打开",
+      keywords: ["comment", "pinglun", "need", "xuyaoshi", "on-demand"],
+      state: commentsOpenMode === "on-demand" ? "开" : "关",
+      run: toggleCommentsOpenMode,
+    },
+    {
+      id: "palette.folder-comments",
+      title: "查看文件夹评论…",
+      keywords: ["comment", "pinglun", "folder", "wenjianjia", "kanpinglun"],
+      state: folder ? undefined : "需文件夹",
+      run: () => {
+        if (!folder) {
+          showToast("请先打开一个文件夹");
+          return;
+        }
+        void openFolderComments(folder.path);
+      },
     },
     {
       id: "palette.export-html",
@@ -881,6 +1104,9 @@ export function App() {
               void handleMovePath(relPath, destRelDir)
             }
             onCleanupUnusedAssets={() => void handleFindUnusedAssets()}
+            onShowFolderComments={(folderPath) =>
+              void openFolderComments(folderPath)
+            }
           />
           <PanelResizer
             edge="right"
@@ -960,13 +1186,43 @@ export function App() {
             </button>
             <button
               type="button"
-              className={`icon-btn ${rightPanel !== "none" ? "active" : ""}`}
+              className={`icon-btn ${rightPanel === "outline" ? "active" : ""}`}
               title="侧栏：大纲"
               onClick={() =>
-                setRightPanel((prev) => (prev === "none" ? "outline" : "none"))
+                setRightPanel((prev) =>
+                  prev === "outline" ? "none" : "outline",
+                )
               }
             >
               <PanelRight size={15} />
+            </button>
+            <button
+              type="button"
+              className={`icon-btn comment-top-btn${
+                rightPanel === "comments" ? " active" : ""
+              }`}
+              title={
+                unresolvedCommentCount > 0
+                  ? `评论（${unresolvedCommentCount} 条未解决）`
+                  : "侧栏：评论"
+              }
+              aria-label={
+                unresolvedCommentCount > 0
+                  ? `评论（${unresolvedCommentCount} 条未解决）`
+                  : "侧栏：评论"
+              }
+              onClick={() =>
+                setRightPanel((prev) =>
+                  prev === "comments" ? "none" : "comments",
+                )
+              }
+            >
+              <MessageSquare size={15} />
+              {unresolvedCommentCount > 0 && (
+                <span className="top-bar-badge" aria-hidden="true">
+                  {unresolvedCommentCount > 99 ? "99+" : unresolvedCommentCount}
+                </span>
+              )}
             </button>
           </div>
         </header>
@@ -1013,7 +1269,9 @@ export function App() {
                 onResizeEnd={(value) => persistPanelWidth("right", value)}
               />
               <aside
-                className="right-drawer"
+                className={`right-drawer${
+                  rightPanel === "comments" ? " comments-drawer" : ""
+                }`}
                 style={{
                   width: rightWidth,
                   minWidth: rightWidth,
@@ -1021,10 +1279,20 @@ export function App() {
                 }}
               >
                 <div className="drawer-tabs" role="tablist">
-                  {([{ id: "outline", label: "大纲" }] as Array<{
-                    id: RightPanelTab;
-                    label: string;
-                  }>).map((tab) => (
+                  {(
+                    [
+                      { id: "outline", label: "大纲" },
+                      {
+                        id: "comments",
+                        label: "评论",
+                        badge: unresolvedCommentCount,
+                      },
+                    ] as Array<{
+                      id: RightPanelTab;
+                      label: string;
+                      badge?: number;
+                    }>
+                  ).map((tab) => (
                     <button
                       key={tab.id}
                       type="button"
@@ -1034,6 +1302,11 @@ export function App() {
                       onClick={() => setRightPanel(tab.id)}
                     >
                       {tab.label}
+                      {tab.badge !== undefined && tab.badge > 0 && (
+                        <span className="drawer-tab-badge" aria-hidden="true">
+                          {tab.badge > 99 ? "99+" : tab.badge}
+                        </span>
+                      )}
                     </button>
                   ))}
                   <button
@@ -1059,6 +1332,45 @@ export function App() {
                       <div className="panel-empty">请先打开一篇文档以查看大纲</div>
                     </div>
                   ))}
+
+                <CommentsPanel
+                  session={activeSession}
+                  docKey={activeDocKey}
+                  comments={activeComments}
+                  loading={activeLoading}
+                  error={activeError}
+                  resolutions={activeResolutions}
+                  draft={activeDraft}
+                  draftFocusSeq={draftFocusSeq}
+                  activeCommentId={activeCommentId}
+                  relocatingCommentId={relocatingCommentId}
+                  commentsOpenMode={commentsOpenMode}
+                  pendingFocus={
+                    pendingCommentFocus &&
+                    activeDocKey === pendingCommentFocus.docKey
+                      ? pendingCommentFocus
+                      : null
+                  }
+                  readingMode={readingMode}
+                  creationDisabledReason={commentCreateDisabledReason}
+                  activeTab={rightPanel === "comments"}
+                  onSetActiveComment={setActiveComment}
+                  onRetry={retryActiveComments}
+                  onLocate={requestLocateComment}
+                  onConsumePendingFocus={consumePendingCommentFocus}
+                  onCreateDocumentDraft={createDocumentDraft}
+                  onDraftBodyChange={updateDraftBody}
+                  onSubmitDraft={submitDraft}
+                  onCancelDraft={cancelDraft}
+                  onReplyComment={replyComment}
+                  onEditComment={editComment}
+                  onResolveComment={resolveComment}
+                  onDeleteComment={deleteComment}
+                  onCopyQuote={copyQuote}
+                  onStartRelocate={startRelocate}
+                  onCancelRelocate={cancelRelocate}
+                  onToggleOpenMode={toggleCommentsOpenMode}
+                />
               </aside>
             </>
           )}
@@ -1080,6 +1392,16 @@ export function App() {
           pageWidth={pageWidth}
           editorZoom={editorZoom}
           readingMode={readingMode}
+          commentsOnDemand={commentsOpenMode === "on-demand"}
+          commentCreateDisabledReason={commentCreateDisabledReason}
+          onCommentDocument={() => {
+            if (commentCreateDisabledReason) {
+              showToast(commentCreateDisabledReason, null, { type: "warning" });
+              return;
+            }
+            createDocumentDraft();
+          }}
+          onToggleCommentsOnDemand={toggleCommentsOpenMode}
           canGoBack={canGoBack}
           canGoForward={canGoForward}
           onNavigateBack={handleNavigateBack}
@@ -1199,6 +1521,18 @@ export function App() {
         commands={paletteCommands}
         onClose={() => setCommandPaletteOpen(false)}
       />
+
+      {folderComments.root && (
+        <FolderCommentsDialog
+          rootPath={folderComments.root}
+          loading={folderComments.loading}
+          error={folderComments.error}
+          data={folderComments.data}
+          onClose={closeFolderComments}
+          onRetry={retryFolderComments}
+          onJump={jumpToFolderComment}
+        />
+      )}
 
       {unusedScan && (
         <CleanupUnusedModal

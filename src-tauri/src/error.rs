@@ -30,6 +30,10 @@ pub enum AppError {
     ExportSameFile(String),
     #[error("Export attachment target already exists: {0}")]
     ExportConflict(String),
+    #[error("Invalid comment: {0}")]
+    InvalidComment(String),
+    #[error("Comment not found: {0}")]
+    CommentNotFound(String),
 }
 
 #[derive(Serialize)]
@@ -62,6 +66,8 @@ impl Serialize for AppError {
             AppError::LockPoisoned => ("LOCK_POISONED", None),
             AppError::ExportSameFile(_) => ("EXPORT_SAME_FILE", None),
             AppError::ExportConflict(_) => ("EXPORT_CONFLICT", None),
+            AppError::InvalidComment(_) => ("INVALID_COMMENT", None),
+            AppError::CommentNotFound(_) => ("COMMENT_NOT_FOUND", None),
         };
         let payload = SerializedError {
             code,
@@ -94,5 +100,16 @@ mod tests {
         assert_eq!(value["code"], "CLIPBOARD_ERROR");
         assert_eq!(value["message"], "Clipboard error: write failed");
         assert!(value["diskSha256"].is_null());
+    }
+
+    #[test]
+    fn comment_errors_serialize_with_codes() {
+        let invalid = serde_json::to_value(AppError::InvalidComment("bad".into())).unwrap();
+        assert_eq!(invalid["code"], "INVALID_COMMENT");
+        assert_eq!(invalid["message"], "Invalid comment: bad");
+        let missing = serde_json::to_value(AppError::CommentNotFound("id".into())).unwrap();
+        assert_eq!(missing["code"], "COMMENT_NOT_FOUND");
+        assert_eq!(missing["message"], "Comment not found: id");
+        assert!(missing["diskSha256"].is_null());
     }
 }

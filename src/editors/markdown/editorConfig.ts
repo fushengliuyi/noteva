@@ -83,6 +83,30 @@ import type { SelectionBubbleApi } from "./useSelectionBubble";
 import type { ImageViewerState } from "./types";
 import type { BlockSelectionApi } from "./useBlockSelection";
 import { readNotevaMarkdownFromTransfer } from "../../core/blockClipboard";
+import { CommentDecorations } from "./commentDecorations";
+import { topLevelBlockAtPos } from "./commentPositions";
+
+export type CommentShortcutTarget =
+  | { kind: "selection"; from: number; to: number }
+  | { kind: "block"; blockOrdinal: number };
+
+/**
+ * Overlays that block the comment shortcut. Deliberately excludes
+ * `.floating-toolbar`: a text selection shows that toolbar, and Ctrl+Alt+M
+ * must still create a selection comment while it is visible.
+ */
+export const COMMENT_SHORTCUT_BLOCKING_SELECTOR =
+  ".modal-backdrop, .slash-menu, .status-menu, .editor-find-bar, .block-menu, .tab-menu, .command-palette, .wiki-menu, .comment-hover-card";
+
+function isNonEditorFormTarget(
+  target: Element | null,
+  editorDom: HTMLElement,
+): boolean {
+  if (!target) return false;
+  if (target.closest("input, textarea, select")) return true;
+  const editable = target.closest("[contenteditable='true']");
+  return Boolean(editable && editable !== editorDom && !editorDom.contains(editable));
+}
 
 export interface EditorConfigContext {
   initialSplit: { body: string; frontmatter: string | null };
@@ -142,6 +166,11 @@ export interface EditorConfigContext {
       textBefore: string,
     ) => boolean;
   };
+  /** True when Ctrl+Alt+M may create or relocate a comment. */
+  commentsEnabledRef: MutableRefObject<boolean>;
+  commentShortcutRef: MutableRefObject<
+    ((target: CommentShortcutTarget) => void) | null
+  >;
 }
 
 function clipboardImageFile(data: DataTransfer | null): File | null {
@@ -191,6 +220,8 @@ export function buildEditorConfig(
     image,
     slash,
     wiki,
+    commentsEnabledRef,
+    commentShortcutRef,
   } = ctx;
 
   /**
@@ -429,6 +460,7 @@ export function buildEditorConfig(
       }),
       CalloutBlockquote,
       FindHighlightExtension,
+      CommentDecorations,
       ParagraphFocus,
       HeadingFold.configure({
         suppressEscape: () => suppressFoldEscapeRef.current,
@@ -679,6 +711,45 @@ export function buildEditorConfig(
         if (blockSelection?.handleKeyDown(view, event)) return true;
         const tableKeyDown = handleTableKeyDownRef.current;
         if (tableKeyDown?.(view, event)) return true;
+
+        // Ctrl+Alt+M is the single comment shortcut (will move to the #61
+        // shortcut registry when that lands). It must work while a text
+        // selection shows `.floating-toolbar`, so it uses its own blocking
+        // selector instead of the global overlay helper.
+        if (
+          (event.ctrlKey || event.metaKey) &&
+          event.altKey &&
+          !event.shiftKey &&
+          (event.key ?? "").toLowerCase() === "m"
+        ) {
+          if (event.isComposing || event.keyCode === 229) return false;
+          if (event.getModifierState?.("AltGraph")) return false;
+          if (readOnly || readingModeRef.current) return false;
+          if (!commentsEnabledRef.current) return false;
+          const commentAction = commentShortcutRef.current;
+          if (!commentAction) return false;
+          const eventTarget =
+            event.target instanceof Element ? event.target : null;
+          if (eventTarget?.closest(COMMENT_SHORTCUT_BLOCKING_SELECTOR)) {
+            return false;
+          }
+          if (isNonEditorFormTarget(eventTarget, view.dom)) return false;
+          event.preventDefault();
+          const selection = view.state.selection;
+          if (!selection.empty) {
+            commentAction({
+              kind: "selection",
+              from: selection.from,
+              to: selection.to,
+            });
+          } else {
+            const block = topLevelBlockAtPos(view.state.doc, selection.from);
+            if (block) {
+              commentAction({ kind: "block", blockOrdinal: block.ordinal });
+            }
+          }
+          return true;
+        }
 
         // A real keystroke re-enables typewriter centring after a wheel scroll.
         lastInputRef.current = "keyboard";

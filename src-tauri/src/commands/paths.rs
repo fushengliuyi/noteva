@@ -262,6 +262,10 @@ fn migrate_document_path(db: &AppDb, old_link_path: &Path, new_link_path: &Path)
     let _ = db.rename_pinned_under(&old_display, &new_display);
     let _ = db.rename_sort_state_under(&old_display, &new_display);
     let _ = db.rename_document_created_under(&old_display, &new_display);
+    let _ = db.rename_comments_under(
+        &crate::storage::db::comment_display_path(&old_display),
+        &crate::storage::db::comment_display_path(&new_display),
+    );
 }
 
 fn remove_document_records(db: &AppDb, link_path: &Path) {
@@ -270,6 +274,7 @@ fn remove_document_records(db: &AppDb, link_path: &Path) {
     let _ = db.remove_pinned_under(&display);
     let _ = db.remove_sort_state_under(&display);
     let _ = db.remove_document_created_under(&display);
+    let _ = db.remove_comments_under(&crate::storage::db::comment_display_path(&display));
 }
 
 /// Authorize a folder path for sort-state IPC. `ensure_no_follow_final` keeps
@@ -2470,6 +2475,75 @@ mod tests {
         assert_eq!(
             db.record_document_created(&moved_display, 99).unwrap(),
             99
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn comments_follow_migrate_and_remove_hooks() {
+        let root = temp_dir();
+        let db = temp_db(&root);
+        let docs = root.join("docs");
+        let guides = root.join("guides");
+        let nested = docs.join("sub").join("note.md");
+        let sibling = root.join("docs2").join("note.md");
+        let anchor = crate::storage::db::default_comment_anchor();
+        let created = db
+            .create_comment(
+                &display_root_path(&nested),
+                "document",
+                &anchor,
+                "nested comment",
+                None,
+            )
+            .unwrap();
+        db.create_comment(
+            &display_root_path(&sibling),
+            "document",
+            &anchor,
+            "sibling comment",
+            None,
+        )
+        .unwrap();
+
+        // Renaming the folder moves nested comments with it, including replies.
+        db.create_comment(
+            &display_root_path(&docs.join("sub").join("note.md")),
+            "document",
+            &crate::storage::db::default_comment_anchor(),
+            "reply",
+            Some(&created.id),
+        )
+        .unwrap();
+        migrate_document_path(&db, &docs, &guides);
+        let moved = db
+            .list_comments(&display_root_path(&guides.join("sub").join("note.md")))
+            .unwrap();
+        assert_eq!(moved.len(), 2);
+        assert!(db
+            .list_comments(&display_root_path(&nested))
+            .unwrap()
+            .is_empty());
+        // Sibling prefix keeps its comments.
+        assert_eq!(
+            db.list_comments(&display_root_path(&sibling))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Removing the renamed folder deletes its comments only.
+        remove_document_records(&db, &guides);
+        assert!(db
+            .list_comments(&display_root_path(&guides.join("sub").join("note.md")))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.list_comments(&display_root_path(&sibling))
+                .unwrap()
+                .len(),
+            1
         );
         drop(db);
         let _ = fs::remove_dir_all(&root);

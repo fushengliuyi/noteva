@@ -12,6 +12,22 @@ export function parentDirOf(relPath: string): string {
   return idx < 0 ? "" : normalized.slice(0, idx);
 }
 
+/**
+ * Normalized document identity for comment sidecars. Mirrors the Rust
+ * `comment_doc_key`: separators become `/`, the Windows verbatim prefix is
+ * removed (UNC verbatim collapses to `//`), trailing slashes are dropped and
+ * the result is lowercased.
+ */
+export function docPathKey(path: string): string {
+  let normalized = path.replace(/\\/g, "/");
+  if (/^\/\/\?\/unc\//i.test(normalized)) {
+    normalized = "//" + normalized.slice(8);
+  } else if (normalized.startsWith("//?/")) {
+    normalized = normalized.slice(4);
+  }
+  return normalized.replace(/\/+$/, "").toLowerCase();
+}
+
 export function compactPath(fullPath: string): string {
   const normalized = fullPath.replace(/\\/g, "/");
   if (normalized.length <= 38) return normalized;

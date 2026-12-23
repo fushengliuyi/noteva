@@ -174,6 +174,12 @@ pub fn run() {
             commands::paths::move_path_entry,
             commands::paths::find_unused_assets,
             commands::paths::trash_unused_assets,
+            commands::comments::save_comment,
+            commands::comments::list_comments,
+            commands::comments::resolve_comment,
+            commands::comments::delete_comment,
+            commands::comments::relocate_comment,
+            commands::comments::list_folder_comments,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Noteva desktop application");

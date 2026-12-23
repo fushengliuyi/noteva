@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type Dispatch,
+  type MutableRefObject,
   type SetStateAction,
 } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -258,7 +259,20 @@ export function resolveActiveSessionLive(
   return latestTabs.find((tab) => tab.key === activeKey) ?? null;
 }
 
-export function useNotevaApp() {
+export interface CommentsPathChange {
+  oldAbs: string;
+  newAbs: string | null;
+}
+
+export interface UseNotevaAppOptions {
+  /** Let the comments cache follow successful rename / move / trash IPC. */
+  onCommentsPathChangedRef?: MutableRefObject<
+    ((change: CommentsPathChange) => void) | null
+  >;
+}
+
+export function useNotevaApp(options?: UseNotevaAppOptions) {
+  const onCommentsPathChangedRef = options?.onCommentsPathChangedRef;
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
     loadPanelWidth("sidebar"),
@@ -2900,6 +2914,7 @@ export function useNotevaApp() {
       });
       await refreshFolder(currentFolder.path);
       applyRelocatedFiles(result.updatedFiles, { oldAbs, newAbs: finalPath });
+      onCommentsPathChangedRef?.current?.({ oldAbs, newAbs: finalPath });
       setUnusedScan(null);
       void refreshRecents();
       void refreshPinnedFiles();
@@ -2923,7 +2938,7 @@ export function useNotevaApp() {
     const abs = joinFolderPath(currentFolder.path, relPath);
     const ok = await confirmAction({
       title: "移入回收站？",
-      message: `将「${baseNameOf(abs)}」移入系统回收站，之后可从回收站还原。`,
+      message: `将「${baseNameOf(abs)}」移入系统回收站，之后可从回收站还原；其评论会一并移除，且还原文件时不会恢复。`,
       confirmLabel: "移入回收站",
       destructive: true,
     });
@@ -2952,10 +2967,11 @@ export function useNotevaApp() {
         removeKeysFromLayout(layout, (key) => removedKeys.has(key)),
       );
       await refreshFolder(currentFolder.path);
+      onCommentsPathChangedRef?.current?.({ oldAbs: abs, newAbs: null });
       void refreshRecents();
       void refreshPinnedFiles();
       void refreshSidebarSortPrefs();
-      showToast("已移入系统回收站，可从回收站还原");
+      showToast("已移入系统回收站，评论已一并移除，文件可从回收站还原");
     } catch (err) {
       showToast(`删除失败：${(err as Error)?.message ?? err}`);
     }
@@ -3042,6 +3058,7 @@ export function useNotevaApp() {
     const finalPath = result.finalPath;
     applyMovedFilePath(sourceAbs, finalPath);
     applyRelocatedFiles(result.updatedFiles, { oldAbs: sourceAbs, newAbs: finalPath });
+    onCommentsPathChangedRef?.current?.({ oldAbs: sourceAbs, newAbs: finalPath });
     setUnusedScan(null);
     await refreshFolder(currentFolder.path);
     void refreshRecents();
@@ -3069,6 +3086,10 @@ export function useNotevaApp() {
               );
               applyMovedFilePath(finalPath, restored.finalPath);
               applyRelocatedFiles(restored.updatedFiles, {
+                oldAbs: finalPath,
+                newAbs: restored.finalPath,
+              });
+              onCommentsPathChangedRef?.current?.({
                 oldAbs: finalPath,
                 newAbs: restored.finalPath,
               });

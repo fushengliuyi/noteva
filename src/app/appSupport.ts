@@ -17,6 +17,7 @@ export const PAGE_WIDTH_KEY = "noteva-page-width";
 export const EDITOR_ZOOM_KEY = "noteva-editor-zoom";
 export const DOC_INFO_ROW_KEY = "noteva-doc-info-row";
 export const IMAGE_PLACEMENT_KEY = "noteva-image-placement";
+export const COMMENTS_OPEN_MODE_KEY = "noteva-comments-open-mode";
 export const IMAGE_PLACEMENT_LABELS: Record<ImagePlacement, string> = {
   beside: "跟随文档",
   assets: "共享 assets",
@@ -168,4 +169,24 @@ export function createUntitledSession(seq: number): DocumentSession {
   };
 }
 
-export type RightPanelTab = "none" | "outline";
+export type RightPanelTab = "none" | "outline" | "comments";
+
+export type CommentsOpenMode = "standard" | "on-demand";
+
+export function loadCommentsOpenMode(): CommentsOpenMode {
+  try {
+    return localStorage.getItem(COMMENTS_OPEN_MODE_KEY) === "on-demand"
+      ? "on-demand"
+      : "standard";
+  } catch {
+    return "standard";
+  }
+}
+
+export function saveCommentsOpenMode(mode: CommentsOpenMode): void {
+  try {
+    localStorage.setItem(COMMENTS_OPEN_MODE_KEY, mode);
+  } catch {
+    // Persistence is a convenience; ignore storage failures.
+  }
+}

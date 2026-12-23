@@ -6,6 +6,12 @@ import { htmlPreviewState } from "../core/staticHtmlSafety";
 import type { PaneId } from "../core/paneLayout";
 import type { CrashDraftRecord, DocumentSession } from "../types/document";
 import type { WorkspaceNote } from "../types/workspace";
+import type {
+  AnchorResolution,
+  CommentAnchor,
+} from "../core/commentAnchor";
+import type { CommentRecord } from "../ipc/commands";
+import type { EditorCommentCreatePayload } from "./MarkdownEditor";
 import { HtmlPreview } from "./HtmlPreview";
 
 // The two editors are the heaviest part of the bundle (TipTap/ProseMirror and
@@ -96,6 +102,28 @@ interface EditorHostProps {
   onForceSaveOverwrite: () => void;
   onRestoreCrashDraft: (draft: CrashDraftRecord) => void;
   onDiscardCrashDraft: (draft: CrashDraftRecord) => void;
+  // ----- Document comments (#51) -----
+  comments?: CommentRecord[];
+  commentsEnabled?: boolean;
+  commentCreateDisabledReason?: string | null;
+  activeCommentId?: string | null;
+  relocatingCommentId?: string | null;
+  commentsPanelOpen?: boolean;
+  commentsOnDemand?: boolean;
+  pendingCommentFocus?: { commentId: string; seq: number } | null;
+  onPendingCommentFocusConsumed?: (seq: number) => void;
+  onCreateComment?: (payload: EditorCommentCreatePayload) => void;
+  onRelocateComment?: (id: string, anchor: CommentAnchor) => void;
+  onReplyComment?: (
+    rootId: string,
+    body: string,
+  ) => Promise<boolean> | boolean;
+  onResolveComment?: (
+    id: string,
+    resolved: boolean,
+  ) => Promise<boolean> | boolean;
+  onOpenComment?: (id: string) => void;
+  onResolutionsReported?: (resolutions: Map<string, AnchorResolution>) => void;
 }
 
 /**
@@ -150,6 +178,21 @@ export function EditorHost({
   onForceSaveOverwrite,
   onRestoreCrashDraft,
   onDiscardCrashDraft,
+  comments,
+  commentsEnabled = false,
+  commentCreateDisabledReason = null,
+  activeCommentId = null,
+  relocatingCommentId = null,
+  commentsPanelOpen = false,
+  commentsOnDemand = false,
+  pendingCommentFocus = null,
+  onPendingCommentFocusConsumed,
+  onCreateComment,
+  onRelocateComment,
+  onReplyComment,
+  onResolveComment,
+  onOpenComment,
+  onResolutionsReported,
 }: EditorHostProps) {
   const docKey = editorDocKey(session, markdownSourceMode, paneId);
   const readOnly = session.isLargeFile;
@@ -248,6 +291,21 @@ export function EditorHost({
                 exposeDevHook={isActivePane}
                 onSelectionTextChange={onSelectionTextChange}
                 onActiveHeadingChange={onActiveHeadingChange}
+                comments={comments}
+                commentsEnabled={commentsEnabled}
+                commentCreateDisabledReason={commentCreateDisabledReason}
+                activeCommentId={activeCommentId}
+                relocatingCommentId={relocatingCommentId}
+                commentsPanelOpen={commentsPanelOpen}
+                commentsOnDemand={commentsOnDemand}
+                pendingCommentFocus={pendingCommentFocus}
+                onPendingCommentFocusConsumed={onPendingCommentFocusConsumed}
+                onCreateComment={onCreateComment}
+                onRelocateComment={onRelocateComment}
+                onReplyComment={onReplyComment}
+                onResolveComment={onResolveComment}
+                onOpenComment={onOpenComment}
+                onResolutionsReported={onResolutionsReported}
                 onChange={onContentChange}
               />
             ) : (

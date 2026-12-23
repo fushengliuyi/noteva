@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Code2,
   Copy,
+  Crosshair,
   GripVertical,
   Heading1,
   Heading2,
@@ -18,6 +19,7 @@ import {
   Lightbulb,
   List,
   ListOrdered,
+  MessageSquarePlus,
   Minus,
   OctagonAlert,
   Plus,
@@ -73,6 +75,10 @@ interface BlockHandleOverlayProps {
   insertParagraphBelow: () => void;
   copyBlockMarkdown: () => Promise<void>;
   deleteBlock: () => void;
+  /** Single-block menu entry for comments; absent while comments are unavailable. */
+  commentMode?: "add" | "relocate" | null;
+  commentDisabledReason?: string | null;
+  onCommentBlock?: () => void;
 }
 
 export function BlockHandleOverlay({
@@ -108,6 +114,9 @@ export function BlockHandleOverlay({
   insertParagraphBelow,
   copyBlockMarkdown,
   deleteBlock,
+  commentMode = null,
+  commentDisabledReason = null,
+  onCommentBlock,
 }: BlockHandleOverlayProps) {
   const handleModifierClickRef = useRef(false);
 
@@ -313,6 +322,24 @@ export function BlockHandleOverlay({
             style={{ top: blockMenu.top, left: blockMenu.left }}
             role="menu"
           >
+            {commentMode && (
+              <>
+                <button
+                  type="button"
+                  disabled={Boolean(commentDisabledReason) || !onCommentBlock}
+                  title={commentDisabledReason ?? undefined}
+                  onClick={() => onCommentBlock?.()}
+                >
+                  {commentMode === "relocate" ? (
+                    <Crosshair size={13} />
+                  ) : (
+                    <MessageSquarePlus size={13} />
+                  )}{" "}
+                  {commentMode === "relocate" ? "重新定位到此" : "添加评论"}
+                </button>
+                <div className="block-menu-divider" />
+              </>
+            )}
             <div className="block-menu-title">转换为</div>
             <button
               type="button"

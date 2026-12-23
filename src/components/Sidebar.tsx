@@ -27,6 +27,7 @@ import {
   Check,
   Link2,
   ListOrdered,
+  MessageSquare,
   Pencil,
   Pin,
   PinOff,
@@ -102,6 +103,8 @@ interface SidebarProps {
   onMovePath: (relPath: string, destRelDir: string) => void;
   /** Open the "clean unused images" confirmation flow for the open folder. */
   onCleanupUnusedAssets: () => void;
+  /** Open the aggregated comments dialog for a folder (absolute path). */
+  onShowFolderComments?: (folderPath: string) => void;
 }
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]);
@@ -239,6 +242,7 @@ function SidebarComponent({
   onTogglePinned,
   onMovePath,
   onCleanupUnusedAssets,
+  onShowFolderComments,
 }: SidebarProps) {
   const [filter, setFilter] = useState("");
   /**
@@ -811,6 +815,21 @@ function SidebarComponent({
                     <span className="tree-label">{node.name}</span>
                   </button>
                   <div className="tree-row-actions">
+                    <button
+                      type="button"
+                      title="查看此文件夹的评论"
+                      aria-label={`查看「${node.name}」的评论`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (folder) {
+                          onShowFolderComments?.(
+                            joinFolderPath(folder.path, node.relPath),
+                          );
+                        }
+                      }}
+                    >
+                      <MessageSquare size={12} />
+                    </button>
                     <button
                       type="button"
                       className={`folder-sort-action${

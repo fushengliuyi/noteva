@@ -539,7 +539,7 @@ export function useBlockSelection({
             : null;
       if (
         element?.closest(
-          ".block-menu, .block-handle, .fold-anchor, .table-controls-layer, .table-drag-indicator",
+          ".block-menu, .block-handle, .fold-anchor, .table-controls-layer, .table-drag-indicator, .comment-hover-card, .comment-margin-layer, .comment-margin-marker",
         )
       ) {
         // Keep the range alive across the focus shift that follows a click on
@@ -1039,7 +1039,13 @@ export function useBlockSelection({
       return;
     }
     const element = related instanceof Element ? related : null;
-    if (element?.closest(".block-menu, .block-handle, .fold-anchor")) return;
+    if (
+      element?.closest(
+        ".block-menu, .block-handle, .fold-anchor, .comment-hover-card, .comment-margin-layer, .comment-margin-marker",
+      )
+    ) {
+      return;
+    }
     clear();
   };
 
@@ -1181,7 +1187,7 @@ export function useBlockSelection({
             : null;
       if (
         element?.closest(
-          "input, textarea, select, [contenteditable='true']",
+          "input, textarea, select, [contenteditable='true'], .comment-hover-card, .comment-margin-layer, .comment-margin-marker",
         )
       ) {
         return;
@@ -1211,7 +1217,7 @@ export function useBlockSelection({
     if (!element) return false;
     if (
       element.closest(
-        ".noteva-prose, .frontmatter-card, button, a, input, textarea, select, .block-handle, .fold-anchor, .block-menu, .block-drop-indicator, .block-selection-layer, .floating-toolbar, .slash-menu, .wiki-menu, .find-replace-bar, .editor-find-bar, .table-context-bar, .image-width-bar, .html-block-bar, .table-controls-layer, .table-drag-indicator",
+        ".noteva-prose, .frontmatter-card, button, a, input, textarea, select, .block-handle, .fold-anchor, .block-menu, .block-drop-indicator, .block-selection-layer, .floating-toolbar, .slash-menu, .wiki-menu, .find-replace-bar, .editor-find-bar, .table-context-bar, .image-width-bar, .html-block-bar, .table-controls-layer, .table-drag-indicator, .comment-hover-card, .comment-margin-layer, .comment-margin-marker",
       )
     ) {
       return false;

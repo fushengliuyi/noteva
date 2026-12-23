@@ -27,11 +27,18 @@ import type {
   UnusedAsset,
 } from "../types/workspace";
 import type {
+  CommentAnchor,
+  CommentKind,
+  CommentRecord,
   CopiedImagePayload,
+  FolderCommentGroup,
+  FolderCommentsResult,
   MarkdownExportLocation,
   MarkdownExportPayload,
   NotevaIpcClient,
+  SaveCommentInput,
 } from "./commands";
+import { docPathKey } from "../core/paths";
 
 declare global {
   interface Window {
@@ -212,6 +219,30 @@ const tauriClient: NotevaIpcClient = {
       destDir,
       restoreAssets: restoreAssets ?? null,
     });
+  },
+
+  saveComment(input) {
+    return invoke<CommentRecord>("save_comment", { input });
+  },
+
+  listComments(docPath) {
+    return invoke<CommentRecord[]>("list_comments", { docPath });
+  },
+
+  resolveComment(id, resolved) {
+    return invoke<CommentRecord>("resolve_comment", { id, resolved });
+  },
+
+  deleteComment(id) {
+    return invoke<void>("delete_comment", { id });
+  },
+
+  relocateComment(id, anchor) {
+    return invoke<CommentRecord>("relocate_comment", { id, anchor });
+  },
+
+  listFolderComments(rootPath) {
+    return invoke<FolderCommentsResult>("list_folder_comments", { rootPath });
   },
 
   listPinnedFiles() {
@@ -427,6 +458,89 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     path.replace(/\\/g, "/").toLowerCase();
   const sameMockPath = (a: string, b: string) =>
     normalizeMockPath(a) === normalizeMockPath(b);
+
+  const comments = new Map<string, CommentRecord>();
+  const commentOrder = new Map<string, number>();
+  let commentSeq = 0;
+
+  const displayMockDocPath = (path: string): string => {
+    let normalized = path.replace(/\\/g, "/");
+    if (/^\/\/\?\/[a-zA-Z]:\//.test(normalized)) normalized = normalized.slice(4);
+    return normalized.replace(/\/+$/, "");
+  };
+  const commentError = (code: string, message: string) =>
+    Object.assign(new Error(message), { code, message });
+  const cloneComment = (record: CommentRecord): CommentRecord => ({
+    ...record,
+    anchor: { ...record.anchor },
+  });
+  const normalizeMockCommentBody = (body: string): string => {
+    const trimmed = body.trim();
+    const length = Array.from(trimmed).length;
+    if (length === 0 || length > 4000) {
+      throw commentError("INVALID_COMMENT", "评论正文长度需为 1–4000 个字符");
+    }
+    return trimmed;
+  };
+  const validateMockAnchor = (anchor: CommentAnchor, kind: CommentKind) => {
+    if (!anchor || anchor.version !== 1) {
+      throw commentError("INVALID_COMMENT", "不支持的评论锚版本");
+    }
+    if (kind === "selection" && anchor.quote.trim().length === 0) {
+      throw commentError("INVALID_COMMENT", "选区评论引文不能为空");
+    }
+    if (
+      kind === "block" &&
+      (typeof anchor.blockOrdinal !== "number" ||
+        !Number.isInteger(anchor.blockOrdinal) ||
+        anchor.blockOrdinal < 0)
+    ) {
+      throw commentError("INVALID_COMMENT", "整块评论缺少块序号");
+    }
+  };
+  const compareMockComments = (a: CommentRecord, b: CommentRecord) => {
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+    return (commentOrder.get(a.id) ?? 0) - (commentOrder.get(b.id) ?? 0);
+  };
+  const listMockComments = (docPath: string): CommentRecord[] => {
+    const key = docPathKey(docPath);
+    return Array.from(comments.values())
+      .filter((record) => docPathKey(record.docPath) === key)
+      .sort(compareMockComments);
+  };
+  const keyUnder = (value: string, prefix: string) =>
+    value === prefix || value.startsWith(`${prefix}/`);
+  const remapMockCommentDocPath = (
+    stored: string,
+    oldPath: string,
+    newPath: string,
+  ): string | null => {
+    const oldDisplay = displayMockDocPath(oldPath);
+    const newDisplay = displayMockDocPath(newPath);
+    const storedDisplay = displayMockDocPath(stored);
+    if (docPathKey(storedDisplay) === docPathKey(oldDisplay)) return newDisplay;
+    const oldLower = oldDisplay.toLowerCase();
+    const storedLower = storedDisplay.toLowerCase();
+    if (storedLower.startsWith(`${oldLower}/`)) {
+      return `${newDisplay}${storedDisplay.slice(oldLower.length)}`;
+    }
+    return null;
+  };
+  const remapMockComments = (oldPath: string, newPath: string) => {
+    for (const record of comments.values()) {
+      const next = remapMockCommentDocPath(record.docPath, oldPath, newPath);
+      if (next) record.docPath = next;
+    }
+  };
+  const removeMockCommentsUnder = (prefixPath: string) => {
+    const prefixKey = docPathKey(prefixPath);
+    for (const [id, record] of Array.from(comments.entries())) {
+      if (keyUnder(docPathKey(record.docPath), prefixKey)) {
+        comments.delete(id);
+        commentOrder.delete(id);
+      }
+    }
+  };
 
   return {
     isDesktopRuntime: false,
@@ -680,6 +794,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         }
       }
       mockSortPrefs = renameSortStateUnder(mockSortPrefs, oldPath, newPath);
+      remapMockComments(oldPath, newPath);
       const idx = recents.findIndex((r) => r.path === oldPath);
       if (idx >= 0) recents.splice(idx, 1);
       const isDirRename = entries.length > 1 || !entries.some(([key]) => sameMockPath(key, oldPath));
@@ -735,6 +850,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         if (matchesPath(pinnedPaths[i])) pinnedPaths.splice(i, 1);
       }
       mockSortPrefs = removeSortStateUnder(mockSortPrefs, cleanPath);
+      removeMockCommentsUnder(cleanPath);
     },
 
     async movePathEntry(sourcePath, destDir, restoreAssets) {
@@ -796,6 +912,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         }
       }
       mockSortPrefs = renameSortStateUnder(mockSortPrefs, cleanSource, target);
+      remapMockComments(cleanSource, target);
       if (!isDir) remember(target);
       // Browser preview keeps the operation shape; resource migration and
       // Markdown rewriting are verified against the real Rust backend.
@@ -805,6 +922,191 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         updatedFiles: [],
         movedAssets: [],
         warnings: [],
+      };
+    },
+
+    async saveComment(input: SaveCommentInput) {
+      if (input.id) {
+        const existing = comments.get(input.id);
+        if (!existing) throw commentError("COMMENT_NOT_FOUND", "评论不存在");
+        const body = normalizeMockCommentBody(input.body);
+        const now = Date.now();
+        const updated: CommentRecord = { ...existing, body, updatedAt: now };
+        comments.set(existing.id, updated);
+        return cloneComment(updated);
+      }
+      const body = normalizeMockCommentBody(input.body);
+      const docPath = input.docPath;
+      if (!docPath || !/\.(?:md|markdown)$/i.test(displayMockDocPath(docPath))) {
+        throw commentError("INVALID_COMMENT", "仅 Markdown 文档支持评论");
+      }
+      const display = displayMockDocPath(docPath);
+      const docKey = docPathKey(display);
+      let kind: CommentKind;
+      let anchor: CommentAnchor;
+      let parentId: string | null = null;
+      if (input.parentId) {
+        const parent = comments.get(input.parentId);
+        if (!parent) throw commentError("INVALID_COMMENT", "回复的父评论不存在");
+        if (docPathKey(parent.docPath) !== docKey) {
+          throw commentError("INVALID_COMMENT", "回复的父评论不属于同一文档");
+        }
+        const top = parent.parentId ? comments.get(parent.parentId) : parent;
+        if (!top) throw commentError("INVALID_COMMENT", "回复的顶层评论不存在");
+        kind = top.kind;
+        anchor = { ...top.anchor };
+        parentId = top.id;
+      } else {
+        if (!input.kind || !["selection", "block", "document"].includes(input.kind)) {
+          throw commentError("INVALID_COMMENT", "不支持的评论类型");
+        }
+        if (!input.anchor) throw commentError("INVALID_COMMENT", "缺少评论锚");
+        kind = input.kind;
+        anchor = { ...input.anchor };
+        validateMockAnchor(anchor, kind);
+      }
+      const now = Date.now();
+      const id = `comment-${++commentSeq}`;
+      commentOrder.set(id, commentSeq);
+      const record: CommentRecord = {
+        id,
+        docPath: display,
+        kind,
+        anchor,
+        body,
+        author: "我",
+        createdAt: now,
+        updatedAt: now,
+        resolved: false,
+        resolvedAt: null,
+        parentId,
+      };
+      comments.set(id, record);
+      return cloneComment(record);
+    },
+
+    async listComments(docPath: string) {
+      return listMockComments(docPath).map(cloneComment);
+    },
+
+    async resolveComment(id: string, resolved: boolean) {
+      const existing = comments.get(id);
+      if (!existing) throw commentError("COMMENT_NOT_FOUND", "评论不存在");
+      if (existing.parentId !== null) {
+        throw commentError("INVALID_COMMENT", "只能解决或重新打开顶层评论");
+      }
+      const updated: CommentRecord = {
+        ...existing,
+        resolved,
+        resolvedAt: resolved ? Date.now() : null,
+      };
+      comments.set(id, updated);
+      return cloneComment(updated);
+    },
+
+    async deleteComment(id: string) {
+      const existing = comments.get(id);
+      if (!existing) throw commentError("COMMENT_NOT_FOUND", "评论不存在");
+      if (existing.parentId === null) {
+        for (const [replyId, record] of Array.from(comments.entries())) {
+          if (record.parentId === existing.id) {
+            comments.delete(replyId);
+            commentOrder.delete(replyId);
+          }
+        }
+      }
+      comments.delete(id);
+      commentOrder.delete(id);
+    },
+
+    async relocateComment(id: string, anchor: CommentAnchor) {
+      const existing = comments.get(id);
+      if (!existing) throw commentError("COMMENT_NOT_FOUND", "评论不存在");
+      if (existing.parentId !== null) {
+        throw commentError("INVALID_COMMENT", "只能重新定位顶层评论");
+      }
+      if (existing.kind === "document") {
+        throw commentError("INVALID_COMMENT", "整篇文档评论不支持重新定位");
+      }
+      validateMockAnchor(anchor, existing.kind);
+      const updated: CommentRecord = {
+        ...existing,
+        anchor: { ...anchor },
+        updatedAt: Date.now(),
+      };
+      comments.set(id, updated);
+      return cloneComment(updated);
+    },
+
+    async listFolderComments(rootPath: string) {
+      const normalizedRoot = displayMockDocPath(rootPath);
+      const rootKey = docPathKey(normalizedRoot);
+      const records = Array.from(comments.values()).filter((record) =>
+        keyUnder(docPathKey(record.docPath), rootKey),
+      );
+      const byDoc = new Map<string, CommentRecord[]>();
+      for (const record of records) {
+        const key = docPathKey(record.docPath);
+        const list = byDoc.get(key);
+        if (list) list.push(record);
+        else byDoc.set(key, [record]);
+      }
+      const groups: FolderCommentGroup[] = [];
+      let totalUnresolved = 0;
+      let totalResolved = 0;
+      for (const [, docRecords] of byDoc) {
+        docRecords.sort(compareMockComments);
+        const docPath = docRecords[0]?.docPath ?? "";
+        const rootIds = new Set(
+          docRecords.filter((record) => record.parentId === null).map((record) => record.id),
+        );
+        const replies = new Map<string, CommentRecord[]>();
+        const roots: CommentRecord[] = [];
+        for (const record of docRecords) {
+          if (record.parentId === null) {
+            roots.push(record);
+          } else if (rootIds.has(record.parentId)) {
+            const list = replies.get(record.parentId);
+            if (list) list.push(record);
+            else replies.set(record.parentId, [record]);
+          }
+        }
+        const unresolvedCount = roots.filter((root) => !root.resolved).length;
+        const resolvedCount = roots.filter((root) => root.resolved).length;
+        totalUnresolved += unresolvedCount;
+        totalResolved += resolvedCount;
+        roots.sort((a, b) => {
+          if (a.resolved !== b.resolved) return a.resolved ? 1 : -1;
+          return compareMockComments(a, b);
+        });
+        const ordered: CommentRecord[] = [];
+        for (const root of roots) {
+          ordered.push(root);
+          const threadReplies = (replies.get(root.id) ?? []).slice().sort(compareMockComments);
+          ordered.push(...threadReplies);
+        }
+        groups.push({
+          docPath,
+          unresolvedCount,
+          resolvedCount,
+          comments: ordered.map(cloneComment),
+        });
+      }
+      groups.sort((a, b) => {
+        if (b.unresolvedCount !== a.unresolvedCount) {
+          return b.unresolvedCount - a.unresolvedCount;
+        }
+        return docPathKey(a.docPath) < docPathKey(b.docPath)
+          ? -1
+          : docPathKey(a.docPath) > docPathKey(b.docPath)
+            ? 1
+            : 0;
+      });
+      return {
+        rootPath: normalizedRoot,
+        totalUnresolved,
+        totalResolved,
+        groups,
       };
     },
 

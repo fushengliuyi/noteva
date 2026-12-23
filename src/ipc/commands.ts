@@ -24,6 +24,46 @@ import type {
   SidebarSortMode,
   SidebarSortPrefs,
 } from "../core/fileTreeSort";
+import type { CommentAnchor, CommentKind } from "../core/commentAnchor";
+
+export type { CommentAnchor, CommentKind } from "../core/commentAnchor";
+
+export interface CommentRecord {
+  id: string;
+  docPath: string;
+  kind: CommentKind;
+  anchor: CommentAnchor;
+  body: string;
+  author: string;
+  createdAt: number;
+  updatedAt: number;
+  resolved: boolean;
+  resolvedAt: number | null;
+  parentId: string | null;
+}
+
+export interface SaveCommentInput {
+  id?: string;
+  docPath?: string;
+  kind?: CommentKind;
+  anchor?: CommentAnchor;
+  body: string;
+  parentId?: string | null;
+}
+
+export interface FolderCommentGroup {
+  docPath: string;
+  unresolvedCount: number;
+  resolvedCount: number;
+  comments: CommentRecord[];
+}
+
+export interface FolderCommentsResult {
+  rootPath: string;
+  totalUnresolved: number;
+  totalResolved: number;
+  groups: FolderCommentGroup[];
+}
 
 export interface MarkdownExportLocation {
   path: string;
@@ -197,4 +237,12 @@ export interface NotevaIpcClient {
   clearCrashDraft(path: string): Promise<void>;
 
   openNewWindow(): Promise<void>;
+
+  // Local document comments (AppData sidecar)
+  saveComment(input: SaveCommentInput): Promise<CommentRecord>;
+  listComments(docPath: string): Promise<CommentRecord[]>;
+  resolveComment(id: string, resolved: boolean): Promise<CommentRecord>;
+  deleteComment(id: string): Promise<void>;
+  relocateComment(id: string, anchor: CommentAnchor): Promise<CommentRecord>;
+  listFolderComments(rootPath: string): Promise<FolderCommentsResult>;
 }

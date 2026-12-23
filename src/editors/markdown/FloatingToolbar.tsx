@@ -4,10 +4,12 @@ import {
   Bold,
   CheckSquare,
   Code,
+  Crosshair,
   Highlighter,
   Italic,
   Link2,
   List,
+  MessageSquarePlus,
   Paintbrush,
   Quote,
   RemoveFormatting,
@@ -37,6 +39,10 @@ interface FloatingToolbarProps {
   onPainterClick: (detail: number) => void;
   /** Table row/column drag hides the text selection toolbar until a new selection. */
   tableDragActive?: boolean;
+  /** Comment entry on the selection toolbar: add a comment or relocate one. */
+  commentMode?: "add" | "relocate" | null;
+  commentDisabledReason?: string | null;
+  onCommentAction?: () => void;
 }
 
 export function FloatingToolbar({
@@ -56,6 +62,9 @@ export function FloatingToolbar({
   painterMode,
   onPainterClick,
   tableDragActive = false,
+  commentMode = null,
+  commentDisabledReason = null,
+  onCommentAction,
 }: FloatingToolbarProps) {
   return createPortal(
     bubbleState.visible && !readOnly && !tableDragActive ? (
@@ -208,6 +217,33 @@ export function FloatingToolbar({
             >
               <Link2 size={15} />
             </button>
+            {commentMode && (
+              <button
+                type="button"
+                className={`comment-toolbar-btn${
+                  commentMode === "relocate" ? " relocating" : ""
+                }`}
+                aria-label={
+                  commentMode === "relocate"
+                    ? "重新定位到此"
+                    : "添加评论（Ctrl+Alt+M）"
+                }
+                title={
+                  commentDisabledReason ??
+                  (commentMode === "relocate"
+                    ? "重新定位到此"
+                    : "添加评论（Ctrl+Alt+M）")
+                }
+                disabled={Boolean(commentDisabledReason) || !onCommentAction}
+                onClick={() => onCommentAction?.()}
+              >
+                {commentMode === "relocate" ? (
+                  <Crosshair size={15} />
+                ) : (
+                  <MessageSquarePlus size={15} />
+                )}
+              </button>
+            )}
             <button
               type="button"
               className={`painter-btn${

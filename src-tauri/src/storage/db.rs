@@ -172,6 +172,157 @@ fn relative_suffix(path: &str, prefix_key: &str) -> Option<String> {
     Some(parts[prefix_parts..].join("/"))
 }
 
+/// Normalized document identity used by the comments sidecar. Mirrors the
+/// frontend `docPathKey`: forward slashes, verbatim prefix stripped, UNC
+/// verbatim folded to `//`, trailing slashes dropped, ASCII/Unicode lowercase.
+pub fn comment_doc_key(display: &str) -> String {
+    let mut normalized = display.replace('\\', "/");
+    let lower_prefix = normalized.to_ascii_lowercase();
+    if lower_prefix.starts_with("//?/unc/") {
+        normalized = format!("//{}", &normalized[8..]);
+    } else if normalized.starts_with("//?/") {
+        normalized = normalized[4..].to_string();
+    }
+    normalized.trim_end_matches('/').to_lowercase()
+}
+
+/// Display path stored alongside a comment row: `display_root_path` rules with
+/// forward-slash separators. Never canonicalizes the path itself.
+pub fn comment_display_path(path: &str) -> String {
+    crate::security::display_root_path(Path::new(path)).replace('\\', "/")
+}
+
+pub const COMMENT_ANCHOR_VERSION: u32 = 1;
+pub const COMMENT_BODY_MAX: usize = 4000;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentAnchor {
+    pub version: u32,
+    pub quote: String,
+    pub prefix: String,
+    pub suffix: String,
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_ordinal: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_type: Option<String>,
+}
+
+pub fn default_comment_anchor() -> CommentAnchor {
+    CommentAnchor {
+        version: COMMENT_ANCHOR_VERSION,
+        quote: String::new(),
+        prefix: String::new(),
+        suffix: String::new(),
+        offset: 0,
+        block_ordinal: None,
+        block_type: None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentRecord {
+    pub id: String,
+    pub doc_path: String,
+    pub kind: String,
+    pub anchor: CommentAnchor,
+    pub body: String,
+    pub author: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub resolved: bool,
+    pub resolved_at: Option<i64>,
+    pub parent_id: Option<String>,
+}
+
+fn is_valid_comment_kind(kind: &str) -> bool {
+    matches!(kind, "selection" | "block" | "document")
+}
+
+fn normalize_comment_body(body: &str) -> Result<String, AppError> {
+    let trimmed = body.trim();
+    let count = trimmed.chars().count();
+    if count == 0 || count > COMMENT_BODY_MAX {
+        return Err(AppError::InvalidComment(format!(
+            "评论正文长度需为 1–{COMMENT_BODY_MAX} 个字符"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_comment_anchor(anchor: &CommentAnchor, kind: &str) -> Result<(), AppError> {
+    if anchor.version != COMMENT_ANCHOR_VERSION {
+        return Err(AppError::InvalidComment("不支持的评论锚版本".to_string()));
+    }
+    match kind {
+        "selection" => {
+            if anchor.quote.trim().is_empty() {
+                return Err(AppError::InvalidComment("选区评论引文不能为空".to_string()));
+            }
+        }
+        "block" => {
+            if anchor.block_ordinal.is_none() {
+                return Err(AppError::InvalidComment(
+                    "整块评论缺少块序号".to_string(),
+                ));
+            }
+        }
+        "document" => {}
+        _ => return Err(AppError::InvalidComment("不支持的评论类型".to_string())),
+    }
+    Ok(())
+}
+
+fn comment_anchor_from_json(raw: &str) -> CommentAnchor {
+    match serde_json::from_str::<CommentAnchor>(raw) {
+        Ok(anchor) if anchor.version == COMMENT_ANCHOR_VERSION => anchor,
+        _ => default_comment_anchor(),
+    }
+}
+
+fn parse_comment_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommentRecord> {
+    let anchor_json: String = row.get(3)?;
+    let resolved_int: i64 = row.get(8)?;
+    Ok(CommentRecord {
+        id: row.get(0)?,
+        doc_path: row.get(1)?,
+        kind: row.get(2)?,
+        anchor: comment_anchor_from_json(&anchor_json),
+        body: row.get(4)?,
+        author: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+        resolved: resolved_int != 0,
+        resolved_at: row.get(9)?,
+        parent_id: row.get(10)?,
+    })
+}
+
+const COMMENT_COLUMNS: &str = "id, doc_path, kind, anchor_json, body, author, created_at, updated_at, resolved, resolved_at, parent_id";
+
+fn fetch_comment_by_id(conn: &Connection, id: &str) -> Result<Option<CommentRecord>, AppError> {
+    let sql = format!("SELECT {COMMENT_COLUMNS} FROM comments WHERE id = ?1");
+    let record = conn
+        .query_row(&sql, params![id], parse_comment_row)
+        .optional()?;
+    Ok(record.filter(|record| is_valid_comment_kind(&record.kind)))
+}
+
+fn fetch_comment_with_key(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(CommentRecord, String)>, AppError> {
+    let record = fetch_comment_by_id(conn, id)?;
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let sql = "SELECT doc_key FROM comments WHERE id = ?1";
+    let doc_key: String = conn.query_row(sql, params![id], |row| row.get(0))?;
+    Ok(Some((record, doc_key)))
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -220,7 +371,23 @@ impl AppDb {
              CREATE TABLE IF NOT EXISTS document_created_times (
                  path_key          TEXT PRIMARY KEY,
                  created_ms        INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS comments (
+                 id                TEXT PRIMARY KEY,
+                 doc_key           TEXT NOT NULL,
+                 doc_path          TEXT NOT NULL,
+                 kind              TEXT NOT NULL CHECK (kind IN ('selection', 'block', 'document')),
+                 anchor_json       TEXT NOT NULL,
+                 body              TEXT NOT NULL,
+                 author            TEXT NOT NULL DEFAULT '我',
+                 created_at        INTEGER NOT NULL,
+                 updated_at        INTEGER NOT NULL,
+                 resolved          INTEGER NOT NULL DEFAULT 0 CHECK (resolved IN (0, 1)),
+                 resolved_at       INTEGER,
+                 parent_id         TEXT
+             );
+             CREATE INDEX IF NOT EXISTS comments_doc_key_idx ON comments(doc_key);
+             CREATE INDEX IF NOT EXISTS comments_parent_idx ON comments(parent_id);",
         )?;
 
         Ok(Self {
@@ -686,6 +853,294 @@ impl AppDb {
                     "DELETE FROM document_created_times WHERE path_key = ?1",
                     params![stored_key],
                 )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fetch a single comment record (root or reply). Invalid kinds are hidden.
+    pub fn get_comment(&self, id: &str) -> Result<Option<CommentRecord>, AppError> {
+        let conn = self.lock()?;
+        fetch_comment_by_id(&conn, id)
+    }
+
+    /// Create a top-level comment or a reply. Replies inherit the top-level
+    /// thread's kind and anchor; replies to replies are folded into the same
+    /// top-level thread (`parent_id` always points at the root).
+    pub fn create_comment(
+        &self,
+        doc_path: &str,
+        kind: &str,
+        anchor: &CommentAnchor,
+        body: &str,
+        parent_id: Option<&str>,
+    ) -> Result<CommentRecord, AppError> {
+        let body = normalize_comment_body(body)?;
+        let display = comment_display_path(doc_path);
+        let doc_key = comment_doc_key(&display);
+        let conn = self.lock()?;
+        let now = now_ms();
+        let id = uuid::Uuid::new_v4().to_string();
+        let (stored_kind, stored_anchor, stored_parent) = match parent_id {
+            Some(parent_id) => {
+                let parent = fetch_comment_with_key(&conn, parent_id)?.ok_or_else(|| {
+                    AppError::InvalidComment("回复的父评论不存在".to_string())
+                })?;
+                if parent.1 != doc_key {
+                    return Err(AppError::InvalidComment(
+                        "回复的父评论不属于同一文档".to_string(),
+                    ));
+                }
+                let top_id = parent
+                    .0
+                    .parent_id
+                    .clone()
+                    .unwrap_or_else(|| parent.0.id.clone());
+                let top = fetch_comment_by_id(&conn, &top_id)?.ok_or_else(|| {
+                    AppError::InvalidComment("回复的顶层评论不存在".to_string())
+                })?;
+                (
+                    top.kind,
+                    serde_json::to_string(&top.anchor).map_err(|e| {
+                        AppError::InvalidComment(format!("序列化评论锚失败：{e}"))
+                    })?,
+                    Some(top_id),
+                )
+            }
+            None => {
+                if !is_valid_comment_kind(kind) {
+                    return Err(AppError::InvalidComment("不支持的评论类型".to_string()));
+                }
+                validate_comment_anchor(anchor, kind)?;
+                let anchor_json = serde_json::to_string(anchor)
+                    .map_err(|e| AppError::InvalidComment(format!("序列化评论锚失败：{e}")))?;
+                (kind.to_string(), anchor_json, None)
+            }
+        };
+        conn.execute(
+            "INSERT INTO comments (
+                id, doc_key, doc_path, kind, anchor_json, body, author,
+                created_at, updated_at, resolved, resolved_at, parent_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '我', ?7, ?7, 0, NULL, ?8)",
+            params![
+                id,
+                doc_key,
+                display,
+                stored_kind,
+                stored_anchor,
+                body,
+                now,
+                stored_parent
+            ],
+        )?;
+        let anchor = comment_anchor_from_json(&stored_anchor);
+        Ok(CommentRecord {
+            id,
+            doc_path: display,
+            kind: stored_kind,
+            anchor,
+            body,
+            author: "我".to_string(),
+            created_at: now,
+            updated_at: now,
+            resolved: false,
+            resolved_at: None,
+            parent_id: stored_parent,
+        })
+    }
+
+    /// Edit only the body of an existing comment (root or reply).
+    pub fn update_comment_body(&self, id: &str, body: &str) -> Result<CommentRecord, AppError> {
+        let body = normalize_comment_body(body)?;
+        let conn = self.lock()?;
+        let existing = fetch_comment_by_id(&conn, id)?
+            .ok_or_else(|| AppError::CommentNotFound(format!("评论不存在：{id}")))?;
+        let now = now_ms();
+        conn.execute(
+            "UPDATE comments SET body = ?1, updated_at = ?2 WHERE id = ?3",
+            params![body, now, id],
+        )?;
+        Ok(CommentRecord {
+            body,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    /// Resolve or reopen a top-level thread. Replies cannot be resolved.
+    pub fn set_comment_resolved(
+        &self,
+        id: &str,
+        resolved: bool,
+    ) -> Result<CommentRecord, AppError> {
+        let conn = self.lock()?;
+        let existing = fetch_comment_by_id(&conn, id)?
+            .ok_or_else(|| AppError::CommentNotFound(format!("评论不存在：{id}")))?;
+        if existing.parent_id.is_some() {
+            return Err(AppError::InvalidComment("只能解决或重新打开顶层评论".to_string()));
+        }
+        let resolved_at = if resolved { Some(now_ms()) } else { None };
+        conn.execute(
+            "UPDATE comments SET resolved = ?1, resolved_at = ?2 WHERE id = ?3",
+            params![if resolved { 1i64 } else { 0i64 }, resolved_at, id],
+        )?;
+        Ok(CommentRecord {
+            resolved,
+            resolved_at,
+            ..existing
+        })
+    }
+
+    /// Hard-delete a comment; deleting a root also deletes its replies.
+    pub fn delete_comment(&self, id: &str) -> Result<(), AppError> {
+        let mut conn = self.lock()?;
+        let existing = fetch_comment_by_id(&conn, id)?
+            .ok_or_else(|| AppError::CommentNotFound(format!("评论不存在：{id}")))?;
+        let tx = conn.transaction()?;
+        if existing.parent_id.is_none() {
+            tx.execute("DELETE FROM comments WHERE parent_id = ?1", params![id])?;
+        }
+        tx.execute("DELETE FROM comments WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replace the anchor of a top-level, non-document comment.
+    pub fn relocate_comment(
+        &self,
+        id: &str,
+        anchor: &CommentAnchor,
+    ) -> Result<CommentRecord, AppError> {
+        let conn = self.lock()?;
+        let existing = fetch_comment_by_id(&conn, id)?
+            .ok_or_else(|| AppError::CommentNotFound(format!("评论不存在：{id}")))?;
+        if existing.parent_id.is_some() {
+            return Err(AppError::InvalidComment("只能重新定位顶层评论".to_string()));
+        }
+        if existing.kind == "document" {
+            return Err(AppError::InvalidComment("整篇文档评论不支持重新定位".to_string()));
+        }
+        validate_comment_anchor(anchor, &existing.kind)?;
+        let anchor_json = serde_json::to_string(anchor)
+            .map_err(|e| AppError::InvalidComment(format!("序列化评论锚失败：{e}")))?;
+        let now = now_ms();
+        conn.execute(
+            "UPDATE comments SET anchor_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![anchor_json, now, id],
+        )?;
+        Ok(CommentRecord {
+            anchor: anchor.clone(),
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    /// All comments (roots and replies) for one document path, oldest first.
+    pub fn list_comments(&self, doc_path: &str) -> Result<Vec<CommentRecord>, AppError> {
+        let doc_key = comment_doc_key(doc_path);
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {COMMENT_COLUMNS} FROM comments
+             WHERE doc_key = ?1 AND kind IN ('selection', 'block', 'document')
+             ORDER BY created_at ASC, rowid ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![doc_key], parse_comment_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Comments for every document strictly below (or equal to) a folder path.
+    /// Matching uses path-segment boundaries, so `C:/foo` never swallows
+    /// `C:/foobar`. Result is ordered by creation time then rowid.
+    pub fn list_comments_under_prefix(&self, prefix: &str) -> Result<Vec<CommentRecord>, AppError> {
+        let prefix_key = comment_doc_key(prefix);
+        if prefix_key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {COMMENT_COLUMNS}, doc_key FROM comments
+             WHERE kind IN ('selection', 'block', 'document')
+             ORDER BY created_at ASC, rowid ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            let key: String = row.get(11)?;
+            let record = parse_comment_row(row)?;
+            Ok((key, record))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (stored_key, record) = row?;
+            if relative_suffix(&stored_key, &prefix_key).is_some() {
+                out.push(record);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Keep comments attached to files and folders across rename/move.
+    pub fn rename_comments_under(
+        &self,
+        old_prefix: &str,
+        new_prefix: &str,
+    ) -> Result<(), AppError> {
+        let old_key = comment_doc_key(old_prefix);
+        if old_key.is_empty() || new_prefix.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, doc_key FROM comments")?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let base = new_prefix.trim_end_matches(['/', '\\']);
+        for (id, stored_key) in rows {
+            let Some(suffix) = relative_suffix(&stored_key, &old_key) else {
+                continue;
+            };
+            let updated_path = if suffix.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}/{suffix}")
+            };
+            let updated_key = comment_doc_key(&updated_path);
+            tx.execute(
+                "UPDATE comments SET doc_path = ?1, doc_key = ?2 WHERE id = ?3",
+                params![updated_path, updated_key, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove all comments under a trashed document or folder subtree.
+    pub fn remove_comments_under(&self, prefix: &str) -> Result<(), AppError> {
+        let prefix_key = comment_doc_key(prefix);
+        if prefix_key.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, doc_key FROM comments")?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        for (id, stored_key) in rows {
+            if relative_suffix(&stored_key, &prefix_key).is_some() {
+                tx.execute("DELETE FROM comments WHERE id = ?1", params![id])?;
             }
         }
         tx.commit()?;
@@ -1253,5 +1708,334 @@ mod tests {
         );
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn selection_anchor(quote: &str) -> CommentAnchor {
+        CommentAnchor {
+            version: 1,
+            quote: quote.to_string(),
+            prefix: "pre".to_string(),
+            suffix: "suf".to_string(),
+            offset: 4,
+            block_ordinal: None,
+            block_type: None,
+        }
+    }
+
+    fn block_anchor(quote: &str, ordinal: u32) -> CommentAnchor {
+        CommentAnchor {
+            version: 1,
+            quote: quote.to_string(),
+            prefix: String::new(),
+            suffix: String::new(),
+            offset: 0,
+            block_ordinal: Some(ordinal),
+            block_type: Some("paragraph".to_string()),
+        }
+    }
+
+    #[test]
+    fn comment_doc_key_normalizes_windows_and_unc_keys() {
+        assert_eq!(comment_doc_key(r"F:\Docs\A.md"), "f:/docs/a.md");
+        assert_eq!(comment_doc_key("f:/docs/A.md/"), "f:/docs/a.md");
+        assert_eq!(comment_doc_key("f:/docs//A.md/"), "f:/docs//a.md");
+        assert_eq!(comment_doc_key(r"\\?\F:\Docs\A.md"), "f:/docs/a.md");
+        assert_eq!(
+            comment_doc_key(r"\\?\UNC\Server\Share\A.md"),
+            "//server/share/a.md"
+        );
+        assert_eq!(
+            comment_doc_key(r"//?/unc/Server/Share/A.md"),
+            "//server/share/a.md"
+        );
+        assert_eq!(
+            comment_doc_key(r"\\Server\Share\A.md"),
+            "//server/share/a.md"
+        );
+    }
+
+    #[test]
+    fn comments_table_and_indexes_exist_for_fresh_and_legacy_databases() {
+        let (_dir, db) = temp_db();
+        {
+            let conn = db.lock().unwrap();
+            let table: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='comments'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(table, 1);
+            let indexes: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('comments_doc_key_idx', 'comments_parent_idx')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(indexes, 2);
+        }
+        let legacy_dir = std::env::temp_dir().join(format!("noteva-db-legacy-comments-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        {
+            let conn = Connection::open(legacy_dir.join("state.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE pinned_files (path TEXT PRIMARY KEY, pinned_at INTEGER NOT NULL);
+                 INSERT INTO pinned_files VALUES ('F:/Notes/a.md', 5);",
+            )
+            .unwrap();
+        }
+        let legacy = AppDb::open(&legacy_dir).unwrap();
+        assert_eq!(legacy.list_pinned_files().unwrap().len(), 1);
+        let conn = legacy.lock().unwrap();
+        let table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='comments'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, 1);
+    }
+
+    #[test]
+    fn comments_crud_replies_resolution_and_cascade_delete() {
+        let (_dir, db) = temp_db();
+        let first = db
+            .create_comment(r"F:\Docs\A.md", "selection", &selection_anchor("hello"), " root ", None)
+            .unwrap();
+        assert_eq!(first.doc_path, "F:/Docs/A.md");
+        assert_eq!(first.body, "root");
+        assert_eq!(first.author, "我");
+        assert_eq!(first.created_at, first.updated_at);
+        assert!(!first.resolved);
+        assert!(first.parent_id.is_none());
+
+        let reply = db
+            .create_comment(
+                "f:/docs/a.md",
+                "document",
+                &default_comment_anchor(),
+                "reply",
+                Some(&first.id),
+            )
+            .unwrap();
+        assert_eq!(reply.kind, "selection");
+        assert_eq!(reply.anchor.quote, "hello");
+        assert_eq!(reply.parent_id.as_deref(), Some(first.id.as_str()));
+
+        // Replies to replies fold into the same top-level thread.
+        let nested = db
+            .create_comment(
+                r"F:\Docs\A.md",
+                "document",
+                &default_comment_anchor(),
+                "nested",
+                Some(&reply.id),
+            )
+            .unwrap();
+        assert_eq!(nested.parent_id.as_deref(), Some(first.id.as_str()));
+
+        // Invalid bodies, kinds, parents and anchors are rejected with INVALID_COMMENT.
+        assert!(matches!(
+            db.create_comment("F:/Docs/A.md", "selection", &selection_anchor("q"), "   ", None),
+            Err(AppError::InvalidComment(_))
+        ));
+        let long_body = "字".repeat(4001);
+        assert!(matches!(
+            db.create_comment("F:/Docs/A.md", "selection", &selection_anchor("q"), &long_body, None),
+            Err(AppError::InvalidComment(_))
+        ));
+        assert!(matches!(
+            db.create_comment("F:/Docs/A.md", "bad", &selection_anchor("q"), "x", None),
+            Err(AppError::InvalidComment(_))
+        ));
+        assert!(matches!(
+            db.create_comment(r"F:\Docs\B.md", "selection", &selection_anchor("q"), "x", Some(&first.id)),
+            Err(AppError::InvalidComment(_))
+        ));
+        assert!(matches!(
+            db.create_comment("F:/Docs/A.md", "selection", &selection_anchor("q"), "x", Some("missing")),
+            Err(AppError::InvalidComment(_))
+        ));
+        assert!(matches!(
+            db.create_comment("F:/Docs/A.md", "selection", &selection_anchor(" "), "x", None),
+            Err(AppError::InvalidComment(_))
+        ));
+
+        let roots = db.list_comments("F:/Docs/A.md").unwrap();
+        assert_eq!(roots.len(), 3);
+        assert_eq!(roots[0].id, first.id);
+        assert_eq!(roots[1].id, reply.id);
+
+        let edited = db.update_comment_body(&reply.id, " updated ").unwrap();
+        assert_eq!(edited.body, "updated");
+        assert!(edited.updated_at >= edited.created_at);
+
+        assert!(matches!(
+            db.set_comment_resolved(&reply.id, true),
+            Err(AppError::InvalidComment(_))
+        ));
+        let resolved = db.set_comment_resolved(&first.id, true).unwrap();
+        assert!(resolved.resolved);
+        assert!(resolved.resolved_at.is_some());
+        assert_eq!(resolved.updated_at, first.updated_at);
+        let reopened = db.set_comment_resolved(&first.id, false).unwrap();
+        assert!(!reopened.resolved);
+        assert!(reopened.resolved_at.is_none());
+
+        // Relocating a top-level selection replaces the anchor and keeps state.
+        db.set_comment_resolved(&first.id, true).unwrap();
+        let relocated = db
+            .relocate_comment(&first.id, &selection_anchor("new quote"))
+            .unwrap();
+        assert_eq!(relocated.anchor.quote, "new quote");
+        assert!(relocated.resolved);
+        assert!(matches!(
+            db.relocate_comment(&reply.id, &selection_anchor("x")),
+            Err(AppError::InvalidComment(_))
+        ));
+
+        let document = db
+            .create_comment("F:/Docs/A.md", "document", &default_comment_anchor(), "doc", None)
+            .unwrap();
+        assert!(matches!(
+            db.relocate_comment(&document.id, &selection_anchor("x")),
+            Err(AppError::InvalidComment(_))
+        ));
+        let block = db
+            .create_comment("F:/Docs/A.md", "block", &block_anchor("", 2), "block", None)
+            .unwrap();
+        assert!(matches!(
+            db.relocate_comment(&block.id, &selection_anchor("x")),
+            Err(AppError::InvalidComment(_))
+        ));
+        assert!(matches!(
+            db.delete_comment("missing"),
+            Err(AppError::CommentNotFound(_))
+        ));
+
+        db.delete_comment(&first.id).unwrap();
+        let remaining = db.list_comments("F:/Docs/A.md").unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|record| record.id != first.id && record.id != reply.id));
+        assert!(db.get_comment(&reply.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn comments_tolerate_corrupt_anchors_without_losing_rows() {
+        let (_dir, db) = temp_db();
+        let created = db
+            .create_comment("F:/Docs/A.md", "selection", &selection_anchor("q"), "body", None)
+            .unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE comments SET anchor_json = '{not json' WHERE id = ?1",
+                params![created.id],
+            )
+            .unwrap();
+        }
+        let listed = db.list_comments("F:/Docs/A.md").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].anchor, default_comment_anchor());
+        assert_eq!(listed[0].kind, "selection");
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE comments SET anchor_json = '{\"version\":99,\"quote\":\"q\",\"prefix\":\"\",\"suffix\":\"\",\"offset\":0}' WHERE id = ?1",
+                params![created.id],
+            )
+            .unwrap();
+        }
+        let listed = db.list_comments("F:/Docs/A.md").unwrap();
+        assert_eq!(listed[0].anchor, default_comment_anchor());
+    }
+
+    #[test]
+    fn comments_follow_renames_and_removals_with_segment_boundaries() {
+        let (_dir, db) = temp_db();
+        let notes = db
+            .create_comment("F:/Notes/a.md", "selection", &selection_anchor("a"), "notes", None)
+            .unwrap();
+        let notes2 = db
+            .create_comment("F:/Notes2/b.md", "selection", &selection_anchor("b"), "notes2", None)
+            .unwrap();
+        let sub = db
+            .create_comment("F:/Notes/sub/c.md", "selection", &selection_anchor("c"), "sub", None)
+            .unwrap();
+        let unc = db
+            .create_comment(
+                r"//?/UNC/Server/Share/Notes/d.md",
+                "selection",
+                &selection_anchor("d"),
+                "unc",
+                None,
+            )
+            .unwrap();
+
+        // File rename updates only that document.
+        db.rename_comments_under("F:/Notes/a.md", "F:/Notes/renamed.md")
+            .unwrap();
+        assert!(db.list_comments("F:/Notes/a.md").unwrap().is_empty());
+        let moved = db.list_comments("F:/Notes/renamed.md").unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].doc_path, "F:/Notes/renamed.md");
+
+        // Case-only rename preserves the key but updates display casing.
+        db.rename_comments_under("F:/Notes/renamed.md", "F:/NOTES/RENAMED.md")
+            .unwrap();
+        let cased = db.list_comments("f:/notes/renamed.md").unwrap();
+        assert_eq!(cased[0].doc_path, "F:/NOTES/RENAMED.md");
+
+        // Folder rename leaves similarly-prefixed Notes2 untouched.
+        db.rename_comments_under("F:/Notes", "F:/Archive/Notes")
+            .unwrap();
+        assert!(db.list_comments("F:/Archive/Notes/renamed.md").unwrap().len() == 1);
+        assert!(db.list_comments("F:/Archive/Notes/sub/c.md").unwrap().len() == 1);
+        assert_eq!(db.list_comments("F:/Notes2/b.md").unwrap()[0].id, notes2.id);
+        assert!(db.list_comments_under_prefix("F:/Notes").unwrap().is_empty());
+        let moved_sub = db.list_comments("F:/Archive/Notes/sub/c.md").unwrap();
+        assert_eq!(moved_sub[0].id, sub.id);
+        // Unrelated Notes row is still findable under its new path.
+        assert_eq!(
+            db.list_comments("F:/Archive/Notes/renamed.md").unwrap()[0].id,
+            notes.id
+        );
+        // UNC verbatim row remains under its original display path.
+        assert_eq!(
+            db.list_comments(r"\\?\UNC\Server\Share\Notes\d.md").unwrap()[0].id,
+            unc.id
+        );
+
+        // Prefix boundary: F:/Notes never swallows F:/Notes2.
+        let under = db.list_comments_under_prefix("F:/Archive/Notes").unwrap();
+        assert_eq!(under.len(), 2);
+        assert!(under.iter().all(|record| record.id != notes2.id));
+
+        // Folder trash removes its subtree only.
+        db.remove_comments_under("F:/Archive/Notes").unwrap();
+        assert!(db.list_comments("F:/Archive/Notes/sub/c.md").unwrap().is_empty());
+        assert_eq!(db.list_comments("F:/Notes2/b.md").unwrap().len(), 1);
+
+        // File trash removes exact file only.
+        db.create_comment("F:/Notes2/other.md", "selection", &selection_anchor("o"), "o", None)
+            .unwrap();
+        db.remove_comments_under("F:/Notes2/other.md").unwrap();
+        assert!(db.list_comments("F:/Notes2/other.md").unwrap().is_empty());
+        assert_eq!(db.list_comments("F:/Notes2/b.md").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn comments_under_prefix_never_matches_sibling_prefix() {
+        let (_dir, db) = temp_db();
+        db.create_comment("C:/foo/a.md", "selection", &selection_anchor("a"), "a", None)
+            .unwrap();
+        db.create_comment("C:/foobar/b.md", "selection", &selection_anchor("b"), "b", None)
+            .unwrap();
+        let records = db.list_comments_under_prefix("C:/foo").unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].doc_path, "C:/foo/a.md");
     }
 }

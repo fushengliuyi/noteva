@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  docPathKey,
   isRelativeMarkdownLink,
   parentDirOf,
   resolveDocumentLink,
@@ -69,5 +70,26 @@ describe("parentDirOf", () => {
   it("returns the containing folder with forward slashes", () => {
     expect(parentDirOf("F:\\notes\\a.md")).toBe("F:/notes");
     expect(parentDirOf("a.md")).toBe("");
+  });
+});
+
+describe("docPathKey", () => {
+  it("normalizes separators, trailing slashes and case", () => {
+    expect(docPathKey("F:\\Notes\\Doc.MD")).toBe("f:/notes/doc.md");
+    expect(docPathKey("f:/notes/doc.md/")).toBe("f:/notes/doc.md");
+    expect(docPathKey("F:/Notes")).toBe(docPathKey("f:/notes/"));
+  });
+
+  it("strips the Windows verbatim prefix for drive paths", () => {
+    expect(docPathKey("\\\\?\\F:\\Notes\\Doc.md")).toBe("f:/notes/doc.md");
+    expect(docPathKey("//?/F:/Notes/Doc.md")).toBe("f:/notes/doc.md");
+  });
+
+  it("folds verbatim UNC paths to the plain UNC key", () => {
+    expect(docPathKey("\\\\?\\UNC\\Server\\Share\\Doc.md")).toBe("//server/share/doc.md");
+    expect(docPathKey("//?/UNC/Server/Share/Doc.md/")).toBe(
+      docPathKey("//server/share/doc.md"),
+    );
+    expect(docPathKey("\\\\Server\\Share\\Doc.md")).toBe("//server/share/doc.md");
   });
 });
