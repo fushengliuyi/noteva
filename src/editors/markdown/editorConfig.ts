@@ -46,6 +46,9 @@ import { NotevaCodeBlock } from "../extensions/CodeBlockView";
 import { mdLowlight } from "../extensions/lowlight";
 import { NotevaListItem } from "../extensions/NotevaListItem";
 import { ParagraphFocus } from "../extensions/ParagraphFocus";
+import { HeadingFold } from "../extensions/HeadingFold";
+import { HeadingNumbering } from "../extensions/HeadingNumbering";
+import { DocInfoRow } from "../extensions/DocInfoRow";
 import { EmptyLineHint } from "../extensions/EmptyLineHint";
 import { MathBlock, MathInline } from "../extensions/MathNode";
 import { TocBlock } from "../extensions/TocBlock";
@@ -405,6 +408,9 @@ export function buildEditorConfig(
       CalloutBlockquote,
       FindHighlightExtension,
       ParagraphFocus,
+      HeadingFold,
+      HeadingNumbering,
+      DocInfoRow,
       EmptyLineHint,
       MathInline,
       MathBlock,

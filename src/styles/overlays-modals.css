@@ -597,6 +597,26 @@
   cursor: grabbing;
 }
 
+/* Fold toggle joins the flex rail before `+`; the anchor left already reserves
+   its 21px width so `+` and the grip keep their exact screen coordinates. */
+.block-handle.fold-only .fold-toggle-btn {
+  margin: 0;
+}
+
+/* Persistent arrow for folded headings while not hovered. */
+.fold-anchor {
+  position: fixed;
+  z-index: 54;
+  display: flex;
+  align-items: center;
+  opacity: 0.78;
+  transition: opacity 0.12s ease;
+}
+
+.fold-anchor:hover {
+  opacity: 1;
+}
+
 .block-menu {
   position: fixed;
   z-index: 56;

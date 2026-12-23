@@ -45,6 +45,8 @@ export interface BlockAnchor {
   pos: number;
   top: number;
   left: number;
+  /** Set when the hovered block is a foldable top-level heading. */
+  fold?: { pos: number; folded: boolean };
 }
 
 export interface BlockDropLine {

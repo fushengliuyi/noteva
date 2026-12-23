@@ -2279,3 +2279,45 @@ code.noteva-raw-html-fallback {
 .md-editor-scroll.is-reading .noteva-prose [data-type="taskList"] input {
   pointer-events: none;
 }
+
+/* Heading fold: hidden blocks stay in the document (serialization and export
+   are untouched) and are only removed from layout by the view layer. */
+.md-fold-hidden {
+  display: none;
+}
+
+.fold-hint {
+  margin-left: 10px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  vertical-align: 0.15em;
+  cursor: pointer;
+  user-select: none;
+}
+
+.fold-hint:hover {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+/* Document info row: lightweight secondary text below the big title. */
+.doc-info-row {
+  margin: -14px 0 20px;
+  padding: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  user-select: none;
+  cursor: default;
+}
+
+.doc-info-row.doc-info-top {
+  margin: 0 0 16px;
+}

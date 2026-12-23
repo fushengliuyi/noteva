@@ -11,11 +11,16 @@ import { tiptapJsonToMarkdown } from "../../core/markdownCodec";
 import type { CalloutType } from "../extensions/Callout";
 import {
   BLOCK_HANDLE_HALF,
+  blockHandleLeft,
   domTopLevelBlocks,
   firstLineCenter,
   type EditorInstance,
 } from "./helpers";
 import type { BlockAnchor, BlockDropLine, SlashState } from "./types";
+import {
+  computeHeadingFold,
+  isHeadingFolded,
+} from "../extensions/HeadingFold";
 
 interface UseBlockHandlesOptions {
   editor: EditorInstance | null;
@@ -81,7 +86,7 @@ export function useBlockHandles({
   };
 
   const handleBlockMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (readOnly || immersiveFocus || blockMenu) return;
+    if (immersiveFocus || blockMenu) return;
     const instance = editorRef.current;
     if (!instance) return;
     const doc = instance.state.doc;
@@ -101,17 +106,30 @@ export function useBlockHandles({
       setBlockHandle((prev) => (prev ? null : prev));
       return;
     }
+    const foldable = computeHeadingFold(doc, block.pos);
+    // Read-only / reading mode keeps only the fold arrow; other blocks show
+    // no hover handle at all.
+    if (readOnly && !foldable) {
+      setBlockHandle((prev) => (prev ? null : prev));
+      return;
+    }
     const rect = block.el.getBoundingClientRect();
-    const next = {
+    const fold = foldable
+      ? { pos: foldable.pos, folded: isHeadingFolded(instance.state, foldable.pos) }
+      : undefined;
+    const next: BlockAnchor = {
       pos: block.pos,
       top: Math.max(4, firstLineCenter(block.el) - BLOCK_HANDLE_HALF),
-      left: Math.max(6, rect.left - 42),
+      left: blockHandleLeft(rect.left, foldable !== null),
+      ...(fold ? { fold } : {}),
     };
     setBlockHandle((prev) =>
       prev &&
       prev.pos === next.pos &&
       Math.abs(prev.top - next.top) < 1 &&
-      Math.abs(prev.left - next.left) < 1
+      Math.abs(prev.left - next.left) < 1 &&
+      prev.fold?.pos === next.fold?.pos &&
+      prev.fold?.folded === next.fold?.folded
         ? prev
         : next,
     );
@@ -121,14 +139,14 @@ export function useBlockHandles({
   const handleBlockHandleLeave = (e: React.MouseEvent<HTMLDivElement>) => {
     if (blockMenu) return;
     const related = e.relatedTarget instanceof Element ? e.relatedTarget : null;
-    if (related?.closest(".md-editor-scroll, .block-menu")) return;
+    if (related?.closest(".md-editor-scroll, .block-menu, .fold-anchor")) return;
     setBlockHandle(null);
   };
 
   /** Leaving the scroll container into the handle/menu portals keeps it alive. */
   const handleScrollMouseLeave = (e: React.MouseEvent<HTMLDivElement>) => {
     const related = e.relatedTarget instanceof Element ? e.relatedTarget : null;
-    if (related?.closest(".block-handle, .block-menu")) return;
+    if (related?.closest(".block-handle, .block-menu, .fold-anchor")) return;
     setBlockHandle(null);
   };
 

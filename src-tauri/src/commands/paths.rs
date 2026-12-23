@@ -261,6 +261,7 @@ fn migrate_document_path(db: &AppDb, old_link_path: &Path, new_link_path: &Path)
     let _ = db.record_recent_file(&new_display, name);
     let _ = db.rename_pinned_under(&old_display, &new_display);
     let _ = db.rename_sort_state_under(&old_display, &new_display);
+    let _ = db.rename_document_created_under(&old_display, &new_display);
 }
 
 fn remove_document_records(db: &AppDb, link_path: &Path) {
@@ -268,6 +269,7 @@ fn remove_document_records(db: &AppDb, link_path: &Path) {
     let _ = db.remove_recent_file(&display);
     let _ = db.remove_pinned_under(&display);
     let _ = db.remove_sort_state_under(&display);
+    let _ = db.remove_document_created_under(&display);
 }
 
 /// Authorize a folder path for sort-state IPC. `ensure_no_follow_final` keeps
@@ -379,7 +381,22 @@ pub async fn read_path_document(
     };
     // The document's own folder is the link's folder, not the target's.
     allow_asset_dir(&app, &checked.link_path);
-    run_blocking(move || read_text_document(&target)).await
+    let link_display = display_root_path(&checked.link_path);
+    let mut payload = run_blocking(move || read_text_document(&target)).await?;
+    // First-seen creation time is persisted in AppData state.db; the lock is
+    // scoped and dropped before this function returns (never across an await).
+    // Filesystems without a creation time fall back to the modification time.
+    let fs_created_ms = if payload.created_ms != 0 {
+        payload.created_ms
+    } else {
+        payload.modified_ms
+    };
+    if let Ok(db) = state.db.lock() {
+        if let Ok(effective) = db.record_document_created(&link_display, fs_created_ms) {
+            payload.created_ms = effective;
+        }
+    }
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -409,8 +426,9 @@ pub async fn write_path_document(
     }
 
     let link_path = checked.link_path;
+    let link_display = display_root_path(&link_path);
     let target_for_write = target;
-    let result = run_blocking(move || {
+    let mut result = run_blocking(move || {
         write_file_atomic(
             &target_for_write,
             &content,
@@ -424,6 +442,14 @@ pub async fn write_path_document(
     allow_asset_dir(&app, &link_path);
     if let Ok(db) = state.db.lock() {
         record_document_saved(&db, &link_path);
+        let fs_created_ms = if result.created_ms != 0 {
+            result.created_ms
+        } else {
+            result.modified_ms
+        };
+        if let Ok(effective) = db.record_document_created(&link_display, fs_created_ms) {
+            result.created_ms = effective;
+        }
     }
     Ok(result)
 }
@@ -1432,6 +1458,7 @@ pub async fn trash_unused_assets(
                 let _ = db.remove_recent_file(display);
                 let _ = db.remove_pinned_file(display);
                 let _ = db.remove_sort_state_under(display);
+                let _ = db.remove_document_created_under(display);
             }
         }
     }
@@ -2403,6 +2430,39 @@ mod tests {
             .folder_overrides
             .keys()
             .any(|key| key.ends_with("/guides") || key.ends_with("/guides/child")));
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn document_created_time_follows_migrate_and_remove_hooks() {
+        let root = temp_dir();
+        let db = temp_db(&root);
+        let old = root.join("old.md");
+        let moved = root.join("moved").join("old.md");
+        let old_display = display_root_path(&old);
+        let moved_display = display_root_path(&moved);
+
+        assert_eq!(
+            db.record_document_created(&old_display, 1_700_000_000_000)
+                .unwrap(),
+            1_700_000_000_000
+        );
+        migrate_document_path(&db, &old, &moved);
+        assert_eq!(
+            db.record_document_created(&moved_display, 42).unwrap(),
+            1_700_000_000_000
+        );
+        // Old key is gone, so a fresh file at the old path records its own time.
+        assert_eq!(
+            db.record_document_created(&old_display, 42).unwrap(),
+            42
+        );
+        remove_document_records(&db, &moved);
+        assert_eq!(
+            db.record_document_created(&moved_display, 99).unwrap(),
+            99
+        );
         drop(db);
         let _ = fs::remove_dir_all(&root);
     }

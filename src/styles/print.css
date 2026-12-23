@@ -23,6 +23,9 @@
   .slash-menu,
   .wiki-menu,
   .block-handle,
+  .fold-anchor,
+  .fold-hint,
+  .doc-info-row,
   .block-menu,
   .block-drop-indicator,
   .image-width-bar,
@@ -73,6 +76,11 @@
 
   .noteva-prose p.is-empty-active::before {
     content: none !important;
+  }
+
+  /* Folded blocks are hidden only in the editor view layer; print them all. */
+  .md-fold-hidden {
+    display: revert !important;
   }
 
   /* Note embeds degrade to their original `![[...]]` source on paper. */

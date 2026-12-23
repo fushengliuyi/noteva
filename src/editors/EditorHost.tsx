@@ -36,6 +36,14 @@ interface EditorHostProps {
   htmlPreviewMode?: boolean;
   typewriterMode: boolean;
   paragraphFocus?: boolean;
+  /** Preference: show the small created/modified info row under the title. */
+  showDocInfoRow?: boolean;
+  /** Document timestamps for the info row (untitled buffers show a hint). */
+  docInfo?: {
+    createdMs?: number | null;
+    modifiedMs?: number | null;
+    untitled?: boolean;
+  } | null;
   immersiveFocus?: boolean;
   /** Reading mode: read-only rendering with no editing chrome. */
   readingMode?: boolean;
@@ -101,6 +109,8 @@ export function EditorHost({
   htmlPreviewMode = false,
   typewriterMode,
   paragraphFocus = false,
+  showDocInfoRow = false,
+  docInfo = null,
   immersiveFocus = false,
   readingMode = false,
   addFrontmatterSeq = 0,
@@ -193,6 +203,8 @@ export function EditorHost({
                 readOnly={readOnly}
                 typewriterMode={typewriterMode}
                 paragraphFocus={paragraphFocus}
+                showDocInfoRow={showDocInfoRow}
+                docInfo={docInfo}
                 immersiveFocus={immersiveFocus}
                 readingMode={readingMode}
                 addFrontmatterSeq={addFrontmatterSeq}

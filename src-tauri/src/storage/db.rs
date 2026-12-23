@@ -216,6 +216,10 @@ impl AppDb {
              CREATE TABLE IF NOT EXISTS folder_sort_overrides (
                  folder_key        TEXT PRIMARY KEY,
                  mode              TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS document_created_times (
+                 path_key          TEXT PRIMARY KEY,
+                 created_ms        INTEGER NOT NULL
              );",
         )?;
 
@@ -587,6 +591,103 @@ impl AppDb {
 
         replace_manual_orders(&tx, &orders)?;
         replace_folder_overrides(&tx, &overrides)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// First-seen creation timestamp for a document path, where callers pass
+    /// the filesystem creation time or its modified-time fallback. Existing
+    /// records win, so atomic rewrites (which reset creation time on Windows)
+    /// cannot change it. Returns the effective value.
+    pub fn record_document_created(
+        &self,
+        path: &str,
+        fs_created_ms: u64,
+    ) -> Result<u64, AppError> {
+        let key = path_key(path);
+        if key.is_empty() {
+            return Ok(fs_created_ms);
+        }
+        let conn = self.lock()?;
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT created_ms FROM document_created_times WHERE path_key = ?1",
+                params![key],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(existing.max(0) as u64);
+        }
+        let stored = i64::try_from(fs_created_ms).unwrap_or(i64::MAX);
+        conn.execute(
+            "INSERT INTO document_created_times (path_key, created_ms) VALUES (?1, ?2)",
+            params![key, stored],
+        )?;
+        Ok(fs_created_ms)
+    }
+
+    /// Move first-seen creation records for a renamed/moved file or folder.
+    pub fn rename_document_created_under(
+        &self,
+        old_prefix: &str,
+        new_prefix: &str,
+    ) -> Result<(), AppError> {
+        let old_key = path_key(old_prefix);
+        let new_key = path_key(new_prefix);
+        if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let rows: Vec<(String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT path_key, created_ms FROM document_created_times",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        for (stored_key, value) in rows {
+            if !is_under_or_self(&stored_key, &old_key) {
+                continue;
+            }
+            let suffix = &stored_key[old_key.len()..];
+            tx.execute(
+                "DELETE FROM document_created_times WHERE path_key = ?1",
+                params![stored_key],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO document_created_times (path_key, created_ms) VALUES (?1, ?2)",
+                params![format!("{new_key}{suffix}"), value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove first-seen creation records for a deleted file/folder subtree.
+    pub fn remove_document_created_under(&self, prefix: &str) -> Result<(), AppError> {
+        let key = path_key(prefix);
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let rows: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT path_key FROM document_created_times")?;
+            let mapped = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        for stored_key in rows {
+            if is_under_or_self(&stored_key, &key) {
+                tx.execute(
+                    "DELETE FROM document_created_times WHERE path_key = ?1",
+                    params![stored_key],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1034,4 +1135,123 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+
+    #[test]
+    fn document_created_times_keep_first_seen_value() {
+        let (dir, db) = temp_db();
+        assert_eq!(
+            db.record_document_created(r"F:\Notes\a.md", 1_000).unwrap(),
+            1_000
+        );
+        // Repeated reads keep the original value even if fs created changes.
+        assert_eq!(
+            db.record_document_created("f:/notes/A.MD", 9_999).unwrap(),
+            1_000
+        );
+        // Callers fall back to the modified time before recording a first sight.
+        assert_eq!(
+            db.record_document_created(r"F:\Notes\b.md", 2_000).unwrap(),
+            2_000
+        );
+        // Both missing still records a stable value.
+        assert_eq!(
+            db.record_document_created(r"F:\Notes\c.md", 0).unwrap(),
+            0
+        );
+        assert_eq!(
+            db.record_document_created(r"F:\Notes\c.md", 5_000).unwrap(),
+            0
+        );
+        // Reopening keeps the records.
+        drop(db);
+        let reopened = AppDb::open(&dir).unwrap();
+        assert_eq!(
+            reopened.record_document_created(r"F:\Notes\a.md", 7).unwrap(),
+            1_000
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn document_created_times_follow_renames_and_removals() {
+        let (dir, db) = temp_db();
+        db.record_document_created(r"F:\Notes\sub\a.md", 100).unwrap();
+        db.record_document_created(r"F:\Notes\sub\b.md", 200).unwrap();
+        db.record_document_created(r"F:\Notes\other.md", 300).unwrap();
+
+        // File rename follows.
+        db.rename_document_created_under(r"F:\Notes\sub\a.md", r"F:\Notes\moved.md")
+            .unwrap();
+        assert_eq!(
+            db.record_document_created(r"F:\Notes\moved.md", 1).unwrap(),
+            100
+        );
+
+        // Folder move migrates all remaining descendants.
+        db.rename_document_created_under(r"F:\Notes\sub", r"F:\Vault\sub")
+            .unwrap();
+        assert_eq!(
+            db.record_document_created(r"F:\Vault\sub\b.md", 1).unwrap(),
+            200
+        );
+        // Removed prefix is forgotten (a new record takes the new value).
+        assert_eq!(
+            db.record_document_created(r"F:\Notes\sub\b.md", 500).unwrap(),
+            500
+        );
+        // Unrelated path untouched.
+        assert_eq!(
+            db.record_document_created(r"F:\Notes\other.md", 1).unwrap(),
+            300
+        );
+
+        // Removing a folder clears descendants.
+        db.remove_document_created_under(r"F:\Vault").unwrap();
+        assert_eq!(
+            db.record_document_created(r"F:\Vault\sub\b.md", 900).unwrap(),
+            900
+        );
+        assert_eq!(
+            db.record_document_created(r"F:\Notes\other.md", 1).unwrap(),
+            300
+        );
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn document_created_table_is_added_to_legacy_databases() {
+        let dir = std::env::temp_dir().join(format!("noteva-db-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("state.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE recent_files (
+                    path TEXT PRIMARY KEY,
+                    file_name TEXT NOT NULL,
+                    last_opened_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE manual_sort_orders (
+                    parent_key TEXT PRIMARY KEY,
+                    names TEXT NOT NULL
+                 );
+                 INSERT INTO recent_files (path, file_name, last_opened_at)
+                    VALUES ('F:\\Notes\\old.md', 'old.md', 1);",
+            )
+            .unwrap();
+        }
+        let db = AppDb::open(&dir).unwrap();
+        assert_eq!(db.list_recent_files().unwrap().len(), 1);
+        assert_eq!(
+            db.record_document_created(r"F:\Notes\old.md", 42).unwrap(),
+            42
+        );
+        assert_eq!(
+            db.record_document_created(r"F:\Notes\old.md", 43).unwrap(),
+            42
+        );
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

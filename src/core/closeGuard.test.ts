@@ -40,6 +40,7 @@ function savedOutcome(target: DocumentSession): SaveOutcome {
     sha256: "next-sha",
     sizeBytes: 5,
     modifiedMs: 10,
+    createdMs: 5,
     savedAt: 20,
     request: {
       key: target.key,

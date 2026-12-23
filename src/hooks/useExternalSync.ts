@@ -113,6 +113,8 @@ export function useExternalSync({
             encoding: fresh.encoding,
             eol: fresh.eol,
             sizeBytes: fresh.sizeBytes,
+            modifiedMs: fresh.modifiedMs,
+            createdMs: fresh.createdMs,
             isLargeFile: fresh.isLargeFile,
             isDirty: false,
             reloadVersion: t.reloadVersion + 1,

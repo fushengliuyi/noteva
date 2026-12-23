@@ -9,6 +9,10 @@ import type { FindSpan } from "../../core/find";
 import { ipc } from "../../ipc/bridge";
 import type { EditorInstance } from "./helpers";
 import { findHighlightKey, type FindRange } from "./extensions";
+import {
+  headingFoldKey,
+  unfoldPositionsForRange,
+} from "../extensions/HeadingFold";
 
 export interface FindReplaceApi {
   findOpen: boolean;
@@ -129,6 +133,19 @@ export function useFindReplace(
   ) => {
     const { tr } = instance.state;
     tr.setMeta(findHighlightKey, { matches, activeIndex });
+    if (matches.length > 0) {
+      const target = Math.min(Math.max(activeIndex, 0), matches.length - 1);
+      // A hit inside a folded heading's hidden blocks must be revealed in the
+      // same transaction; scroll only after the fold decorations are removed.
+      const unfoldPositions = unfoldPositionsForRange(
+        instance.state,
+        matches[target].from,
+        matches[target].to,
+      );
+      if (unfoldPositions.length > 0) {
+        tr.setMeta(headingFoldKey, { unfoldPositions });
+      }
+    }
     instance.view.dispatch(tr);
     if (scrollActive && matches.length > 0) {
       const target = Math.min(Math.max(activeIndex, 0), matches.length - 1);

@@ -4,6 +4,10 @@ import type { Node as PMNode } from "@tiptap/pm/model";
 import { findRangesInSpans } from "../../core/find";
 import type { FindSpan } from "../../core/find";
 import { findHighlightKey, type FindRange } from "./extensions";
+import {
+  headingFoldKey,
+  unfoldPositionsForRange,
+} from "../extensions/HeadingFold";
 import type { EditorInstance } from "./helpers";
 
 export interface JumpToLineTarget {
@@ -102,7 +106,17 @@ export function useJumpToMatch(
       const match = matches[Math.min(occurrence, matches.length - 1)];
       tr.setSelection(TextSelection.create(tr.doc, match.from, match.to));
       tr.setMeta(findHighlightKey, { matches: [match], activeIndex: 0 });
-      editor.view.dispatch(tr.scrollIntoView());
+      const unfoldPositions = unfoldPositionsForRange(
+        editor.state,
+        match.from,
+        match.to,
+      );
+      if (unfoldPositions.length > 0) {
+        tr.setMeta(headingFoldKey, { unfoldPositions });
+      }
+      editor.view.dispatch(tr);
+      // Scroll only after the unfold/highlight transaction updated the DOM.
+      editor.view.dispatch(editor.state.tr.scrollIntoView());
       highlightTimer = window.setTimeout(() => {
         const current = editorRef.current;
         if (!current || findOpenRef.current.open) return;
@@ -116,7 +130,16 @@ export function useJumpToMatch(
     } else {
       const pos = blockPosForLine(editor, target.line, sourceRef.current);
       tr.setSelection(TextSelection.near(tr.doc.resolve(pos), 1));
-      editor.view.dispatch(tr.scrollIntoView());
+      const unfoldPositions = unfoldPositionsForRange(
+        editor.state,
+        tr.selection.from,
+        tr.selection.to,
+      );
+      if (unfoldPositions.length > 0) {
+        tr.setMeta(headingFoldKey, { unfoldPositions });
+      }
+      editor.view.dispatch(tr);
+      editor.view.dispatch(editor.state.tr.scrollIntoView());
     }
     return () => {
       if (highlightTimer) window.clearTimeout(highlightTimer);

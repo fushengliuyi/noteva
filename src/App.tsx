@@ -81,6 +81,8 @@ export function App() {
     setParagraphFocus,
     typewriterMode,
     setTypewriterMode,
+    docInfoRow,
+    setDocInfoRow,
     pageWidth,
     editorZoom,
     theme,
@@ -372,6 +374,12 @@ export function App() {
                       )}
                       typewriterMode={typewriterMode}
                       paragraphFocus={paragraphFocus}
+                      showDocInfoRow={docInfoRow}
+                      docInfo={{
+                        createdMs: session.createdMs ?? null,
+                        modifiedMs: session.modifiedMs ?? null,
+                        untitled: !session.path,
+                      }}
                       immersiveFocus={focusMode && isActivePane && visible}
                       readingMode={
                         readingMode &&
@@ -646,6 +654,13 @@ export function App() {
       keywords: ["typewriter", "daziji"],
       state: typewriterMode ? "开" : "关",
       run: () => setTypewriterMode((v) => !v),
+    },
+    {
+      id: "palette.doc-info-row",
+      title: "切换文档信息行",
+      keywords: ["doc info", "document info", "文档信息", "信息行"],
+      state: docInfoRow ? "开" : "关",
+      run: () => setDocInfoRow((v) => !v),
     },
     {
       id: "palette.outline",
@@ -977,6 +992,7 @@ export function App() {
           focusMode={focusMode}
           paragraphFocus={paragraphFocus}
           typewriterMode={typewriterMode}
+          docInfoRow={docInfoRow}
           pageWidth={pageWidth}
           editorZoom={editorZoom}
           readingMode={readingMode}
@@ -999,6 +1015,7 @@ export function App() {
           onToggleFocusMode={() => setFocusMode((v) => !v)}
           onToggleParagraphFocus={() => setParagraphFocus((v) => !v)}
           onToggleTypewriterMode={() => setTypewriterMode((v) => !v)}
+          onToggleDocInfoRow={() => setDocInfoRow((v) => !v)}
           onCyclePageWidth={cyclePageWidth}
           onResetEditorZoom={resetEditorZoom}
           onOpenShortcuts={() => setShortcutsOpen(true)}

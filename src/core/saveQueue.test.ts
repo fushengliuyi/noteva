@@ -103,6 +103,7 @@ describe("SaveCoordinator", () => {
       sha256: "sha-A",
       sizeBytes: 1,
       modifiedMs: 10,
+      createdMs: 5,
     });
     await flushMicrotasks();
 
@@ -115,6 +116,7 @@ describe("SaveCoordinator", () => {
       sha256: "sha-C",
       sizeBytes: 3,
       modifiedMs: 20,
+      createdMs: 15,
     });
     const [firstOutcome, secondOutcome, thirdOutcome] = await Promise.all([
       first,
@@ -156,12 +158,14 @@ describe("SaveCoordinator", () => {
       sha256: "sha-B",
       sizeBytes: 2,
       modifiedMs: 2,
+      createdMs: 2,
     });
     await flushMicrotasks();
     calls[0].deferred.resolve({
       sha256: "sha-A",
       sizeBytes: 1,
       modifiedMs: 1,
+      createdMs: 1,
     });
 
     const [outcomeA, outcomeB] = await Promise.all([first, second]);
@@ -199,6 +203,7 @@ describe("SaveCoordinator", () => {
       sha256: "sha-B",
       sizeBytes: 2,
       modifiedMs: 2,
+      createdMs: 2,
     });
     const [firstOutcome, overwriteOutcome] = await Promise.all([
       first,

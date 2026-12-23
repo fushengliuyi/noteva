@@ -6,6 +6,8 @@ import {
   ArrowUp,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Copy,
   GripVertical,
@@ -25,6 +27,12 @@ import {
 } from "lucide-react";
 import type { BlockAnchor, BlockDropLine } from "./types";
 
+interface FoldAnchor {
+  pos: number;
+  top: number;
+  left: number;
+}
+
 interface BlockHandleOverlayProps {
   blockHandle: BlockAnchor | null;
   blockMenu: BlockAnchor | null;
@@ -34,6 +42,9 @@ interface BlockHandleOverlayProps {
   menuBlockIndex: number;
   menuBlockCount: number;
   menuBlockIsTextblock: boolean;
+  /** Persistent arrows for folded headings (shown even without hover). */
+  foldAnchors: FoldAnchor[];
+  onToggleFold: (pos: number) => void;
   onBlockHandleLeave: (e: MouseEvent<HTMLDivElement>) => void;
   onPlusClick: () => void;
   onOpenBlockMenu: () => void;
@@ -57,6 +68,8 @@ export function BlockHandleOverlay({
   menuBlockIndex,
   menuBlockCount,
   menuBlockIsTextblock,
+  foldAnchors,
+  onToggleFold,
   onBlockHandleLeave,
   onPlusClick,
   onOpenBlockMenu,
@@ -70,36 +83,103 @@ export function BlockHandleOverlay({
   copyBlockMarkdown,
   deleteBlock,
 }: BlockHandleOverlayProps) {
+  const foldButton = (
+    fold: { pos: number; folded: boolean },
+    extraClass = "",
+  ) => (
+    <button
+      type="button"
+      className={`block-handle-btn fold-toggle-btn${extraClass ? ` ${extraClass}` : ""}`}
+      aria-expanded={!fold.folded}
+      aria-label={fold.folded ? "展开此标题" : "折叠此标题"}
+      title={fold.folded ? "展开此标题" : "折叠此标题"}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onToggleFold(fold.pos);
+      }}
+      draggable={false}
+    >
+      {fold.folded ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+    </button>
+  );
+
   return (
     <>
       {createPortal(
-        blockHandle && !readOnly && !immersiveFocus ? (
-          <div
-            className="block-handle"
-            style={{ top: blockHandle.top, left: blockHandle.left }}
-            onMouseLeave={onBlockHandleLeave}
-          >
-            <button
-              type="button"
-              className="block-handle-btn"
-              title="插入内容块"
-              onClick={onPlusClick}
+        blockHandle && !immersiveFocus ? (
+          readOnly ? (
+            blockHandle.fold ? (
+              <div
+                className="block-handle fold-only"
+                style={{ top: blockHandle.top, left: blockHandle.left }}
+                onMouseLeave={onBlockHandleLeave}
+              >
+                {foldButton(blockHandle.fold)}
+              </div>
+            ) : null
+          ) : (
+            <div
+              className="block-handle"
+              style={{ top: blockHandle.top, left: blockHandle.left }}
+              onMouseLeave={onBlockHandleLeave}
             >
-              <Plus size={13} />
-            </button>
-            <button
-              type="button"
-              className="block-handle-btn grip"
-              title="拖动排序，或打开块菜单"
-              onClick={onOpenBlockMenu}
-              draggable
-              onDragStart={onStartBlockDrag}
-              onDragEnd={onEndBlockDrag}
-            >
-              <GripVertical size={13} />
-            </button>
-          </div>
+              {blockHandle.fold ? foldButton(blockHandle.fold) : null}
+              <button
+                type="button"
+                className="block-handle-btn"
+                title="插入内容块"
+                onClick={onPlusClick}
+              >
+                <Plus size={13} />
+              </button>
+              <button
+                type="button"
+                className="block-handle-btn grip"
+                title="拖动排序，或打开块菜单"
+                onClick={onOpenBlockMenu}
+                draggable
+                onDragStart={onStartBlockDrag}
+                onDragEnd={onEndBlockDrag}
+              >
+                <GripVertical size={13} />
+              </button>
+            </div>
+          )
         ) : null,
+        document.body,
+      )}
+
+      {createPortal(
+        !immersiveFocus
+          ? foldAnchors.map((anchor) =>
+              blockHandle?.fold?.pos === anchor.pos ? null : (
+                <div
+                  key={`fold-anchor-${anchor.pos}`}
+                  className="fold-anchor"
+                  style={{ top: anchor.top, left: anchor.left }}
+                >
+                  <button
+                    type="button"
+                    className="block-handle-btn fold-toggle-btn persistent"
+                    aria-expanded={false}
+                    aria-label="展开此标题"
+                    title="展开此标题"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      onToggleFold(anchor.pos);
+                    }}
+                    draggable={false}
+                  >
+                    <ChevronRight size={13} />
+                  </button>
+                </div>
+              ),
+            )
+          : null,
         document.body,
       )}
 

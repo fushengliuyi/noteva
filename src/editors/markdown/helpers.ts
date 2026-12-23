@@ -228,6 +228,22 @@ export function parseTableSize(query: string): { rows: number; cols: number } {
 
 /** Half of the 22px block handle, used to centre it on a block's first line. */
 export const BLOCK_HANDLE_HALF = 11;
+/** Width of the `+` and grip pair plus their 2px gap. */
+export const BLOCK_HANDLE_BASE_OFFSET = 42;
+/** Width added left of the handle by the 19px fold button and its 2px gap. */
+export const FOLD_TOGGLE_OFFSET = 21;
+
+/**
+ * Viewport x for the hover rail left of a block. Foldable headings reserve one
+ * extra button width so the fold arrow stays on-screen under narrow panes and
+ * the existing `+`/grip keep their coordinates unchanged whenever unclamped.
+ */
+export function blockHandleLeft(rectLeft: number, withFoldToggle = false): number {
+  return Math.max(
+    6,
+    rectLeft - BLOCK_HANDLE_BASE_OFFSET - (withFoldToggle ? FOLD_TOGGLE_OFFSET : 0),
+  );
+}
 /** Conservative floating-toolbar width before the real width is measured. */
 export const BUBBLE_WIDTH_EST = 480;
 /** Keep the floating toolbar clear of the 40–44px top bar. */

@@ -96,6 +96,8 @@ export function useAutoSave({
           ...t,
           diskSha256: completion.sha256,
           sizeBytes: completion.sizeBytes,
+          modifiedMs: completion.modifiedMs,
+          createdMs: completion.createdMs,
           isDirty: !stillMatching,
           saveState: stillMatching && !hasPending ? "saved" : "dirty",
           lastSavedAt: now,

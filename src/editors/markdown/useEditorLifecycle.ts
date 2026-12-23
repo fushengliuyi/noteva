@@ -11,6 +11,11 @@ import {
 import { markdownToHtml, tiptapJsonToMarkdown } from "../../core/markdownCodec";
 import { imageOptionsForPath, type EditorInstance } from "./helpers";
 import { resolveTableWheelScroll } from "./tableScroll";
+import {
+  headingFoldKey,
+  resetHeadingFolds,
+  unfoldPositionsForRange,
+} from "../extensions/HeadingFold";
 import type {
   BubbleState,
   ImageBarState,
@@ -237,6 +242,8 @@ export function useEditorLifecycle({
     );
     syncBlockContext(editor);
     closeSlash();
+    // A new document starts expanded: no fold positions carry over across tabs.
+    resetHeadingFolds(editor.view);
     // A new document starts with a clean find state and no stale highlights.
     resetFindForDoc(editor);
   }, [docKey, initialContent, readOnly, editor]);
@@ -306,12 +313,44 @@ export function useEditorLifecycle({
   useEffect(() => {
     if (!jumpToHeadingText || !scrollWrapRef.current) return;
     const label = jumpToHeadingText.text.trim().toLowerCase();
+    if (editor) {
+      const headingPositions: Array<{ pos: number; end: number }> = [];
+      editor.state.doc.forEach((node, offset) => {
+        if (
+          node.type.name === "heading" &&
+          node.textContent.trim().toLowerCase() === label
+        ) {
+          headingPositions.push({ pos: offset, end: offset + node.nodeSize });
+        }
+      });
+      const destination =
+        headingPositions[jumpToHeadingText.occurrence] ?? headingPositions[0];
+      if (destination) {
+        const unfoldPositions = unfoldPositionsForRange(
+          editor.state,
+          destination.pos,
+          destination.end,
+        );
+        if (unfoldPositions.length > 0) {
+          const tr = editor.state.tr
+            .setMeta(headingFoldKey, { unfoldPositions })
+            .setMeta("addToHistory", false);
+          editor.view.dispatch(tr);
+        }
+      }
+    }
+    // Query DOM after the unfold dispatch so a previously hidden heading has
+    // its layout box before scrolling into view.
     const matches = Array.from(
       scrollWrapRef.current.querySelectorAll("h1, h2, h3, h4, h5, h6"),
-    ).filter((el) => (el.textContent ?? "").trim().toLowerCase() === label);
-    const target = matches[jumpToHeadingText.occurrence];
+    ).filter(
+      (el) =>
+        (el.textContent ?? "").trim().toLowerCase() === label &&
+        !el.classList.contains("md-fold-hidden"),
+    );
+    const target = matches[jumpToHeadingText.occurrence] ?? matches[0];
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-  }, [jumpToHeadingText]);
+  }, [jumpToHeadingText, editor]);
 }

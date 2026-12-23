@@ -15,6 +15,7 @@ export const PANEL_WIDTH_KEY = "noteva-panel-widths";
 export const AUTO_CHECK_UPDATES_KEY = "noteva-auto-check-updates";
 export const PAGE_WIDTH_KEY = "noteva-page-width";
 export const EDITOR_ZOOM_KEY = "noteva-editor-zoom";
+export const DOC_INFO_ROW_KEY = "noteva-doc-info-row";
 export const IMAGE_PLACEMENT_KEY = "noteva-image-placement";
 export const IMAGE_PLACEMENT_LABELS: Record<ImagePlacement, string> = {
   beside: "跟随文档",
@@ -42,6 +43,22 @@ export const PAGE_WIDTH_CSS: Record<PageWidthMode, string> = {
 export const EDITOR_ZOOM_MIN = 0.8;
 export const EDITOR_ZOOM_MAX = 1.6;
 export const EDITOR_ZOOM_STEP = 0.05;
+
+export function loadDocInfoRow(): boolean {
+  try {
+    return localStorage.getItem(DOC_INFO_ROW_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function saveDocInfoRow(value: boolean): void {
+  try {
+    localStorage.setItem(DOC_INFO_ROW_KEY, value ? "true" : "false");
+  } catch {
+    // Persistence is a convenience; ignore storage failures.
+  }
+}
 
 export function loadPageWidth(): PageWidthMode {
   try {

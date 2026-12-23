@@ -24,6 +24,7 @@ pub struct ReadDocumentPayload {
     pub size_bytes: u64,
     pub is_large_file: bool,
     pub modified_ms: u64,
+    pub created_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,6 +33,7 @@ pub struct WriteDocumentPayload {
     pub sha256: String,
     pub size_bytes: u64,
     pub modified_ms: u64,
+    pub created_ms: u64,
 }
 
 /// Modification time in milliseconds since the Unix epoch (0 when the
@@ -44,6 +46,22 @@ pub fn modified_ms(metadata: &fs::Metadata) -> u64 {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Creation time in milliseconds since the Unix epoch, falling back to the
+/// modification time on platforms/filesystems that do not expose `created()`.
+/// Note: atomic renames change the creation time on Windows, so callers that
+/// need the first-seen time persist it in `state.db` instead of trusting this.
+pub fn created_ms(metadata: &fs::Metadata) -> u64 {
+    let modified = modified_ms(metadata);
+    created_ms_from(metadata.created().ok(), modified)
+}
+
+fn created_ms_from(created: Option<std::time::SystemTime>, modified: u64) -> u64 {
+    created
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(modified)
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -136,6 +154,7 @@ pub fn read_text_document(path: &Path) -> Result<ReadDocumentPayload, AppError> 
         size_bytes,
         is_large_file,
         modified_ms: modified_ms(&metadata),
+        created_ms: created_ms(&metadata),
     })
 }
 
@@ -234,6 +253,7 @@ pub fn write_file_atomic(
             sha256: new_sha,
             size_bytes: out_bytes.len() as u64,
             modified_ms: modified_ms(&metadata),
+            created_ms: created_ms(&metadata),
         });
     }
 
@@ -244,6 +264,7 @@ pub fn write_file_atomic(
         sha256: new_sha,
         size_bytes: out_bytes.len() as u64,
         modified_ms: modified_ms(&metadata),
+        created_ms: created_ms(&metadata),
     })
 }
 
@@ -613,6 +634,27 @@ mod tests {
         write_file_atomic(&path, &big, "lf", "utf-8", None).unwrap();
         assert_eq!(atomic_write_count(), writes_before + 1);
         assert_eq!(fs::read(&path).unwrap().len() as u64, MAX_RICH_EDIT_BYTES + 1);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn created_ms_from_falls_back_to_modified_when_created_missing() {
+        let modified = 1_700_000_000_123u64;
+        assert_eq!(created_ms_from(None, modified), modified);
+        let created = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_600_000_000_456);
+        assert_eq!(created_ms_from(Some(created), modified), 1_600_000_000_456);
+        let before_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(created_ms_from(Some(before_epoch), modified), modified);
+    }
+
+    #[test]
+    fn read_and_write_payloads_include_created_ms() {
+        let path = temp_file("created.txt", b"hello");
+        let read = read_text_document(&path).unwrap();
+        assert!(read.created_ms > 0 || read.created_ms == read.modified_ms);
+        let written = write_file_atomic(&path, "hello world", "lf", "utf-8", None).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(written.created_ms, created_ms(&metadata));
         cleanup(&path);
     }
 }

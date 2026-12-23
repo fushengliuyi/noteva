@@ -9,6 +9,7 @@ import {
   FileDown,
   FileText,
   FolderOpen,
+  Info,
   Keyboard,
   Maximize2,
   MoreHorizontal,
@@ -39,6 +40,7 @@ interface StatusBarProps {
   focusMode: boolean;
   paragraphFocus: boolean;
   typewriterMode: boolean;
+  docInfoRow: boolean;
   pageWidth: PageWidthMode;
   editorZoom: number;
   readingMode: boolean;
@@ -56,6 +58,7 @@ interface StatusBarProps {
   onToggleFocusMode: () => void;
   onToggleParagraphFocus: () => void;
   onToggleTypewriterMode: () => void;
+  onToggleDocInfoRow: () => void;
   onCyclePageWidth: () => void;
   onResetEditorZoom: () => void;
   onOpenShortcuts: () => void;
@@ -127,6 +130,7 @@ export function StatusBar({
   focusMode,
   paragraphFocus,
   typewriterMode,
+  docInfoRow,
   pageWidth,
   editorZoom,
   readingMode,
@@ -144,6 +148,7 @@ export function StatusBar({
   onToggleFocusMode,
   onToggleParagraphFocus,
   onToggleTypewriterMode,
+  onToggleDocInfoRow,
   onCyclePageWidth,
   onResetEditorZoom,
   onOpenShortcuts,
@@ -419,6 +424,11 @@ export function StatusBar({
                 <span className="status-menu-value">
                   {Math.round(editorZoom * 100)}%
                 </span>
+              </button>
+              <button type="button" onClick={runAndClose(onToggleDocInfoRow)}>
+                <Info size={13} />
+                <span>文档信息行</span>
+                {docInfoRow && <span className="status-menu-value">开</span>}
               </button>
               <div className="status-menu-divider" />
               <div className="status-menu-section">写作模式</div>

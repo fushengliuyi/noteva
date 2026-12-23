@@ -17,6 +17,7 @@ export interface SaveCompletion {
   sha256: string;
   sizeBytes: number;
   modifiedMs: number;
+  createdMs: number;
 }
 
 export type SaveFailure =

@@ -342,11 +342,13 @@ function createBrowserPreviewClient(): NotevaIpcClient {
   const drafts = new Map<string, CrashDraftRecord>();
   // In-memory stand-in for file mtimes so the mock payloads stay complete.
   const mtimes = new Map<string, number>();
+  const createdTimes = new Map<string, number>();
   {
     const base = Date.now() - 7 * 24 * 60 * 60 * 1000;
     let seq = 1;
     for (const path of files.keys()) {
       mtimes.set(path, base + seq * 60 * 60 * 1000);
+      createdTimes.set(path, base + seq * 60 * 60 * 1000);
       seq += 1;
     }
   }
@@ -576,6 +578,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         sizeBytes: new TextEncoder().encode(content).length,
         isLargeFile: false,
         modifiedMs: mtimes.get(path) ?? 0,
+        createdMs: createdTimes.get(path) ?? 0,
       };
     },
 
@@ -595,12 +598,15 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       const now = Date.now();
       files.set(path, content);
       mtimes.set(path, now);
+      const createdMs = createdTimes.get(path) ?? now;
+      createdTimes.set(path, createdMs);
       drafts.delete(path);
       remember(path);
       return {
         sha256: simpleHash(content),
         sizeBytes: new TextEncoder().encode(content).length,
         modifiedMs: now,
+        createdMs,
       };
     },
 

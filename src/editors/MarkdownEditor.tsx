@@ -18,7 +18,10 @@ import { pushToast } from "../core/toastStore";
 import type { WorkspaceNote } from "../types/workspace";
 import { alignTableColumnTransaction } from "./tableAlign";
 import {
+  BLOCK_HANDLE_HALF,
   BUBBLE_WIDTH_EST,
+  blockHandleLeft,
+  firstLineCenter,
   isNonTextBlock,
   type EditorInstance,
 } from "./markdown/helpers";
@@ -46,6 +49,15 @@ import { ImageOverlay } from "./markdown/ImageOverlay";
 import { HtmlBlockBar } from "./markdown/HtmlBlockBar";
 import type { BlockAnchor, BlockDropLine } from "./markdown/types";
 import { WORKSPACE_NOTES_CHANGED_EVENT } from "./extensions/NoteEmbed";
+import {
+  getFoldedHeadingInfos,
+  handleHeadingFoldKey,
+  toggleHeadingFold,
+} from "./extensions/HeadingFold";
+import {
+  getDocInfoRowState,
+  setDocInfoRowData,
+} from "./extensions/DocInfoRow";
 
 /**
  * Trailing debounce for serializing editor JSON to markdown. A typing burst or
@@ -76,6 +88,14 @@ interface MarkdownEditorProps {
   typewriterMode?: boolean;
   /** Dim all blocks except the one holding the caret (F8 / 段落专注). */
   paragraphFocus?: boolean;
+  /** Preference: show the small document info row under the title. */
+  showDocInfoRow?: boolean;
+  /** Created/modified timestamps backing the info row. */
+  docInfo?: {
+    createdMs?: number | null;
+    modifiedMs?: number | null;
+    untitled?: boolean;
+  } | null;
   /** Immersive focus hides every editing aid, block handles included. */
   immersiveFocus?: boolean;
   jumpToHeadingText?: {
@@ -131,6 +151,8 @@ export function MarkdownEditor({
   readOnly = false,
   typewriterMode = false,
   paragraphFocus = false,
+  showDocInfoRow = false,
+  docInfo = null,
   immersiveFocus = false,
   jumpToHeadingText,
   jumpToLine,
@@ -169,6 +191,9 @@ export function MarkdownEditor({
   const [blockDropLine, setBlockDropLine] = useState<BlockDropLine | null>(
     null,
   );
+  const [foldAnchors, setFoldAnchors] = useState<
+    Array<{ pos: number; top: number; left: number }>
+  >([]);
 
   const frontmatterRef = useRef<string | null>(initialSplit.frontmatter);
   frontmatterRef.current = frontmatter;
@@ -488,6 +513,94 @@ export function MarkdownEditor({
 
   editorRef.current = editor;
 
+  // Document info row: refresh through metadata-only transactions so the
+  // document content, dirty state and undo history stay untouched.
+  useEffect(() => {
+    if (!editor) return;
+    const desired = {
+      show: showDocInfoRow,
+      untitled: docInfo?.untitled ?? false,
+      createdMs: docInfo?.createdMs ?? null,
+      modifiedMs: docInfo?.modifiedMs ?? null,
+    };
+    const current = getDocInfoRowState(editor.state);
+    if (
+      current.show === desired.show &&
+      current.untitled === desired.untitled &&
+      current.createdMs === desired.createdMs &&
+      current.modifiedMs === desired.modifiedMs
+    ) {
+      return;
+    }
+    setDocInfoRowData(editor.view, desired);
+  }, [
+    editor,
+    showDocInfoRow,
+    docInfo?.untitled,
+    docInfo?.createdMs,
+    docInfo?.modifiedMs,
+  ]);
+
+  // Persistent fold arrows: resolve folded heading positions to viewport
+  // coordinates and refresh after fold/doc transactions, scrolling and resize.
+  useEffect(() => {
+    if (!editor) {
+      setFoldAnchors((prev) => (prev.length ? [] : prev));
+      return;
+    }
+    let frame = 0;
+    const measure = () => {
+      const view = editor.view;
+      if (!view) return;
+      const dom = view.dom;
+      const next: Array<{ pos: number; top: number; left: number }> = [];
+      for (const info of getFoldedHeadingInfos(editor.state)) {
+        const node = view.nodeDOM(info.pos);
+        if (!(node instanceof HTMLElement) || !dom.contains(node)) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        next.push({
+          pos: info.pos,
+          top: Math.max(4, firstLineCenter(node) - BLOCK_HANDLE_HALF),
+          left: blockHandleLeft(rect.left, true),
+        });
+      }
+      setFoldAnchors((prev) => {
+        if (prev.length === next.length) {
+          const same = prev.every((anchor, index) => {
+            const other = next[index];
+            return (
+              anchor.pos === other.pos &&
+              Math.abs(anchor.top - other.top) < 1 &&
+              Math.abs(anchor.left - other.left) < 1
+            );
+          });
+          if (same) return prev;
+        }
+        return next;
+      });
+    };
+    const schedule = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        measure();
+      });
+    };
+    const onTransaction = () => schedule();
+    editor.on("transaction", onTransaction);
+    const wrap = scrollWrapRef.current;
+    wrap?.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    schedule();
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      editor.off("transaction", onTransaction);
+      wrap?.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+    };
+  }, [editor]);
+
   // Reading mode: any typing/editing keystroke anywhere outside a text field
   // raises the "start editing" prompt, even when the document is not focused.
   useEffect(() => {
@@ -668,7 +781,7 @@ export function MarkdownEditor({
     editor,
     editorRef,
     readOnly: isReadOnly,
-    immersiveFocus: immersiveFocus || readingMode,
+    immersiveFocus,
     setSlashState: slash.setSlashState,
     focusDocEnd,
     blockHandle,
@@ -818,7 +931,7 @@ export function MarkdownEditor({
         onOpenTagRef.current(tag);
       }}
       onKeyDownCapture={(e) => {
-        if (!readingMode) return;
+        if (!readingMode && !isReadOnly) return;
         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (e.ctrlKey || e.metaKey || e.altKey) return;
         const target = e.target as HTMLElement | null;
@@ -829,6 +942,19 @@ export function MarkdownEditor({
         ) {
           return;
         }
+        // Fold controls work in read-only/reading mode too (the editor is not
+        // editable there, so guard the keys here before the edit-attempt path).
+        const foldView = editorRef.current?.view;
+        if (
+          foldView &&
+          (e.key === "Escape" || e.key === "Delete" || e.key === "Backspace") &&
+          handleHeadingFoldKey(foldView, e.nativeEvent)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        if (!readingMode) return;
         const isEditKey =
           e.key.length === 1 ||
           e.key === "Backspace" ||
@@ -912,16 +1038,22 @@ export function MarkdownEditor({
       />
       )}
 
-      {!readingMode && (
       <BlockHandleOverlay
         blockHandle={blockHandle}
         blockMenu={blockMenu}
         blockDropLine={blockDropLine}
         readOnly={isReadOnly}
-        immersiveFocus={immersiveFocus || readingMode}
+        immersiveFocus={immersiveFocus}
         menuBlockIndex={block.menuBlockIndex}
         menuBlockCount={block.menuBlockCount}
         menuBlockIsTextblock={block.menuBlockIsTextblock}
+        foldAnchors={foldAnchors}
+        onToggleFold={(pos) => {
+          const instance = editorRef.current;
+          if (!instance) return;
+          toggleHeadingFold(instance.view, pos);
+          setBlockHandle(null);
+        }}
         onBlockHandleLeave={block.handleBlockHandleLeave}
         onPlusClick={block.handlePlusClick}
         onOpenBlockMenu={block.openBlockMenu}
@@ -935,7 +1067,6 @@ export function MarkdownEditor({
         copyBlockMarkdown={block.copyBlockMarkdown}
         deleteBlock={block.deleteBlock}
       />
-      )}
 
       <ImageOverlay
         imageBar={image.imageBar}

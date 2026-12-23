@@ -24,12 +24,15 @@ export interface ReadDocumentPayload {
   isLargeFile: boolean;
   /** Disk modification time (Unix ms) at the moment of the read. */
   modifiedMs: number;
+  /** First-seen creation time (Unix ms), persisted in AppData state.db. */
+  createdMs: number;
 }
 
 export interface WriteDocumentPayload {
   sha256: string;
   sizeBytes: number;
   modifiedMs: number;
+  createdMs: number;
 }
 
 /** A Markdown document whose relative references were rewritten by a move/rename. */
@@ -76,6 +79,9 @@ export interface SessionTabSnapshot {
   pinned?: boolean;
   /** Last reading scroll position (px) of this document. */
   scrollTop?: number;
+  /** Last known disk timestamps (Unix ms), if the tab had them at snapshot time. */
+  modifiedMs?: number | null;
+  createdMs?: number | null;
 }
 
 /** Saved left/right split layout. Tab identifiers are paths or `untitled:<n>`. */
@@ -141,6 +147,10 @@ export interface DocumentSession {
   reloadVersion: number;
   saveState: DocumentSaveState;
   lastSavedAt: number | null;
+  /** Disk modification time (Unix ms) last observed for this document. */
+  modifiedMs?: number | null;
+  /** First-seen creation time (Unix ms); absent until known. */
+  createdMs?: number | null;
   errorMessage?: string;
 }
 

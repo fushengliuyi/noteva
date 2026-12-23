@@ -145,6 +145,7 @@ describe("useAutoSave strong flush boundaries", () => {
         sha256: `sha-${params.content}`,
         sizeBytes: params.content.length,
         modifiedMs: 1000 + params.content.length,
+        createdMs: 900,
       }),
     );
     mocks.writeCrashDraft.mockResolvedValue(undefined);
@@ -410,6 +411,7 @@ describe("useAutoSave strong flush boundaries", () => {
         sha256: "sha-first",
         sizeBytes: 5,
         modifiedMs: 2000,
+        createdMs: 1500,
       });
       await firstPromise;
       await Promise.resolve();

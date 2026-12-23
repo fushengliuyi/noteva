@@ -115,12 +115,14 @@ import {
   PAGE_WIDTH_ORDER,
   THEME_CYCLE,
   createUntitledSession,
+  loadDocInfoRow,
   loadEditorZoom,
   loadImagePlacement,
   loadPageWidth,
   loadPanelWidth,
   nextImagePlacement,
   normalizePath,
+  saveDocInfoRow,
   pathIsUnder,
   replacePathPrefix,
   saveImagePlacement,
@@ -244,6 +246,14 @@ export function useNotevaApp() {
   const focusExitTimerRef = useRef<number | null>(null);
   const [paragraphFocus, setParagraphFocus] = useState(false);
   const [typewriterMode, setTypewriterMode] = useState(false);
+  const [docInfoRow, setDocInfoRowState] = useState(loadDocInfoRow);
+  const setDocInfoRow = useCallback((updater: boolean | ((value: boolean) => boolean)) => {
+    setDocInfoRowState((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      saveDocInfoRow(next);
+      return next;
+    });
+  }, []);
   const [pageWidth, setPageWidth] = useState<PageWidthMode>(loadPageWidth);
   const [editorZoom, setEditorZoom] = useState<number>(loadEditorZoom);
   const [imagePlacement, setImagePlacementState] =
@@ -1015,6 +1025,8 @@ export function useNotevaApp() {
           isDirty: false,
           saveState: "saved",
           lastSavedAt: Date.now(),
+          modifiedMs: saved.modifiedMs,
+          createdMs: saved.createdMs,
           errorMessage: undefined,
         };
         setTabs((prev) =>
@@ -1213,6 +1225,8 @@ export function useNotevaApp() {
           reloadVersion: 0,
           saveState: "clean",
           lastSavedAt: null,
+          modifiedMs: payload.modifiedMs,
+          createdMs: payload.createdMs,
         };
         if (activate) setMarkdownSourceMode(false);
         setTabs((prev) => {
@@ -1375,6 +1389,8 @@ export function useNotevaApp() {
                 : "dirty"
               : "clean",
             lastSavedAt: null,
+            modifiedMs: payload.modifiedMs || tab.modifiedMs || null,
+            createdMs: payload.createdMs || tab.createdMs || null,
           });
           registerId(tab.path, authorized.path);
           idToKey.set(authorized.path, authorized.path);
@@ -2027,6 +2043,8 @@ export function useNotevaApp() {
         encoding: fresh.encoding,
         eol: fresh.eol,
         sizeBytes: fresh.sizeBytes,
+        modifiedMs: fresh.modifiedMs,
+        createdMs: fresh.createdMs,
         isDirty: false,
         reloadVersion: t.reloadVersion + 1,
         saveState: "clean",
@@ -2626,6 +2644,8 @@ export function useNotevaApp() {
     setParagraphFocus,
     typewriterMode,
     setTypewriterMode,
+    docInfoRow,
+    setDocInfoRow,
     pageWidth,
     setPageWidth,
     editorZoom,

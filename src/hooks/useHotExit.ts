@@ -80,6 +80,8 @@ export function useHotExit({
         untitledSeq: tab.path ? null : untitledSeqOf(tab.key),
         pinned: tab.pinned,
         scrollTop: scrollTopFor(tab.key),
+        modifiedMs: tab.modifiedMs ?? null,
+        createdMs: tab.createdMs ?? null,
       })),
       split: isSplitOpen(layout)
         ? {

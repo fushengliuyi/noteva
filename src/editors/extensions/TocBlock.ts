@@ -4,6 +4,7 @@ import type { Node as PMNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { NodeView } from "@tiptap/pm/view";
+import { headingFoldKey, unfoldPositionsForRange } from "./HeadingFold";
 
 // The highlight after a TOC jump is a ProseMirror node decoration rather than
 // a class toggled on the heading DOM: ProseMirror's MutationObserver treats
@@ -90,15 +91,26 @@ function createTocNodeView({ editor }: NodeViewRendererProps): NodeView {
       (heading) => heading.text === text && heading.occurrence === occurrence,
     );
     if (!target) return;
+    // Unfold first, then scroll: hidden target blocks have no layout box until
+    // the fold transaction has been applied and the DOM updated.
+    const targetNode = editor.state.doc.nodeAt(target.pos);
+    const targetEnd = target.pos + (targetNode?.nodeSize ?? 1);
+    const unfoldPositions = unfoldPositionsForRange(
+      editor.state,
+      target.pos,
+      targetEnd,
+    );
+    const tr = editor.state.tr
+      .setMeta(tocJumpKey, target.pos)
+      .setMeta("addToHistory", false);
+    if (unfoldPositions.length > 0) {
+      tr.setMeta(headingFoldKey, { unfoldPositions });
+    }
+    editor.view.dispatch(tr);
     const dom = editor.view.nodeDOM(target.pos);
     if (dom instanceof HTMLElement) {
       dom.scrollIntoView({ behavior: "smooth", block: "start" });
     }
-    editor.view.dispatch(
-      editor.state.tr
-        .setMeta(tocJumpKey, target.pos)
-        .setMeta("addToHistory", false),
-    );
     if (flashTimer !== null) window.clearTimeout(flashTimer);
     flashTimer = window.setTimeout(() => {
       flashTimer = null;
