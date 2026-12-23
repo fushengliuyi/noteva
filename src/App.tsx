@@ -33,6 +33,7 @@ import {
   type PaneId,
 } from "./core/paneLayout";
 import { toOpenPathIntent } from "./core/linkOpenAction";
+import { isJumpRequestForTarget } from "./core/jumpRequest";
 import { joinFolderPath } from "./core/paths";
 import { EditorHost, editorDocKey } from "./editors/EditorHost";
 import { ipc } from "./ipc/bridge";
@@ -118,6 +119,7 @@ export function App() {
     jumpToHeadingText,
     jumpToAnchor,
     restoreScroll,
+    handleJumpConsumed,
     handleAnchorOutcome,
     handleTocJump,
     handleNavigateBack,
@@ -403,16 +405,43 @@ export function App() {
                       onOpenTag={handleOpenTag}
                       onReadingEditAttempt={handleReadingEditAttempt}
                       pendingCrashDraft={sessionCrashDraft}
-                      jumpToLine={isActivePane && visible ? jumpToLine : null}
+                      jumpToLine={
+                        isActivePane &&
+                        visible &&
+                        isJumpRequestForTarget(jumpToLine, paneId, session.key)
+                          ? jumpToLine
+                          : null
+                      }
                       jumpToHeadingText={
-                        isActivePane && visible ? jumpToHeadingText : null
+                        isActivePane &&
+                        visible &&
+                        isJumpRequestForTarget(
+                          jumpToHeadingText,
+                          paneId,
+                          session.key,
+                        )
+                          ? jumpToHeadingText
+                          : null
                       }
                       jumpToAnchor={
-                        isActivePane && visible ? jumpToAnchor : null
+                        isActivePane &&
+                        visible &&
+                        isJumpRequestForTarget(jumpToAnchor, paneId, session.key)
+                          ? jumpToAnchor
+                          : null
                       }
                       restoreScroll={
-                        isActivePane && visible ? restoreScroll : null
+                        isActivePane &&
+                        visible &&
+                        isJumpRequestForTarget(
+                          restoreScroll,
+                          paneId,
+                          session.key,
+                        )
+                          ? restoreScroll
+                          : null
                       }
+                      onJumpConsumed={handleJumpConsumed}
                       onAnchorOutcome={
                         isActivePane && visible ? handleAnchorOutcome : undefined
                       }

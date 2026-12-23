@@ -23,6 +23,12 @@ export interface NavigationEntry {
   target?: NavigationTarget | null;
 }
 
+/** Replacement tabKey/path returned by a navigation-history remapper. */
+export interface NavigationEntryRemap {
+  tabKey: string;
+  path: string | null;
+}
+
 export interface NavigationHistory {
   entries: NavigationEntry[];
   /** Index of the current entry; -1 while the stack is empty. */
@@ -124,4 +130,55 @@ export function stepForward(
     history: { entries: history.entries.slice(), index },
     entry,
   };
+}
+
+/**
+ * Remap entry tab keys/paths after Save As, rename or move without mutating
+ * the input (return null from `remap` to keep an entry unchanged). Adjacent
+ * entries that collapse to the same tabKey + target signature are merged into
+ * one; when the current entry is part of such a merge its data wins, and the
+ * returned index always points at the mapped current entry.
+ */
+export function remapNavigationHistory(
+  history: NavigationHistory,
+  remap: (
+    tabKey: string,
+    path: string | null,
+  ) => NavigationEntryRemap | null,
+): NavigationHistory {
+  if (history.entries.length === 0) return history;
+  const entries: NavigationEntry[] = [];
+  const mappedIndexes = new Map<number, number>();
+  history.entries.forEach((entry, originalIndex) => {
+    const replacement = remap(entry.tabKey, entry.path);
+    const nextEntry: NavigationEntry = replacement
+      ? {
+          ...entry,
+          tabKey: replacement.tabKey,
+          path: replacement.path,
+        }
+      : entry;
+    const last = entries[entries.length - 1];
+    if (
+      last &&
+      last.tabKey === nextEntry.tabKey &&
+      targetSignature(last) === targetSignature(nextEntry)
+    ) {
+      const mergeIndex = entries.length - 1;
+      mappedIndexes.set(originalIndex, mergeIndex);
+      if (originalIndex === history.index) {
+        entries[mergeIndex] = nextEntry;
+      }
+      return;
+    }
+    entries.push(nextEntry);
+    mappedIndexes.set(originalIndex, entries.length - 1);
+  });
+  let index = -1;
+  if (history.index >= 0) {
+    index =
+      mappedIndexes.get(history.index) ??
+      Math.min(history.index, entries.length - 1);
+  }
+  return { entries, index };
 }

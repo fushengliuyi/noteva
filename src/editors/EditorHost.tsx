@@ -69,6 +69,8 @@ interface EditorHostProps {
     seq: number;
     target: { text: string; occurrence: number } | null;
   }) => void;
+  /** A jump/restore request identified by seq was consumed by the editor. */
+  onJumpConsumed?: (seq: number) => void;
   onTocJump?: (heading: { text: string; occurrence: number }) => void;
   onContentChange: (content: string) => void;
   /** Selected text of the active editor (status-bar selection count). */
@@ -134,6 +136,7 @@ export function EditorHost({
   jumpToAnchor,
   restoreScroll,
   onAnchorOutcome,
+  onJumpConsumed,
   onTocJump,
   onContentChange,
   onSelectionTextChange,
@@ -233,6 +236,7 @@ export function EditorHost({
                 jumpToAnchor={jumpToAnchor}
                 restoreScroll={restoreScroll}
                 onAnchorOutcome={onAnchorOutcome}
+                onJumpConsumed={onJumpConsumed}
                 onTocJump={onTocJump}
                 onOpenLocalLink={onOpenLocalLink}
                 workspaceNotes={workspaceNotes}
@@ -264,7 +268,9 @@ export function EditorHost({
                     initialContent={session.content}
                     readOnly={readOnly}
                     jumpToLine={jumpToLine}
+                    jumpToAnchor={jumpToAnchor}
                     restoreScroll={restoreScroll}
+                    onJumpConsumed={onJumpConsumed}
                     initialScrollTop={initialScrollTop}
                     onScrollTopChange={onScrollTopChange}
                     onSelectionTextChange={onSelectionTextChange}

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useRef,
   type Dispatch,
   type MutableRefObject,
   type SetStateAction,
@@ -55,6 +56,8 @@ interface UseEditorLifecycleOptions {
       }) => void)
     | undefined
   >;
+  /** Reports a consumed jump/restore request so the app clears it by seq. */
+  onJumpConsumedRef: MutableRefObject<((seq: number) => void) | undefined>;
   scrollWrapRef: MutableRefObject<HTMLDivElement | null>;
   initialScrollTopRef: MutableRefObject<number>;
   onScrollTopChangeRef: MutableRefObject<
@@ -92,6 +95,7 @@ export function useEditorLifecycle({
   jumpToAnchor,
   restoreScroll,
   onAnchorOutcomeRef,
+  onJumpConsumedRef,
   scrollWrapRef,
   initialScrollTopRef,
   onScrollTopChangeRef,
@@ -376,6 +380,9 @@ export function useEditorLifecycle({
       seq: jumpToAnchor.seq,
       target: target ? { text: target.text, occurrence: target.occurrence } : null,
     });
+    // Consume the request in every outcome (found or missing) so it can never
+    // replay later in another tab, pane or editing mode.
+    onJumpConsumedRef.current?.(jumpToAnchor.seq);
     if (!target) return;
     const unfoldPositions = unfoldPositionsForRange(
       editor.state,
@@ -397,17 +404,29 @@ export function useEditorLifecycle({
   }, [jumpToAnchor, editor]);
 
   // Navigation-history replay into an already open tab: restore its recorded
-  // reading position once the editor is laid out.
+  // reading position once the editor is laid out. The smooth-scroll cleanup is
+  // decoupled from this effect so consuming the request (which clears the prop
+  // and re-runs the effect) does not cancel the animation mid-flight.
+  const restoreCleanupRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => {
+    return () => {
+      restoreCleanupRef.current?.();
+      restoreCleanupRef.current = undefined;
+    };
+  }, [editor, docKey]);
+
   useEffect(() => {
     if (!restoreScroll || !editor) return;
     const wrap = scrollWrapRef.current;
     if (!wrap) return;
-    return smoothScrollWrap(
+    restoreCleanupRef.current?.();
+    restoreCleanupRef.current = smoothScrollWrap(
       wrap,
       Math.max(0, restoreScroll.top),
       restoringScrollRef,
       true,
     );
+    onJumpConsumedRef.current?.(restoreScroll.seq);
   }, [restoreScroll, editor]);
 }
 

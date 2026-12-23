@@ -54,8 +54,15 @@ export interface CodeTextEditorProps {
   initialContent: string;
   readOnly?: boolean;
   jumpToLine?: { line: number; seq: number } | null;
+  /**
+   * Anchor jump request addressed to this editor. Source/large-file views
+   * cannot resolve heading anchors, so they consume it without acting.
+   */
+  jumpToAnchor?: { href: string; seq: number } | null;
   /** Navigation replay: restore reading scrollTop in an already open tab. */
   restoreScroll?: { top: number; seq: number } | null;
+  /** Reports a consumed jump/restore request so the app clears it by seq. */
+  onJumpConsumed?: (seq: number) => void;
   /** Reading scroll position (px) to restore after mounting this document. */
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
@@ -367,7 +374,9 @@ export function CodeTextEditor({
   initialContent,
   readOnly = false,
   jumpToLine,
+  jumpToAnchor,
   restoreScroll,
+  onJumpConsumed,
   initialScrollTop = 0,
   onScrollTopChange,
   onSelectionTextChange,
@@ -390,6 +399,10 @@ export function CodeTextEditor({
   onSelectionTextChangeRef.current = onSelectionTextChange;
   const onActiveHeadingChangeRef = useRef(onActiveHeadingChange);
   onActiveHeadingChangeRef.current = onActiveHeadingChange;
+  const onJumpConsumedRef = useRef(onJumpConsumed);
+  onJumpConsumedRef.current = onJumpConsumed;
+  /** Cleanup for the in-flight smooth scroll restore (decoupled from state). */
+  const restoreCleanupRef = useRef<(() => void) | undefined>(undefined);
   const initialScrollTopRef = useRef(initialScrollTop);
   const initialContentRef = useRef(initialContent);
   initialContentRef.current = initialContent;
@@ -408,7 +421,6 @@ export function CodeTextEditor({
     let scrollDom: HTMLElement | null = null;
     let releaseTimer: number | undefined;
     let fallbackTimer: number | undefined;
-    let restoreCleanup: (() => void) | undefined;
     let liveRegion: HTMLDivElement | null = null;
     let lastSelectionAnnouncement = "";
 
@@ -550,14 +562,17 @@ export function CodeTextEditor({
       if (pending) {
         pendingJumpRef.current = null;
         pendingRestoreScrollRef.current = null;
+        if (pendingRestore) onJumpConsumedRef.current?.(pendingRestore.seq);
         applyJumpToLine(view, pending);
       } else if (pendingRestore) {
         pendingRestoreScrollRef.current = null;
-        restoreCleanup = applyRestoreScroll(
+        restoreCleanupRef.current?.();
+        restoreCleanupRef.current = applyRestoreScroll(
           view,
           pendingRestore.top,
           restoringScrollRef,
         );
+        onJumpConsumedRef.current?.(pendingRestore.seq);
       } else {
         const target = initialScrollTopRef.current;
         if (target > 0) {
@@ -596,7 +611,8 @@ export function CodeTextEditor({
       if (headingFrame) window.cancelAnimationFrame(headingFrame);
       if (releaseTimer !== undefined) window.clearTimeout(releaseTimer);
       if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
-      restoreCleanup?.();
+      restoreCleanupRef.current?.();
+      restoreCleanupRef.current = undefined;
       if (scrollDom) scrollDom.removeEventListener("scroll", onScroll);
       liveRegion?.remove();
       liveRegion = null;
@@ -640,7 +656,9 @@ export function CodeTextEditor({
   }, [jumpToLine]);
 
   // Navigation-history replay into an already open tab: restore its recorded
-  // reading position; defer until the view exists while a grammar loads.
+  // reading position; defer until the view exists while a grammar loads. The
+  // scroll cleanup lives in a ref so consuming the request (clearing the prop
+  // upstream) does not cancel the smooth scroll mid-flight.
   useEffect(() => {
     if (!restoreScroll) return;
     const view = viewRef.current;
@@ -648,8 +666,22 @@ export function CodeTextEditor({
       pendingRestoreScrollRef.current = restoreScroll;
       return;
     }
-    return applyRestoreScroll(view, restoreScroll.top, restoringScrollRef);
+    restoreCleanupRef.current?.();
+    restoreCleanupRef.current = applyRestoreScroll(
+      view,
+      restoreScroll.top,
+      restoringScrollRef,
+    );
+    onJumpConsumedRef.current?.(restoreScroll.seq);
   }, [restoreScroll]);
+
+  // Markdown source view / large read-only files have no heading anchors to
+  // resolve; consume the request so it cannot linger until another pane or
+  // WYSIWYG mode later becomes the active target.
+  useEffect(() => {
+    if (!jumpToAnchor) return;
+    onJumpConsumedRef.current?.(jumpToAnchor.seq);
+  }, [jumpToAnchor]);
 
   useEffect(() => {
     const becameVisible = visible && !wasVisibleRef.current;

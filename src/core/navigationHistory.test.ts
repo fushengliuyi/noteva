@@ -6,6 +6,7 @@ import {
   createNavigationHistory,
   currentNavigationEntry,
   pushNavigationEntry,
+  remapNavigationHistory,
   stepBack,
   stepForward,
   updateCurrentScroll,
@@ -140,5 +141,85 @@ describe("navigationHistory", () => {
     const updated = updateCurrentScroll(h, 80);
     expect(updated.entries[0].scrollTop).toBe(80);
     expect(h.entries[0].scrollTop).toBe(1);
+  });
+
+  it("remaps an unsaved buffer history to its saved path", () => {
+    const h = pushNavigationEntry(
+      createNavigationHistory(),
+      entry("untitled:2", { path: null, scrollTop: 40 }),
+    );
+    const next = remapNavigationHistory(h, (tabKey) =>
+      tabKey === "untitled:2"
+        ? { tabKey: "/notes/a.md", path: "/notes/a.md" }
+        : null,
+    );
+    expect(next.entries).toEqual([
+      { tabKey: "/notes/a.md", path: "/notes/a.md", scrollTop: 40, target: null },
+    ]);
+    expect(next.index).toBe(0);
+    // Original history is untouched.
+    expect(h.entries[0]).toMatchObject({ tabKey: "untitled:2", path: null });
+  });
+
+  it("remaps renamed/moved paths by prefix and leaves unrelated entries alone", () => {
+    let h = pushNavigationEntry(createNavigationHistory(), entry("/old/a.md", { scrollTop: 1 }));
+    h = pushNavigationEntry(h, entry("/other/b.md", { scrollTop: 2 }));
+    h = pushNavigationEntry(h, entry("/old/sub/c.md", { scrollTop: 3 }));
+    const next = remapNavigationHistory(h, (_tabKey, path) => {
+      if (!path || !path.startsWith("/old/")) return null;
+      const moved = `/new/${path.slice("/old/".length)}`;
+      return { tabKey: moved, path: moved };
+    });
+    expect(next.entries.map((e) => e.tabKey)).toEqual([
+      "/new/a.md",
+      "/other/b.md",
+      "/new/sub/c.md",
+    ]);
+    expect(next.entries.map((e) => e.path)).toEqual([
+      "/new/a.md",
+      "/other/b.md",
+      "/new/sub/c.md",
+    ]);
+    expect(next.index).toBe(2);
+    expect(h.entries[0].tabKey).toBe("/old/a.md");
+  });
+
+  it("merges adjacent entries that map to the same tabKey + target and keeps index", () => {
+    let h = pushNavigationEntry(createNavigationHistory(), entry("/old/a.md", { scrollTop: 10 }));
+    h = pushNavigationEntry(h, entry("/tmp/a.md", { scrollTop: 20 }));
+    h = pushNavigationEntry(h, entry("/other/b.md", { scrollTop: 30 }));
+    const remap = (tabKey: string) =>
+      tabKey === "/old/a.md" || tabKey === "/tmp/a.md"
+        ? { tabKey: "/new/a.md", path: "/new/a.md" }
+        : null;
+    // Current entry is the second duplicate: its data wins in the merge.
+    const back = stepBack(h)!;
+    expect(back.history.index).toBe(1);
+    const merged = remapNavigationHistory(back.history, remap);
+    expect(merged.entries).toHaveLength(2);
+    expect(merged.entries[0]).toMatchObject({ tabKey: "/new/a.md", scrollTop: 20 });
+    expect(merged.index).toBe(0);
+
+    // Current entry after the merged pair: index shifts down by one.
+    const h2 = pushNavigationEntry(h, entry("/other/c.md", { scrollTop: 40 }));
+    const merged2 = remapNavigationHistory(h2, remap);
+    expect(merged2.entries.map((e) => e.tabKey)).toEqual([
+      "/new/a.md",
+      "/other/b.md",
+      "/other/c.md",
+    ]);
+    expect(merged2.index).toBe(2);
+  });
+
+  it("keeps adjacent entries with different targets distinct after remap", () => {
+    let h = pushNavigationEntry(createNavigationHistory(), entry("untitled:1", { path: null, target: { anchorHref: "#a" } }));
+    h = pushNavigationEntry(h, entry("untitled:1", { path: null, target: { heading: { text: "B", occurrence: 0 } } }));
+    const next = remapNavigationHistory(h, (tabKey) =>
+      tabKey === "untitled:1"
+        ? { tabKey: "/notes/a.md", path: "/notes/a.md" }
+        : null,
+    );
+    expect(next.entries).toHaveLength(2);
+    expect(next.index).toBe(1);
   });
 });

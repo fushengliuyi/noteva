@@ -278,6 +278,35 @@ describe("footnote export", () => {
     expect(out).toContain('<section class="footnotes" aria-label="脚注">');
     expect(out).toContain(".footnotes");
   });
+
+  it("keeps heading ids unique when a heading is titled like a footnote anchor", () => {
+    const md = [
+      "# fn-1",
+      "",
+      "## fnref-1",
+      "",
+      "正文[^1]。",
+      "",
+      "[^1]: 脚注内容。",
+      "",
+    ].join("\n");
+    const out = buildStandaloneHtml(session(md));
+    const doc = new DOMParser().parseFromString(out, "text/html");
+    const headings = Array.from(doc.querySelectorAll("h1, h2"));
+    expect(headings.map((h) => h.textContent?.trim())).toEqual(["fn-1", "fnref-1"]);
+    const headingIds = headings.map((h) => h.id);
+    expect(new Set(headingIds).size).toBe(2);
+    // Heading ids must not steal the footnote backlink targets.
+    expect(headingIds).not.toContain("fn-1");
+    expect(headingIds).not.toContain("fnref-1");
+    const ids = Array.from(doc.querySelectorAll("[id]")).map((el) => el.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(doc.querySelector("#fn-1")?.textContent).toContain("脚注内容");
+    expect(doc.querySelector("#fnref-1")?.getAttribute("href")).toBe("#fn-1");
+    expect(doc.querySelector("#fn-1 a.footnote-backref")?.getAttribute("href")).toBe(
+      "#fnref-1",
+    );
+  });
 });
 
 describe("renderMathInHtml", () => {

@@ -252,9 +252,12 @@ export function renderFootnotesForExport(html: string): string {
 function buildRenderedBodyHtml(session: DocumentSession): string {
   if (session.editorKind === "md") {
     const { body } = extractFrontmatter(session.content);
+    // Footnotes render first so their reserved `fn-N` / `fnref-N` ids are in
+    // the DOM when heading ids are assigned; a heading titled "fn-1" then
+    // gets a deduplicated id instead of colliding with a footnote anchor.
     return expandTocHtml(
-      renderFootnotesForExport(
-        applyHeadingIdsAndAnchors(
+      applyHeadingIdsAndAnchors(
+        renderFootnotesForExport(
           markdownToHtml(body, undefined, { noteEmbedsAsText: true }),
         ),
       ),

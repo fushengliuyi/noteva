@@ -120,6 +120,8 @@ interface MarkdownEditorProps {
     seq: number;
     target: { text: string; occurrence: number } | null;
   }) => void;
+  /** Reports that a jump/restore request identified by seq was consumed. */
+  onJumpConsumed?: (seq: number) => void;
   /** An item in the in-document `[TOC]` block was clicked. */
   onTocJump?: (heading: { text: string; occurrence: number }) => void;
   /** Ctrl+click on a relative `.md` link; App resolves and opens the target. */
@@ -177,6 +179,7 @@ export function MarkdownEditor({
   jumpToAnchor,
   restoreScroll,
   onAnchorOutcome,
+  onJumpConsumed,
   onTocJump,
   onOpenLocalLink,
   workspaceNotes,
@@ -257,6 +260,8 @@ export function MarkdownEditor({
   onTocJumpRef.current = onTocJump;
   const onAnchorOutcomeRef = useRef(onAnchorOutcome);
   onAnchorOutcomeRef.current = onAnchorOutcome;
+  const onJumpConsumedRef = useRef(onJumpConsumed);
+  onJumpConsumedRef.current = onJumpConsumed;
   const onOpenWikiLinkRef = useRef(onOpenWikiLink);
   onOpenWikiLinkRef.current = onOpenWikiLink;
   const workspaceNotesRef = useRef<WorkspaceNote[]>(workspaceNotes ?? []);
@@ -882,6 +887,7 @@ export function MarkdownEditor({
     jumpToAnchor,
     restoreScroll,
     onAnchorOutcomeRef,
+    onJumpConsumedRef,
     scrollWrapRef,
     initialScrollTopRef,
     onScrollTopChangeRef,
