@@ -672,6 +672,9 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         const mtime = mtimes.get(key) ?? Date.now();
         mtimes.delete(key);
         mtimes.set(nextKey, mtime);
+        const createdAt = createdTimes.get(key) ?? mtime;
+        createdTimes.delete(key);
+        createdTimes.set(nextKey, createdAt);
         for (let i = 0; i < pinnedPaths.length; i += 1) {
           if (sameMockPath(pinnedPaths[i], key)) pinnedPaths[i] = nextKey;
         }
@@ -706,39 +709,94 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async trashPath(path) {
-      files.delete(path);
-      mtimes.delete(path);
-      const idx = recents.findIndex((r) => r.path === path);
-      if (idx >= 0) recents.splice(idx, 1);
-      for (let i = pinnedPaths.length - 1; i >= 0; i -= 1) {
-        if (sameMockPath(pinnedPaths[i], path)) pinnedPaths.splice(i, 1);
+      const cleanPath = path.replace(/\\/g, "/").replace(/\/+$/, "");
+      const prefix = `${normalizeMockPath(cleanPath)}/`;
+      const matchesPath = (value: string) =>
+        sameMockPath(value, cleanPath) || normalizeMockPath(value).startsWith(prefix);
+      const pathsToClear = new Set<string>([path]);
+      for (const key of Array.from(files.keys())) {
+        if (matchesPath(key)) pathsToClear.add(key);
       }
-      mockSortPrefs = removeSortStateUnder(mockSortPrefs, path);
+      for (const key of Array.from(mtimes.keys())) {
+        if (matchesPath(key)) pathsToClear.add(key);
+      }
+      for (const key of Array.from(createdTimes.keys())) {
+        if (matchesPath(key)) pathsToClear.add(key);
+      }
+      for (const key of pathsToClear) {
+        files.delete(key);
+        mtimes.delete(key);
+        createdTimes.delete(key);
+      }
+      for (let i = recents.length - 1; i >= 0; i -= 1) {
+        if (matchesPath(recents[i].path)) recents.splice(i, 1);
+      }
+      for (let i = pinnedPaths.length - 1; i >= 0; i -= 1) {
+        if (matchesPath(pinnedPaths[i])) pinnedPaths.splice(i, 1);
+      }
+      mockSortPrefs = removeSortStateUnder(mockSortPrefs, cleanPath);
     },
 
     async movePathEntry(sourcePath, destDir, restoreAssets) {
-      if (!files.has(sourcePath)) throw new Error("文件不存在");
-      const name = sourcePath.split("/").pop() ?? sourcePath;
-      const normalizedDest = destDir.replace(/[\\/]+$/, "");
-      const srcParent = sourcePath.slice(0, sourcePath.lastIndexOf("/"));
+      const cleanSource = sourcePath.replace(/\\/g, "/").replace(/\/+$/, "");
+      const sourcePrefix = `${normalizeMockPath(cleanSource)}/`;
+      const sourceMatches = (value: string) =>
+        sameMockPath(value, cleanSource) || normalizeMockPath(value).startsWith(sourcePrefix);
+      const entries = Array.from(files.entries()).filter(([key]) => sourceMatches(key));
+      if (entries.length === 0) throw new Error("文件不存在");
+      const isDir = !entries.some(([key]) => sameMockPath(key, cleanSource));
+      const name = cleanSource.split("/").pop() ?? cleanSource;
+      const normalizedDest = destDir.replace(/\\/g, "/").replace(/\/+$/, "");
+      const srcParent = cleanSource.slice(0, cleanSource.lastIndexOf("/"));
       if (sameMockPath(srcParent, normalizedDest)) {
-        throw new Error("源文件已位于目标文件夹");
+        throw new Error(isDir ? "源文件夹已位于目标文件夹" : "源文件已位于目标文件夹");
       }
       const target = `${normalizedDest}/${name}`;
-      if (files.has(target)) throw new Error("目标文件夹中已存在同名文件");
-      const content = files.get(sourcePath)!;
-      const mtime = mtimes.get(sourcePath) ?? Date.now();
-      files.delete(sourcePath);
-      mtimes.delete(sourcePath);
-      files.set(target, content);
-      mtimes.set(target, mtime);
-      for (let i = 0; i < pinnedPaths.length; i += 1) {
-        if (sameMockPath(pinnedPaths[i], sourcePath)) pinnedPaths[i] = target;
+      const targetNorm = normalizeMockPath(target);
+      if (isDir) {
+        if (targetNorm === normalizeMockPath(cleanSource) || targetNorm.startsWith(sourcePrefix)) {
+          throw new Error("不能把文件夹移动到自身或其子目录");
+        }
+        const conflict = Array.from(files.keys()).some((key) => {
+          const normalized = normalizeMockPath(key);
+          return normalized === targetNorm || normalized.startsWith(`${targetNorm}/`);
+        });
+        if (conflict) throw new Error("目标文件夹中已存在同名文件夹或文件");
+      } else if (files.has(target) || Array.from(files.keys()).some((key) => sameMockPath(key, target))) {
+        throw new Error("目标文件夹中已存在同名文件");
       }
-      mockSortPrefs = renameSortStateUnder(mockSortPrefs, sourcePath, target);
-      const idx = recents.findIndex((r) => r.path === sourcePath);
-      if (idx >= 0) recents.splice(idx, 1);
-      remember(target);
+      const remapPath = (value: string): string | null => {
+        if (!sourceMatches(value)) return null;
+        const suffix = value.replace(/\\/g, "/").slice(cleanSource.length);
+        return `${target}${suffix}`;
+      };
+      for (const [key, content] of entries) {
+        const nextKey = remapPath(key) ?? key;
+        const mtime = mtimes.get(key) ?? Date.now();
+        const createdAt = createdTimes.get(key) ?? mtime;
+        files.delete(key);
+        mtimes.delete(key);
+        createdTimes.delete(key);
+        files.set(nextKey, content);
+        mtimes.set(nextKey, mtime);
+        createdTimes.set(nextKey, createdAt);
+      }
+      for (let i = 0; i < pinnedPaths.length; i += 1) {
+        const nextPinned = remapPath(pinnedPaths[i]);
+        if (nextPinned) pinnedPaths[i] = nextPinned;
+      }
+      if (isDir) {
+        for (let i = recents.length - 1; i >= 0; i -= 1) {
+          const nextRecent = remapPath(recents[i].path);
+          if (nextRecent) recents[i].path = nextRecent;
+        }
+      } else {
+        for (let i = recents.length - 1; i >= 0; i -= 1) {
+          if (sameMockPath(recents[i].path, cleanSource)) recents.splice(i, 1);
+        }
+      }
+      mockSortPrefs = renameSortStateUnder(mockSortPrefs, cleanSource, target);
+      if (!isDir) remember(target);
       // Browser preview keeps the operation shape; resource migration and
       // Markdown rewriting are verified against the real Rust backend.
       void restoreAssets;
@@ -846,6 +904,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         if (!files.has(abs)) continue;
         files.delete(abs);
         mtimes.delete(abs);
+        createdTimes.delete(abs);
         for (let i = pinnedPaths.length - 1; i >= 0; i -= 1) {
           if (sameMockPath(pinnedPaths[i], abs)) pinnedPaths.splice(i, 1);
         }
@@ -887,7 +946,9 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       const path = `${parentDir}/${fileName}`;
       if (files.has(path)) throw new Error("已存在同名文件");
       files.set(path, "");
-      mtimes.set(path, Date.now());
+      const now = Date.now();
+      mtimes.set(path, now);
+      createdTimes.set(path, now);
       remember(path);
       return path;
     },

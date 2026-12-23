@@ -39,6 +39,8 @@ interface BlockHandleOverlayProps {
   blockDropLine: BlockDropLine | null;
   readOnly: boolean;
   immersiveFocus: boolean;
+  /** Hidden tabs render no portals at all (nothing can linger on screen). */
+  visible?: boolean;
   menuBlockIndex: number;
   menuBlockCount: number;
   menuBlockIsTextblock: boolean;
@@ -65,6 +67,7 @@ export function BlockHandleOverlay({
   blockDropLine,
   readOnly,
   immersiveFocus,
+  visible = true,
   menuBlockIndex,
   menuBlockCount,
   menuBlockIsTextblock,
@@ -104,6 +107,8 @@ export function BlockHandleOverlay({
       {fold.folded ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
     </button>
   );
+
+  if (!visible) return null;
 
   return (
     <>

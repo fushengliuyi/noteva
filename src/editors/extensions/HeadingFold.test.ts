@@ -91,11 +91,21 @@ function hiddenTexts(editor: Editor): string[] {
     });
 }
 
-function pressKey(editor: Editor, key: string): { handled: boolean; event: KeyboardEvent } {
+function pressKey(
+  editor: Editor,
+  key: string,
+  modifiers: {
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    metaKey?: boolean;
+    shiftKey?: boolean;
+  } = {},
+): { handled: boolean; event: KeyboardEvent } {
   const event = new KeyboardEvent("keydown", {
     key,
     bubbles: true,
     cancelable: true,
+    ...modifiers,
   });
   const handled = Boolean(
     editor.view.someProp("handleKeyDown", (handler) =>
@@ -349,6 +359,228 @@ describe("HeadingFold editor plugin", () => {
     editor.view.dispatch(editor.state.tr.replaceWith(mapped, mapped + headingSize, paragraph));
     expect(getHeadingFoldState(editor.state).folds).toEqual([]);
     expect(hiddenTexts(editor)).toEqual([]);
+  });
+
+  it("drops folds when the folded heading is deleted instead of latching onto the next heading", () => {
+    const editor = makeEditor(
+      "<h1>A</h1><h2>B</h2><p>x</p><h1>C</h1>",
+    );
+    const posA = headingPos(editor, "A");
+    const headingA = editor.state.doc.nodeAt(posA)!;
+    toggleHeadingFold(editor.view, posA);
+    expect(hiddenTexts(editor)).toEqual(["B", "x"]);
+
+    editor.view.dispatch(editor.state.tr.delete(posA, posA + headingA.nodeSize));
+    expect(getHeadingFoldState(editor.state).folds).toEqual([]);
+    expect(hiddenTexts(editor)).toEqual([]);
+    expect(editor.state.doc.textContent).toContain("Bx");
+
+    // Deleting a folded heading followed by a paragraph also drops the fold.
+    const editor2 = makeEditor("<h1>A</h1><p>x</p><h1>C</h1>");
+    const a2 = headingPos(editor2, "A");
+    const nodeA2 = editor2.state.doc.nodeAt(a2)!;
+    toggleHeadingFold(editor2.view, a2);
+    editor2.view.dispatch(editor2.state.tr.delete(a2, a2 + nodeA2.nodeSize));
+    expect(getHeadingFoldState(editor2.state).folds).toEqual([]);
+    expect(hiddenTexts(editor2)).toEqual([]);
+  });
+
+  it("drops folds when the folded heading is merged into the previous heading", () => {
+    const editor = makeEditor("<h1>A</h1><h2>B</h2><p>x</p><h1>C</h1>");
+    const posB = headingPos(editor, "B");
+    toggleHeadingFold(editor.view, posB);
+    expect(hiddenTexts(editor)).toEqual(["x"]);
+
+    editor.view.dispatch(editor.state.tr.join(posB));
+    expect(editor.state.doc.firstChild?.textContent).toBe("AB");
+    expect(getHeadingFoldState(editor.state).folds).toEqual([]);
+    expect(hiddenTexts(editor)).toEqual([]);
+  });
+
+  it("drops folds when a folded heading changes level or stops being a heading", () => {
+    const editor = makeEditor("<h1>A</h1><h2>B</h2><p>x</p><p>y</p>");
+    const posA = headingPos(editor, "A");
+    const nodeA = editor.state.doc.nodeAt(posA)!;
+    toggleHeadingFold(editor.view, posA);
+
+    // Retyping H1 -> H2 is still a heading but it is a different heading.
+    editor.view.dispatch(
+      editor.state.tr.setBlockType(posA, posA + nodeA.nodeSize, editor.schema.nodes.heading, {
+        level: 2,
+      }),
+    );
+    expect(editor.state.doc.firstChild?.attrs.level).toBe(2);
+    expect(getHeadingFoldState(editor.state).folds).toEqual([]);
+    expect(hiddenTexts(editor)).toEqual([]);
+
+    // Converting to a paragraph drops it too.
+    toggleHeadingFold(editor.view, posA);
+    editor.view.dispatch(
+      editor.state.tr.setBlockType(posA, posA + nodeA.nodeSize, editor.schema.nodes.paragraph),
+    );
+    expect(getHeadingFoldState(editor.state).folds).toEqual([]);
+  });
+
+  it("drops folds when the folded heading block is moved with delete+insert", () => {
+    const editor = makeEditor("<h1>A</h1><h2>B</h2><p>x</p><p>y</p>");
+    const posA = headingPos(editor, "A");
+    const nodeA = editor.state.doc.nodeAt(posA)!;
+    toggleHeadingFold(editor.view, posA);
+    expect(hiddenTexts(editor)).toEqual(["B", "x", "y"]);
+
+    const tr = editor.state.tr.delete(posA, posA + nodeA.nodeSize);
+    const insertPos = tr.doc.content.size;
+    tr.insert(insertPos, nodeA);
+    editor.view.dispatch(tr);
+    // The old spot is now heading B; it must not inherit A's fold.
+    expect(editor.state.doc.firstChild?.textContent).toBe("B");
+    expect(getHeadingFoldState(editor.state).folds).toEqual([]);
+    expect(hiddenTexts(editor)).toEqual([]);
+  });
+
+  it("keeps folds attached while editing the heading or surrounding blocks", () => {
+    const editor = makeEditor("<h1>A</h1><p>x</p><h1>D</h1><p>w</p>");
+    const posA = headingPos(editor, "A");
+    toggleHeadingFold(editor.view, posA);
+
+    // Typing inside the folded heading keeps the fold.
+    editor.view.dispatch(editor.state.tr.insertText("!", posA + 2));
+    expect(editor.state.doc.firstChild?.textContent).toBe("A!");
+    expect(getHeadingFoldState(editor.state).folds).toEqual([posA]);
+    expect(hiddenTexts(editor)).toEqual(["x"]);
+
+    // Editing a hidden paragraph keeps the fold anchored to its heading.
+    const xPos = topLevelPos(editor.state.doc, "paragraph", "x");
+    editor.view.dispatch(editor.state.tr.insertText("y", xPos + 2));
+    expect(getHeadingFoldState(editor.state).folds).toEqual([posA]);
+    expect(hiddenTexts(editor)).toEqual(["xy"]);
+
+    // Inserting a paragraph after the hidden range leaves the fold alone.
+    const insertAt = editor.state.doc.content.size;
+    editor.view.dispatch(
+      editor.state.tr.insert(
+        insertAt,
+        editor.schema.nodes.paragraph.create(null, editor.schema.text("tail")),
+      ),
+    );
+    expect(getHeadingFoldState(editor.state).folds).toEqual([posA]);
+    expect(hiddenTexts(editor)).toEqual(["xy"]);
+  });
+
+  it("does not restore a dropped fold on undo, and the document recovers cleanly", () => {
+    const editor = makeEditor("<h1>A</h1><h2>B</h2><p>x</p><h1>C</h1>");
+    const posA = headingPos(editor, "A");
+    const nodeA = editor.state.doc.nodeAt(posA)!;
+    toggleHeadingFold(editor.view, posA);
+    editor.view.dispatch(editor.state.tr.delete(posA, posA + nodeA.nodeSize));
+    expect(getHeadingFoldState(editor.state).folds).toEqual([]);
+
+    editor.commands.undo();
+    expect(editor.state.doc.firstChild?.textContent).toBe("A");
+    expect(editor.state.doc.textContent).toContain("Bx");
+    expect(getHeadingFoldState(editor.state).folds).toEqual([]);
+    expect(hiddenTexts(editor)).toEqual([]);
+  });
+
+  it("keeps modifier+Delete/Backspace guarded so hidden blocks cannot be edited, while modifier+Escape passes through", () => {
+    const editor = makeEditor("<h1>A</h1><p>x</p><h1>D</h1><p>w</p>");
+    const posA = headingPos(editor, "A");
+    const info = computeHeadingFold(editor.state.doc, posA)!;
+    const before = editor.state.doc;
+
+    const fire = (
+      key: string,
+      modifiers: { ctrlKey?: boolean; altKey?: boolean; metaKey?: boolean },
+    ) => {
+      const event = new KeyboardEvent("keydown", {
+        key,
+        bubbles: true,
+        cancelable: true,
+        ...modifiers,
+      });
+      editor.view.dom.dispatchEvent(event);
+      return event;
+    };
+
+    // Directly re-fold for each modifier: every combination unfolds and
+    // swallows Delete so ProseMirror's Mod-Delete cannot join/delete `x`.
+    for (const mod of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+      if (!isHeadingFolded(editor.state, posA)) toggleHeadingFold(editor.view, posA);
+      editor.view.dispatch(
+        editor.state.tr.setSelection(
+          TextSelection.create(editor.state.doc, info.headingContentEnd),
+        ),
+      );
+      const del = fire("Delete", mod);
+      expect(del.defaultPrevented).toBe(true);
+      expect(isHeadingFolded(editor.state, posA)).toBe(false);
+      expect(editor.state.doc.eq(before)).toBe(true);
+
+      if (!isHeadingFolded(editor.state, posA)) toggleHeadingFold(editor.view, posA);
+      const headingD = topLevelPos(editor.state.doc, "heading", "D");
+      editor.view.dispatch(
+        editor.state.tr.setSelection(
+          TextSelection.create(editor.state.doc, headingD + 1),
+        ),
+      );
+      const bs = fire("Backspace", mod);
+      expect(bs.defaultPrevented).toBe(true);
+      expect(isHeadingFolded(editor.state, posA)).toBe(false);
+      expect(editor.state.doc.eq(before)).toBe(true);
+    }
+
+    // Modifier+Escape is not consumed by the fold plugin and keeps the fold.
+    if (!isHeadingFolded(editor.state, posA)) toggleHeadingFold(editor.view, posA);
+    editor.view.dispatch(
+      editor.state.tr.setSelection(
+        TextSelection.create(editor.state.doc, posA + 1),
+      ),
+    );
+    for (const mod of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+      const esc = fire("Escape", mod);
+      expect(esc.defaultPrevented).toBe(false);
+      expect(isHeadingFolded(editor.state, posA)).toBe(true);
+      expect(editor.state.doc.eq(before)).toBe(true);
+    }
+  });
+
+  it("lets the host suppress Escape-to-unfold in immersive focus and reading mode", () => {
+    let suppress = true;
+    const element = document.createElement("div");
+    document.body.appendChild(element);
+    const editor = new Editor({
+      element,
+      extensions: [
+        StarterKit.configure({
+          heading: { levels: [1, 2, 3, 4, 5, 6] },
+          blockquote: false,
+          codeBlock: false,
+          listItem: false,
+          bulletList: false,
+          orderedList: false,
+          hardBreak: false,
+        }),
+        HeadingFold.configure({ suppressEscape: () => suppress }),
+      ],
+      content: "<h1>A</h1><p>x</p><h1>D</h1><p>w</p>",
+    });
+    editors.push(editor);
+    const posA = headingPos(editor, "A");
+    toggleHeadingFold(editor.view, posA);
+    editor.view.dispatch(
+      editor.state.tr.setSelection(TextSelection.create(editor.state.doc, posA + 1)),
+    );
+
+    const suppressed = pressKey(editor, "Escape");
+    expect(suppressed.handled).toBe(false);
+    expect(suppressed.event.defaultPrevented).toBe(false);
+    expect(isHeadingFolded(editor.state, posA)).toBe(true);
+
+    suppress = false;
+    const normal = pressKey(editor, "Escape");
+    expect(normal.handled).toBe(true);
+    expect(normal.event.defaultPrevented).toBe(true);
+    expect(isHeadingFolded(editor.state, posA)).toBe(false);
   });
 
   it("resets folds when switching documents without touching history", () => {

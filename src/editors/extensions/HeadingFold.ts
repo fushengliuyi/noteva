@@ -175,14 +175,40 @@ function discoverFoldablePositions(doc: PMNode): number[] {
   return positions;
 }
 
-const headingFoldPlugin = new Plugin<HeadingFoldState>({
+export interface HeadingFoldOptions {
+  /**
+   * Suppress the Escape-to-unfold branch (immersive focus / reading mode let
+   * Esc exit the mode first). Other delete/backspace guards stay active.
+   */
+  suppressEscape?: () => boolean;
+}
+
+function createHeadingFoldPlugin(
+  options: HeadingFoldOptions,
+): Plugin<HeadingFoldState> {
+  return new Plugin<HeadingFoldState>({
   key: headingFoldKey,
   state: {
     init: () => ({ folds: [] }),
     apply(tr, value) {
       let folds = [...value.folds];
       if (tr.docChanged) {
-        folds = folds.map((pos) => tr.mapping.map(pos, 1));
+        // Track heading identity, not just offset: a fold whose heading was
+        // deleted, merged, replaced, retyped or moved is dropped instead of
+        // latching onto whichever block now sits at the mapped position.
+        const mapped: number[] = [];
+        for (const pos of folds) {
+          const result = tr.mapping.mapResult(pos, 1);
+          if (
+            result.deleted ||
+            result.deletedAfter ||
+            result.deletedAcross
+          ) {
+            continue;
+          }
+          mapped.push(result.pos);
+        }
+        folds = mapped;
       }
       const meta = tr.getMeta(headingFoldKey) as HeadingFoldMeta | undefined;
       if (meta?.reset) {
@@ -270,6 +296,7 @@ const headingFoldPlugin = new Plugin<HeadingFoldState>({
       if (event.key !== "Escape" && event.key !== "Delete" && event.key !== "Backspace") {
         return false;
       }
+      if (event.key === "Escape" && options.suppressEscape?.()) return false;
       const handled = handleHeadingFoldKey(view, event);
       if (handled) {
         event.preventDefault();
@@ -278,7 +305,8 @@ const headingFoldPlugin = new Plugin<HeadingFoldState>({
       return handled;
     },
   },
-});
+  });
+}
 
 function dispatchFoldMeta(
   view: EditorView,
@@ -381,6 +409,15 @@ export function handleHeadingFoldKey(
   view: EditorView,
   event: KeyboardEvent,
 ): boolean {
+  // Mod+Delete/Mod+Backspace are bound by ProseMirror to block deletion and
+  // joining; keep them guarded so folded/hidden blocks can never be edited
+  // invisibly. Mod+Escape belongs to other shortcuts and is left alone.
+  if (
+    event.key === "Escape" &&
+    (event.ctrlKey || event.metaKey || event.altKey)
+  ) {
+    return false;
+  }
   const state = view.state;
   const infos = getFoldedHeadingInfos(state);
   if (infos.length === 0) return false;
@@ -432,11 +469,14 @@ export function foldableHeadingInfos(doc: PMNode): HeadingFoldInfo[] {
   return infos;
 }
 
-export const HeadingFold = Extension.create({
+export const HeadingFold = Extension.create<HeadingFoldOptions>({
   name: "headingFold",
   // Run before StarterKit's base keymap so Delete/Backspace/Escape guards win.
   priority: 1000,
+  addOptions() {
+    return { suppressEscape: () => false };
+  },
   addProseMirrorPlugins() {
-    return [headingFoldPlugin];
+    return [createHeadingFoldPlugin(this.options)];
   },
 });

@@ -28,6 +28,8 @@ interface EditorHostProps {
   paneId?: PaneId;
   /** True for the focused pane; only it exposes the dev E2E hook. */
   isActivePane?: boolean;
+  /** False while this editor belongs to a hidden tab in its pane. */
+  visible?: boolean;
   /** Scroll position to restore when this editor mounts for a document. */
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
@@ -103,6 +105,7 @@ export function EditorHost({
   session,
   paneId = "left",
   isActivePane = true,
+  visible = true,
   initialScrollTop = 0,
   onScrollTopChange,
   markdownSourceMode,
@@ -206,6 +209,7 @@ export function EditorHost({
                 showDocInfoRow={showDocInfoRow}
                 docInfo={docInfo}
                 immersiveFocus={immersiveFocus}
+                visible={visible}
                 readingMode={readingMode}
                 addFrontmatterSeq={addFrontmatterSeq}
                 onAddFrontmatterConsumed={onAddFrontmatterConsumed}

@@ -360,6 +360,7 @@ export function App() {
                       session={session}
                       paneId={paneId}
                       isActivePane={isActivePane && visible}
+                      visible={visible}
                       initialScrollTop={
                         scrollPositionsRef.current.get(
                           scrollPositionKey(paneId, session.key),

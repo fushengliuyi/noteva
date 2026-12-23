@@ -14,6 +14,65 @@ import {
   unfoldPositionsForRange,
 } from "../extensions/HeadingFold";
 
+/**
+ * Replace one match in a single transaction, also unfolding any fold hiding it.
+ * The replacement stays one undo step; fold state is view-only metadata.
+ */
+export function replaceCurrentMatchInEditor(
+  instance: EditorInstance,
+  match: FindRange,
+  replacement: string,
+): void {
+  const { tr } = instance.state;
+  const unfoldPositions = unfoldPositionsForRange(
+    instance.state,
+    match.from,
+    match.to,
+  );
+  if (unfoldPositions.length > 0) {
+    tr.setMeta(headingFoldKey, { unfoldPositions });
+  }
+  tr.insertText(replacement, match.from, match.to);
+  instance.view.dispatch(tr);
+}
+
+/**
+ * Unfold every fold hiding any match first (meta-only, not in history), then
+ * replace all matches backwards in one document transaction (single undo).
+ */
+export function replaceAllMatchesInEditor(
+  instance: EditorInstance,
+  matches: FindRange[],
+  replacementFor: (match: FindRange) => string,
+): void {
+  const unfold = new Set<number>();
+  for (const match of matches) {
+    for (const pos of unfoldPositionsForRange(
+      instance.state,
+      match.from,
+      match.to,
+    )) {
+      unfold.add(pos);
+    }
+  }
+  if (unfold.size > 0) {
+    const metaTr = instance.state.tr
+      .setMeta(headingFoldKey, { unfoldPositions: [...unfold] })
+      .setMeta("addToHistory", false);
+    instance.view.dispatch(metaTr);
+  }
+  const { tr } = instance.state;
+  // Walk backwards so earlier ranges stay valid as later text changes.
+  for (let i = matches.length - 1; i >= 0; i--) {
+    tr.insertText(
+      replacementFor(matches[i]),
+      matches[i].from,
+      matches[i].to,
+    );
+  }
+  instance.view.dispatch(tr);
+}
+
 export interface FindReplaceApi {
   findOpen: boolean;
   findReplaceOpen: boolean;
@@ -229,9 +288,7 @@ export function useFindReplace(
     const replacement = regex
       ? expandRegexReplacement(matches[active].groups ?? [], replaceText)
       : replaceText;
-    const { tr } = instance.state;
-    tr.insertText(replacement, matches[active].from, matches[active].to);
-    instance.view.dispatch(tr);
+    replaceCurrentMatchInEditor(instance, matches[active], replacement);
     const remaining = collectFindMatches(instance, query, caseSensitive, regex);
     const next =
       remaining.length === 0 ? 0 : Math.min(active, remaining.length - 1);
@@ -247,15 +304,11 @@ export function useFindReplace(
     const { query, caseSensitive, regex } = findUiRef.current;
     const matches = collectFindMatches(instance, query, caseSensitive, regex);
     if (matches.length === 0) return;
-    const { tr } = instance.state;
-    // Walk backwards so earlier ranges stay valid as later text changes.
-    for (let i = matches.length - 1; i >= 0; i--) {
-      const replacement = regex
-        ? expandRegexReplacement(matches[i].groups ?? [], replaceText)
-        : replaceText;
-      tr.insertText(replacement, matches[i].from, matches[i].to);
-    }
-    instance.view.dispatch(tr);
+    replaceAllMatchesInEditor(instance, matches, (match) =>
+      regex
+        ? expandRegexReplacement(match.groups ?? [], replaceText)
+        : replaceText,
+    );
     const remaining = collectFindMatches(instance, query, caseSensitive, regex);
     applyFindDecorations(instance, remaining, 0, remaining.length > 0);
     setFindTotal(remaining.length);

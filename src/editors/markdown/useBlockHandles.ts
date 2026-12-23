@@ -27,6 +27,8 @@ interface UseBlockHandlesOptions {
   editorRef: MutableRefObject<EditorInstance | null>;
   readOnly: boolean;
   immersiveFocus: boolean;
+  /** False for hidden editor tabs: skip hover measurement entirely. */
+  visible: boolean;
   setSlashState: Dispatch<SetStateAction<SlashState>>;
   focusDocEnd: () => void;
   /** Hovered top-level block, anchored to viewport coordinates for the portal. */
@@ -43,6 +45,7 @@ export function useBlockHandles({
   editorRef,
   readOnly,
   immersiveFocus,
+  visible,
   setSlashState,
   focusDocEnd,
   blockHandle,
@@ -86,7 +89,7 @@ export function useBlockHandles({
   };
 
   const handleBlockMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (immersiveFocus || blockMenu) return;
+    if (!visible || immersiveFocus || blockMenu) return;
     const instance = editorRef.current;
     if (!instance) return;
     const doc = instance.state.doc;

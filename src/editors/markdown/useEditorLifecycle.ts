@@ -9,6 +9,7 @@ import {
   extractFrontmatter,
 } from "../../core/frontmatter";
 import { markdownToHtml, tiptapJsonToMarkdown } from "../../core/markdownCodec";
+import { findHeadingTargets } from "../../core/headingTarget";
 import { imageOptionsForPath, type EditorInstance } from "./helpers";
 import { resolveTableWheelScroll } from "./tableScroll";
 import {
@@ -314,15 +315,9 @@ export function useEditorLifecycle({
     if (!jumpToHeadingText || !scrollWrapRef.current) return;
     const label = jumpToHeadingText.text.trim().toLowerCase();
     if (editor) {
-      const headingPositions: Array<{ pos: number; end: number }> = [];
-      editor.state.doc.forEach((node, offset) => {
-        if (
-          node.type.name === "heading" &&
-          node.textContent.trim().toLowerCase() === label
-        ) {
-          headingPositions.push({ pos: offset, end: offset + node.nodeSize });
-        }
-      });
+      // Headings may live inside blockquotes/lists: collect them at any depth
+      // so outer folds hiding a nested target unfold before scrolling.
+      const headingPositions = findHeadingTargets(editor.state.doc, label);
       const destination =
         headingPositions[jumpToHeadingText.occurrence] ?? headingPositions[0];
       if (destination) {
@@ -346,7 +341,7 @@ export function useEditorLifecycle({
     ).filter(
       (el) =>
         (el.textContent ?? "").trim().toLowerCase() === label &&
-        !el.classList.contains("md-fold-hidden"),
+        el.closest(".md-fold-hidden") === null,
     );
     const target = matches[jumpToHeadingText.occurrence] ?? matches[0];
     if (target) {

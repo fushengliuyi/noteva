@@ -1453,16 +1453,23 @@ pub async fn trash_unused_assets(
     })
     .await?;
     if let Ok(db) = state.db.lock() {
-        for (rel, display) in &displays {
-            if trashed.iter().any(|done| done == rel) {
-                let _ = db.remove_recent_file(display);
-                let _ = db.remove_pinned_file(display);
-                let _ = db.remove_sort_state_under(display);
-                let _ = db.remove_document_created_under(display);
-            }
-        }
+        cleanup_trashed_asset_records(&db, &displays, &trashed);
     }
     Ok(trashed)
+}
+
+/// Drop per-path metadata for assets that were actually moved to the recycle
+/// bin. Kept separate from the command so the cleanup hook is unit-testable
+/// without driving a Tauri `State`.
+fn cleanup_trashed_asset_records(db: &AppDb, displays: &[(String, String)], trashed: &[String]) {
+    for (rel, display) in displays {
+        if trashed.iter().any(|done| done == rel) {
+            let _ = db.remove_recent_file(display);
+            let _ = db.remove_pinned_file(display);
+            let _ = db.remove_sort_state_under(display);
+            let _ = db.remove_document_created_under(display);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1472,6 +1479,7 @@ mod tests {
 
     use super::{
         asset_link_path, authorize_sort_folder_path, authorized_html_source, authorized_note_preview, authorized_note_summary,
+        cleanup_trashed_asset_records,
         disk_fingerprint_for_target, empty_fingerprint, fingerprint_target_path,
         is_html_name, migrate_document_path, move_entry_core, normalized_document_key,
         read_html_source_file, read_note_preview_file,
@@ -2462,6 +2470,41 @@ mod tests {
         assert_eq!(
             db.record_document_created(&moved_display, 99).unwrap(),
             99
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trashed_unused_asset_clears_document_created_time() {
+        let root = temp_dir();
+        let db = temp_db(&root);
+        let unused = root.join("assets").join("unused.png");
+        let kept = root.join("assets").join("kept.png");
+        let unused_display = display_root_path(&unused);
+        let kept_display = display_root_path(&kept);
+
+        assert_eq!(
+            db.record_document_created(&unused_display, 1_700_000_000_123)
+                .unwrap(),
+            1_700_000_000_123
+        );
+        db.record_document_created(&kept_display, 1_700_000_000_456)
+            .unwrap();
+
+        let displays = vec![
+            ("assets/unused.png".to_string(), unused_display.clone()),
+            ("assets/kept.png".to_string(), kept_display.clone()),
+        ];
+        let trashed = vec!["assets/unused.png".to_string()];
+        cleanup_trashed_asset_records(&db, &displays, &trashed);
+
+        // The trashed asset's key is gone, so a fresh file records its own time.
+        assert_eq!(db.record_document_created(&unused_display, 42).unwrap(), 42);
+        // An asset that was not trashed keeps its original creation time.
+        assert_eq!(
+            db.record_document_created(&kept_display, 42).unwrap(),
+            1_700_000_000_456
         );
         drop(db);
         let _ = fs::remove_dir_all(&root);

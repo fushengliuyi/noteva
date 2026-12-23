@@ -85,6 +85,8 @@ export interface EditorConfigContext {
   docPath?: string | null;
   readOnly: boolean;
   readingModeRef: MutableRefObject<boolean>;
+  /** True in immersive focus or reading mode: Esc exits the mode first. */
+  suppressFoldEscapeRef: MutableRefObject<boolean>;
   editorRef: MutableRefObject<EditorInstance | null>;
   docPathRef: MutableRefObject<string | null>;
   workspaceNotesRef: MutableRefObject<WorkspaceNote[]>;
@@ -153,6 +155,7 @@ export function buildEditorConfig(
     docPath,
     readOnly,
     readingModeRef,
+    suppressFoldEscapeRef,
     editorRef,
     docPathRef,
     workspaceNotesRef,
@@ -408,7 +411,9 @@ export function buildEditorConfig(
       CalloutBlockquote,
       FindHighlightExtension,
       ParagraphFocus,
-      HeadingFold,
+      HeadingFold.configure({
+        suppressEscape: () => suppressFoldEscapeRef.current,
+      }),
       HeadingNumbering,
       DocInfoRow,
       EmptyLineHint,

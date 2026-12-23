@@ -98,6 +98,8 @@ interface MarkdownEditorProps {
   } | null;
   /** Immersive focus hides every editing aid, block handles included. */
   immersiveFocus?: boolean;
+  /** False while this editor sits in a hidden tab of its pane. */
+  visible?: boolean;
   jumpToHeadingText?: {
     text: string;
     occurrence: number;
@@ -154,6 +156,7 @@ export function MarkdownEditor({
   showDocInfoRow = false,
   docInfo = null,
   immersiveFocus = false,
+  visible = true,
   jumpToHeadingText,
   jumpToLine,
   onOpenLocalLink,
@@ -217,6 +220,8 @@ export function MarkdownEditor({
   onReadingEditAttemptRef.current = onReadingEditAttempt;
   const readingModeRef = useRef(readingMode);
   readingModeRef.current = readingMode;
+  const suppressFoldEscapeRef = useRef(false);
+  suppressFoldEscapeRef.current = readingMode || immersiveFocus;
   /** Undo stack for structured property-card edits (one step per edit burst). */
   const fmUndoRef = useRef<Array<string | null>>([]);
   const fmLastEditAtRef = useRef(0);
@@ -484,6 +489,7 @@ export function MarkdownEditor({
       docPath,
       readOnly,
       readingModeRef,
+      suppressFoldEscapeRef,
       editorRef,
       docPathRef,
       workspaceNotesRef,
@@ -541,11 +547,20 @@ export function MarkdownEditor({
     docInfo?.modifiedMs,
   ]);
 
+  // Hidden tabs keep no fixed overlay state: clear hover handles and drop the
+  // fold anchors so nothing lingers on the active tab's screen coordinates.
+  useEffect(() => {
+    if (visible) return;
+    setBlockHandle((prev) => (prev ? null : prev));
+    setBlockMenu((prev) => (prev ? null : prev));
+    setBlockDropLine((prev) => (prev ? null : prev));
+  }, [visible]);
+
   // Persistent fold arrows: resolve folded heading positions to viewport
   // coordinates and refresh after fold/doc transactions, scrolling and resize.
   useEffect(() => {
-    if (!editor) {
-      setFoldAnchors((prev) => (prev.length ? [] : prev));
+    if (!visible || !editor) {
+      if (!visible) setFoldAnchors((prev) => (prev.length ? [] : prev));
       return;
     }
     let frame = 0;
@@ -599,7 +614,7 @@ export function MarkdownEditor({
       wrap?.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
     };
-  }, [editor]);
+  }, [editor, visible]);
 
   // Reading mode: any typing/editing keystroke anywhere outside a text field
   // raises the "start editing" prompt, even when the document is not focused.
@@ -782,6 +797,7 @@ export function MarkdownEditor({
     editorRef,
     readOnly: isReadOnly,
     immersiveFocus,
+    visible,
     setSlashState: slash.setSlashState,
     focusDocEnd,
     blockHandle,
@@ -944,10 +960,15 @@ export function MarkdownEditor({
         }
         // Fold controls work in read-only/reading mode too (the editor is not
         // editable there, so guard the keys here before the edit-attempt path).
+        // Reading mode lets Escape leave the mode instead of unfolding first.
         const foldView = editorRef.current?.view;
+        const foldKeyAllowed =
+          e.key === "Delete" ||
+          e.key === "Backspace" ||
+          (e.key === "Escape" && !readingMode);
         if (
           foldView &&
-          (e.key === "Escape" || e.key === "Delete" || e.key === "Backspace") &&
+          foldKeyAllowed &&
           handleHeadingFoldKey(foldView, e.nativeEvent)
         ) {
           e.preventDefault();
@@ -1044,6 +1065,7 @@ export function MarkdownEditor({
         blockDropLine={blockDropLine}
         readOnly={isReadOnly}
         immersiveFocus={immersiveFocus}
+        visible={visible}
         menuBlockIndex={block.menuBlockIndex}
         menuBlockCount={block.menuBlockCount}
         menuBlockIsTextblock={block.menuBlockIsTextblock}
