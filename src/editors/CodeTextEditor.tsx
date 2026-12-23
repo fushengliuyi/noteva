@@ -54,6 +54,8 @@ export interface CodeTextEditorProps {
   initialContent: string;
   readOnly?: boolean;
   jumpToLine?: { line: number; seq: number } | null;
+  /** Navigation replay: restore reading scrollTop in an already open tab. */
+  restoreScroll?: { top: number; seq: number } | null;
   /** Reading scroll position (px) to restore after mounting this document. */
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
@@ -187,6 +189,42 @@ function applyJumpToLine(
     effects: EditorView.scrollIntoView(lineInfo.from, { y: "center" }),
   });
   view.focus();
+}
+
+/** Smoothly restore a CodeMirror scroller with the same 120/800ms fallbacks
+ * used for initial mount positions; returns a cleanup for the listeners. */
+function applyRestoreScroll(
+  view: EditorView,
+  top: number,
+  restoringScrollRef: { current: boolean },
+): () => void {
+  const scrollDom = view.scrollDOM;
+  const target = Math.max(0, top);
+  let cancelled = false;
+  restoringScrollRef.current = true;
+  if (typeof scrollDom.scrollTo === "function") {
+    scrollDom.scrollTo({ top: target, behavior: "smooth" });
+  } else {
+    scrollDom.scrollTop = target;
+  }
+  const fallbackTimer = window.setTimeout(() => {
+    if (cancelled) return;
+    if (Math.abs(scrollDom.scrollTop - target) > 1 && scrollDom.scrollTop === 0) {
+      scrollDom.scrollTop = target;
+    }
+  }, 120);
+  const release = () => {
+    if (!cancelled) restoringScrollRef.current = false;
+  };
+  const releaseTimer = window.setTimeout(release, 800);
+  scrollDom.addEventListener("scrollend", release, { once: true });
+  return () => {
+    cancelled = true;
+    window.clearTimeout(fallbackTimer);
+    window.clearTimeout(releaseTimer);
+    scrollDom.removeEventListener("scrollend", release);
+    restoringScrollRef.current = false;
+  };
 }
 
 /**
@@ -329,6 +367,7 @@ export function CodeTextEditor({
   initialContent,
   readOnly = false,
   jumpToLine,
+  restoreScroll,
   initialScrollTop = 0,
   onScrollTopChange,
   onSelectionTextChange,
@@ -340,6 +379,9 @@ export function CodeTextEditor({
   const viewRef = useRef<EditorView | null>(null);
   const prevDocKeyRef = useRef<string>("");
   const pendingJumpRef = useRef<{ line: number; seq: number } | null>(null);
+  const pendingRestoreScrollRef = useRef<{ top: number; seq: number } | null>(
+    null,
+  );
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const onScrollTopChangeRef = useRef(onScrollTopChange);
@@ -366,6 +408,7 @@ export function CodeTextEditor({
     let scrollDom: HTMLElement | null = null;
     let releaseTimer: number | undefined;
     let fallbackTimer: number | undefined;
+    let restoreCleanup: (() => void) | undefined;
     let liveRegion: HTMLDivElement | null = null;
     let lastSelectionAnnouncement = "";
 
@@ -503,9 +546,18 @@ export function CodeTextEditor({
         "position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0;";
       parent.appendChild(liveRegion);
       const pending = pendingJumpRef.current;
+      const pendingRestore = pendingRestoreScrollRef.current;
       if (pending) {
         pendingJumpRef.current = null;
+        pendingRestoreScrollRef.current = null;
         applyJumpToLine(view, pending);
+      } else if (pendingRestore) {
+        pendingRestoreScrollRef.current = null;
+        restoreCleanup = applyRestoreScroll(
+          view,
+          pendingRestore.top,
+          restoringScrollRef,
+        );
       } else {
         const target = initialScrollTopRef.current;
         if (target > 0) {
@@ -544,6 +596,7 @@ export function CodeTextEditor({
       if (headingFrame) window.cancelAnimationFrame(headingFrame);
       if (releaseTimer !== undefined) window.clearTimeout(releaseTimer);
       if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+      restoreCleanup?.();
       if (scrollDom) scrollDom.removeEventListener("scroll", onScroll);
       liveRegion?.remove();
       liveRegion = null;
@@ -585,6 +638,18 @@ export function CodeTextEditor({
     }
     applyJumpToLine(view, jumpToLine);
   }, [jumpToLine]);
+
+  // Navigation-history replay into an already open tab: restore its recorded
+  // reading position; defer until the view exists while a grammar loads.
+  useEffect(() => {
+    if (!restoreScroll) return;
+    const view = viewRef.current;
+    if (!view) {
+      pendingRestoreScrollRef.current = restoreScroll;
+      return;
+    }
+    return applyRestoreScroll(view, restoreScroll.top, restoringScrollRef);
+  }, [restoreScroll]);
 
   useEffect(() => {
     const becameVisible = visible && !wasVisibleRef.current;

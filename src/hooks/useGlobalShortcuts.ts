@@ -2,7 +2,6 @@ import { useEffect } from "react";
 import type { MutableRefObject } from "react";
 import {
   selectPaneTabs,
-  selectPaneTab,
   type PaneLayout,
 } from "../core/paneLayout";
 import { EDITOR_ZOOM_STEP } from "../app/appSupport";
@@ -11,13 +10,23 @@ import type { DocumentSession } from "../types/document";
 import type { ToastType } from "../core/toastStore";
 import type { SaveOutcome } from "../core/saveQueue";
 
+/** Overlays that own keyboard/mouse input; navigation shortcuts ignore them. */
+const OVERLAY_SELECTOR =
+  ".modal-backdrop, .slash-menu, .floating-toolbar, .status-menu, .editor-find-bar, .block-menu, .tab-menu";
+
+function overlayOpen(): boolean {
+  return Boolean(document.querySelector(OVERLAY_SELECTOR));
+}
+
 interface GlobalShortcutDeps {
   setParagraphFocus: React.Dispatch<React.SetStateAction<boolean>>;
   focusMode: boolean;
   setFocusMode: React.Dispatch<React.SetStateAction<boolean>>;
   paneLayoutRef: MutableRefObject<PaneLayout>;
   tabsRef: MutableRefObject<DocumentSession[]>;
-  applyPaneLayout: (updater: (layout: PaneLayout) => PaneLayout) => void;
+  handleSelectPaneTab: (paneId: PaneLayout["activePane"], key: string) => void;
+  handleNavigateBack: () => void;
+  handleNavigateForward: () => void;
   adjustEditorZoom: (delta: number) => void;
   resetEditorZoom: () => void;
   activeSessionRef: MutableRefObject<DocumentSession | null>;
@@ -50,7 +59,9 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
     setFocusMode,
     paneLayoutRef,
     tabsRef,
-    applyPaneLayout,
+    handleSelectPaneTab,
+    handleNavigateBack,
+    handleNavigateForward,
     adjustEditorZoom,
     resetEditorZoom,
     activeSessionRef,
@@ -87,10 +98,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
       // Esc leaves immersive focus / reading mode only when no overlay is
       // consuming it; an open menu finds its own Escape handler first.
       if (e.key === "Escape" && (focusMode || readingMode)) {
-        const overlayOpen = document.querySelector(
-          ".modal-backdrop, .slash-menu, .floating-toolbar, .status-menu, .editor-find-bar, .block-menu, .tab-menu",
-        );
-        if (!overlayOpen) {
+        if (!overlayOpen()) {
           e.preventDefault();
           if (focusMode) setFocusMode(false);
           if (readingMode) setReadingMode(false);
@@ -106,9 +114,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
           const target = list[digit - 1];
           if (target) {
             e.preventDefault();
-            applyPaneLayout((prev) =>
-              selectPaneTab(prev, prev.activePane, target.key),
-            );
+            handleSelectPaneTab(layout.activePane, target.key);
           }
         }
         return;
@@ -219,13 +225,13 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     adjustEditorZoom,
-    applyPaneLayout,
     cycleTab,
     flushActiveSave,
     focusMode,
     handleNewUntitled,
     handleOpenFileDialog,
     handleOpenFolderDialog,
+    handleSelectPaneTab,
     readingMode,
     reopenClosedTab,
     resetEditorZoom,
@@ -233,4 +239,55 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
     showToast,
   ]);
 
+  // Back/forward navigation shortcuts. Registered on the capture phase so the
+  // host WebView's own history navigation is cancelled before it runs:
+  // Alt+←/→ everywhere, Ctrl+[ / Ctrl+] as the Windows fallback, and ⌘[ / ⌘]
+  // for macOS. Ignored while an overlay owns input or an IME composition runs.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (overlayOpen()) return;
+      let direction: -1 | 1 | null = null;
+      const altOnly = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+      if (altOnly) {
+        if (e.key === "ArrowLeft") direction = -1;
+        else if (e.key === "ArrowRight") direction = 1;
+      } else if (!e.altKey && !e.shiftKey && e.ctrlKey !== e.metaKey) {
+        if (e.key === "[") direction = -1;
+        else if (e.key === "]") direction = 1;
+      }
+      if (direction === null) return;
+      e.preventDefault();
+      if (direction < 0) handleNavigateBack();
+      else handleNavigateForward();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [handleNavigateBack, handleNavigateForward]);
+
+  // Mouse side buttons: X1 (button 3) = back, X2 (button 4) = forward. Both
+  // mousedown and mouseup cancel the host's default navigation; only mouseup
+  // triggers the action once. Overlays keep their own mouse handling.
+  useEffect(() => {
+    const isSideButton = (button: number) => button === 3 || button === 4;
+    const onMouseDown = (e: MouseEvent) => {
+      if (!isSideButton(e.button)) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    const onMouseUp = (e: MouseEvent) => {
+      if (!isSideButton(e.button)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (overlayOpen()) return;
+      if (e.button === 3) handleNavigateBack();
+      else handleNavigateForward();
+    };
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("mouseup", onMouseUp, true);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("mouseup", onMouseUp, true);
+    };
+  }, [handleNavigateBack, handleNavigateForward]);
 }

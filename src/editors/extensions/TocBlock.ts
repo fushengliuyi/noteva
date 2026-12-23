@@ -1,44 +1,15 @@
 import { Node } from "@tiptap/core";
 import type { NodeViewRendererProps } from "@tiptap/core";
 import type { Node as PMNode } from "@tiptap/pm/model";
-import { Plugin, PluginKey } from "@tiptap/pm/state";
-import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { NodeView } from "@tiptap/pm/view";
 import { headingFoldKey, unfoldPositionsForRange } from "./HeadingFold";
+import { flashHeading, headingHighlightPlugin } from "./HeadingHighlight";
 
-// The highlight after a TOC jump is a ProseMirror node decoration rather than
-// a class toggled on the heading DOM: ProseMirror's MutationObserver treats
-// external class changes on its nodes as damage and redraws them, which would
-// wipe a directly added class.
-const tocJumpKey = new PluginKey<{ pos: number | null }>("tocJump");
-
-const tocJumpPlugin = new Plugin<{ pos: number | null }>({
-  key: tocJumpKey,
-  state: {
-    init: () => ({ pos: null }),
-    apply(tr, value) {
-      const meta = tr.getMeta(tocJumpKey);
-      if (meta !== undefined) {
-        return { pos: typeof meta === "number" ? meta : null };
-      }
-      if (value.pos != null && tr.docChanged) return { pos: null };
-      return value;
-    },
-  },
-  props: {
-    decorations(state) {
-      const pos = tocJumpKey.getState(state)?.pos;
-      if (pos == null) return DecorationSet.empty;
-      const node = state.doc.nodeAt(pos);
-      if (!node || node.type.name !== "heading") return DecorationSet.empty;
-      return DecorationSet.create(state.doc, [
-        Decoration.node(pos, pos + node.nodeSize, {
-          class: "noteva-toc-target",
-        }),
-      ]);
-    },
-  },
-});
+export interface TocBlockOptions {
+  /** Called once the jump target is resolved, before scrolling, so the app
+   * can record the pre-jump reading position and history entry. */
+  onJump: (heading: { text: string; occurrence: number }) => void;
+}
 
 interface HeadingEntry {
   pos: number;
@@ -67,7 +38,10 @@ function collectHeadings(doc: PMNode): HeadingEntry[] {
   return headings;
 }
 
-function createTocNodeView({ editor }: NodeViewRendererProps): NodeView {
+function createTocNodeView(
+  { editor }: NodeViewRendererProps,
+  options: TocBlockOptions,
+): NodeView {
   let destroyed = false;
 
   const root = document.createElement("div");
@@ -84,13 +58,13 @@ function createTocNodeView({ editor }: NodeViewRendererProps): NodeView {
 
   root.append(title, list);
 
-  let flashTimer: number | null = null;
   const jumpTo = (text: string, occurrence: number) => {
     const headings = collectHeadings(editor.state.doc);
     const target = headings.find(
       (heading) => heading.text === text && heading.occurrence === occurrence,
     );
     if (!target) return;
+    options.onJump?.({ text: target.text, occurrence: target.occurrence });
     // Unfold first, then scroll: hidden target blocks have no layout box until
     // the fold transaction has been applied and the DOM updated.
     const targetNode = editor.state.doc.nodeAt(target.pos);
@@ -100,29 +74,18 @@ function createTocNodeView({ editor }: NodeViewRendererProps): NodeView {
       target.pos,
       targetEnd,
     );
-    const tr = editor.state.tr
-      .setMeta(tocJumpKey, target.pos)
-      .setMeta("addToHistory", false);
     if (unfoldPositions.length > 0) {
-      tr.setMeta(headingFoldKey, { unfoldPositions });
+      editor.view.dispatch(
+        editor.state.tr
+          .setMeta(headingFoldKey, { unfoldPositions })
+          .setMeta("addToHistory", false),
+      );
     }
-    editor.view.dispatch(tr);
+    flashHeading(editor, target.pos);
     const dom = editor.view.nodeDOM(target.pos);
     if (dom instanceof HTMLElement) {
       dom.scrollIntoView({ behavior: "smooth", block: "start" });
     }
-    if (flashTimer !== null) window.clearTimeout(flashTimer);
-    flashTimer = window.setTimeout(() => {
-      flashTimer = null;
-      if (destroyed) return;
-      if (tocJumpKey.getState(editor.state)?.pos != null) {
-        editor.view.dispatch(
-          editor.state.tr
-            .setMeta(tocJumpKey, null)
-            .setMeta("addToHistory", false),
-        );
-      }
-    }, 1200);
   };
 
   let lastDoc: PMNode | null = null;
@@ -179,18 +142,22 @@ function createTocNodeView({ editor }: NodeViewRendererProps): NodeView {
     },
     destroy() {
       destroyed = true;
-      if (flashTimer !== null) window.clearTimeout(flashTimer);
       editor.off("transaction", render);
     },
   };
 }
 
 /** Read-only table of contents generated from a standalone `[TOC]` line. */
-export const TocBlock = Node.create({
+export const TocBlock = Node.create<TocBlockOptions>({
   name: "toc",
   group: "block",
   atom: true,
   selectable: true,
+  addOptions() {
+    return {
+      onJump: () => {},
+    };
+  },
   parseHTML() {
     return [{ tag: 'div[data-type="toc"]' }];
   },
@@ -198,9 +165,10 @@ export const TocBlock = Node.create({
     return ["div", { "data-type": "toc" }];
   },
   addNodeView() {
-    return (props: NodeViewRendererProps) => createTocNodeView(props);
+    const options = this.options as TocBlockOptions;
+    return (props: NodeViewRendererProps) => createTocNodeView(props, options);
   },
   addProseMirrorPlugins() {
-    return [tocJumpPlugin];
+    return [headingHighlightPlugin];
   },
 });

@@ -54,6 +54,23 @@ import {
 } from "../core/paneLayout";
 import { joinFolderPath, parentDirOf, resolveDocumentLink } from "../core/paths";
 import {
+  isSameDocumentAnchorLink,
+  normalizeAnchorTarget,
+} from "../core/headingAnchor";
+import {
+  canGoBack as historyCanGoBack,
+  canGoForward as historyCanGoForward,
+  createNavigationHistory,
+  currentNavigationEntry,
+  pushNavigationEntry,
+  stepBack,
+  stepForward,
+  updateCurrentScroll,
+  type NavigationEntry,
+  type NavigationHistory,
+  type NavigationTarget,
+} from "../core/navigationHistory";
+import {
   defaultSidebarSortPrefs,
   type FolderSortOverride,
   type SidebarSortMode,
@@ -140,6 +157,12 @@ import { useGlobalShortcuts } from "./useGlobalShortcuts";
 
 /** Trailing debounce for refreshing the open outline while typing. */
 const OUTLINE_REFRESH_MS = 50;
+
+/** Canonical stored form of an anchor target: `#`-prefixed decoded fragment. */
+function anchorHrefFor(href: string): string | null {
+  const normalized = normalizeAnchorTarget(href);
+  return normalized === null ? null : `#${normalized}`;
+}
 
 function sameOutlineItems(a: OutlineItem[], b: OutlineItem[]): boolean {
   if (a === b) return true;
@@ -306,6 +329,16 @@ export function useNotevaApp() {
     occurrence: number;
     seq: number;
   } | null>(null);
+  /** Same-document `[text](#标题)` anchor jump request for the active editor. */
+  const [jumpToAnchor, setJumpToAnchor] = useState<{
+    href: string;
+    seq: number;
+  } | null>(null);
+  /** Navigation replay: restore reading scrollTop in an already open tab. */
+  const [restoreScroll, setRestoreScroll] = useState<{
+    top: number;
+    seq: number;
+  } | null>(null);
   /** Drag-drop image archived into assets/, waiting to be inserted at the caret. */
   const [pendingImageInsert, setPendingImageInsert] = useState<{
     src: string;
@@ -385,6 +418,18 @@ export function useNotevaApp() {
   // the Hot Exit snapshot (AppData only).
   const scrollPositionsRef = useRef<Map<string, number>>(new Map());
   const scrollPersistTimerRef = useRef<number | null>(null);
+  // Per-pane back/forward navigation history. Memory-only: never persisted in
+  // the Hot Exit snapshot or touched by Rust.
+  const navHistoriesRef = useRef<Record<PaneId, NavigationHistory>>({
+    left: createNavigationHistory(),
+    right: createNavigationHistory(),
+  });
+  const [navHistories, setNavHistories] = useState<
+    Record<PaneId, NavigationHistory>
+  >(() => navHistoriesRef.current);
+  /** Sequence of an anchor jump replayed from history (suppresses re-push). */
+  const replayAnchorSeqRef = useRef<number | null>(null);
+  const jumpSeqRef = useRef(0);
 
   /**
    * Synchronous pane-layout commit: refs update immediately (handlers often
@@ -408,6 +453,16 @@ export function useNotevaApp() {
       activePaneRef.current = next.activePane;
       activeKeyRef.current = activePaneKey(next);
       setPaneLayout(next);
+      // Closing the split pane collapses it: the right pane's history is
+      // discarded with the pane, never inherited by the left pane.
+      if (next.right.keys.length === 0 && current.right.keys.length > 0) {
+        const cleared = {
+          ...navHistoriesRef.current,
+          right: createNavigationHistory(),
+        };
+        navHistoriesRef.current = cleared;
+        setNavHistories(cleared);
+      }
     },
     [],
   );
@@ -832,6 +887,163 @@ export function useNotevaApp() {
     onContentLive: handleContentLive,
   });
 
+  // ---- Navigation history (per pane, memory-only) -------------------------
+
+  const setPaneHistory = useCallback(
+    (paneId: PaneId, next: NavigationHistory) => {
+      const prev = navHistoriesRef.current;
+      if (prev[paneId] === next) return;
+      const updated = { ...prev, [paneId]: next };
+      navHistoriesRef.current = updated;
+      setNavHistories(updated);
+    },
+    [],
+  );
+
+  const rememberedScrollTop = useCallback((paneId: PaneId, tabKey: string) => {
+    return scrollPositionsRef.current.get(scrollPositionKey(paneId, tabKey)) ?? 0;
+  }, []);
+
+  /** Refresh the current entry's scrollTop from the live scroll memory. */
+  const refreshHistoryScroll = useCallback(
+    (paneId: PaneId, history: NavigationHistory) => {
+      const current = currentNavigationEntry(history);
+      if (!current) return history;
+      const top = scrollPositionsRef.current.get(
+        scrollPositionKey(paneId, current.tabKey),
+      );
+      if (top === undefined || top === current.scrollTop) return history;
+      return updateCurrentScroll(history, top);
+    },
+    [],
+  );
+
+  const pushPaneHistory = useCallback(
+    (paneId: PaneId, entry: NavigationEntry) => {
+      // Before the session snapshot has been restored, openPath replay must
+      // not pollute the history with startup tabs.
+      if (!sessionReadyRef.current) return;
+      const base = refreshHistoryScroll(
+        paneId,
+        navHistoriesRef.current[paneId],
+      );
+      setPaneHistory(paneId, pushNavigationEntry(base, entry));
+    },
+    [refreshHistoryScroll, setPaneHistory],
+  );
+
+  const nextJumpSeq = useCallback(() => {
+    jumpSeqRef.current += 1;
+    return jumpSeqRef.current;
+  }, []);
+
+  const clearJumpStates = useCallback(() => {
+    setJumpToLine(null);
+    setJumpToHeadingText(null);
+    setJumpToAnchor(null);
+    setRestoreScroll(null);
+  }, []);
+
+  /**
+   * Select a tab inside one pane as an explicit user navigation: flushes
+   * pending edits, clears stale jump states and records the target in that
+   * pane's history when it differs from the pane's current tab.
+   */
+  const activatePaneTab = useCallback(
+    (paneId: PaneId, key: string) => {
+      flushPendingContent();
+      clearJumpStates();
+      const pane = paneLayoutRef.current[paneId];
+      const activeTabKey = pane.active ?? pane.keys[0] ?? null;
+      if (activeTabKey !== key) {
+        const target = tabsRef.current.find((t) => t.key === key);
+        if (target) {
+          pushPaneHistory(paneId, {
+            tabKey: target.key,
+            path: target.path,
+            scrollTop: rememberedScrollTop(paneId, target.key),
+            target: null,
+          });
+        }
+      }
+      applyPaneLayout((prev) => selectPaneTab(prev, paneId, key));
+    },
+    [
+      applyPaneLayout,
+      clearJumpStates,
+      flushPendingContent,
+      pushPaneHistory,
+      rememberedScrollTop,
+    ],
+  );
+
+  /** Click on a TOC item: record the pre-jump position and the heading target. */
+  const handleTocJump = useCallback(
+    (heading: { text: string; occurrence: number }) => {
+      const session = activeSessionRef.current;
+      if (!session) return;
+      const paneId = activePaneRef.current;
+      pushPaneHistory(paneId, {
+        tabKey: session.key,
+        path: session.path,
+        scrollTop: rememberedScrollTop(paneId, session.key),
+        target: { heading: { text: heading.text, occurrence: heading.occurrence } },
+      });
+    },
+    [pushPaneHistory, rememberedScrollTop],
+  );
+
+  /** Editor lifecycle reports whether an anchor jump resolved to a heading. */
+  const handleAnchorOutcome = useCallback(
+    (outcome: {
+      href: string;
+      seq: number;
+      target: { text: string; occurrence: number } | null;
+    }) => {
+      setJumpToAnchor((prev) => (prev?.seq === outcome.seq ? null : prev));
+      if (outcome.seq === replayAnchorSeqRef.current) {
+        replayAnchorSeqRef.current = null;
+        // History replay never pushes again and never toasts a missing target.
+        return;
+      }
+      if (outcome.target) {
+        const session = activeSessionRef.current;
+        if (!session) return;
+        const paneId = activePaneRef.current;
+        pushPaneHistory(paneId, {
+          tabKey: session.key,
+          path: session.path,
+          scrollTop: rememberedScrollTop(paneId, session.key),
+          target: {
+            anchorHref: anchorHrefFor(outcome.href),
+          },
+        });
+        return;
+      }
+      showToast(
+        `找不到标题：${normalizeAnchorTarget(outcome.href) ?? outcome.href}`,
+      );
+    },
+    [pushPaneHistory, rememberedScrollTop, showToast],
+  );
+
+  /**
+   * Same-document anchor link: no filesystem access, no path allow-list entry.
+   * Missing targets are toasted by the editor outcome callback.
+   */
+  const handleAnchorLink = useCallback(
+    (href: string, session: DocumentSession | null) => {
+      const anchorHref = anchorHrefFor(href);
+      if (!session || anchorHref === null) return;
+      replayAnchorSeqRef.current = null;
+      setJumpToLine(null);
+      setJumpToHeadingText(null);
+      setRestoreScroll(null);
+      setJumpToAnchor({ href: anchorHref, seq: nextJumpSeq() });
+    },
+    [nextJumpSeq],
+  );
+
   // Tell editors whether the outline drawer is visible so they can skip
   // heading traversals while it is closed.
   useEffect(() => {
@@ -1153,12 +1365,17 @@ export function useNotevaApp() {
         jumpLine?: number;
         jumpKeyword?: string;
         jumpHeading?: string;
+        jumpHeadingOccurrence?: number;
+        jumpAnchor?: string;
+        jumpAnchorSeq?: number;
         pane?: PaneId;
         split?: boolean;
         /** `false` opens a background tab without stealing focus. */
         activate?: boolean;
+        /** Navigation replay: do not add another history entry. */
+        suppressHistory?: boolean;
       },
-    ) => {
+    ): Promise<boolean> => {
       const activate = opts?.activate !== false;
       // Switching to another tab/pane is a flush boundary for the active editor.
       flushPendingContent();
@@ -1166,6 +1383,18 @@ export function useNotevaApp() {
       const targetPane: PaneId = opts?.split
         ? "right"
         : (opts?.pane ?? paneLayoutRef.current.activePane);
+      const pushTarget: NavigationTarget | null = opts?.jumpAnchor
+        ? { anchorHref: anchorHrefFor(opts.jumpAnchor) }
+        : opts?.jumpHeading
+          ? {
+              heading: {
+                text: opts.jumpHeading,
+                occurrence: opts.jumpHeadingOccurrence ?? 0,
+              },
+            }
+          : opts?.jumpLine
+            ? { line: opts.jumpLine, keyword: opts.jumpKeyword ?? null }
+            : null;
       const existing = tabsRef.current.find(
         (t) => t.path !== null && normalizePath(t.path) === normalized,
       );
@@ -1174,24 +1403,37 @@ export function useNotevaApp() {
           applyPaneLayout((layout) =>
             addTabToPaneBackground(layout, targetPane, existing.key),
           );
-          return;
+          return true;
         }
         applyPaneLayout((layout) => addTabToPane(layout, targetPane, existing.key));
-        if (opts?.jumpLine) {
+        clearJumpStates();
+        if (opts?.jumpAnchor) {
+          setJumpToAnchor({
+            href: anchorHrefFor(opts.jumpAnchor) ?? opts.jumpAnchor,
+            seq: opts?.jumpAnchorSeq ?? nextJumpSeq(),
+          });
+        } else if (opts?.jumpHeading) {
+          setJumpToHeadingText({
+            text: opts.jumpHeading,
+            occurrence: opts.jumpHeadingOccurrence ?? 0,
+            seq: nextJumpSeq(),
+          });
+        } else if (opts?.jumpLine) {
           setJumpToLine({
             line: opts.jumpLine,
-            seq: Date.now(),
+            seq: nextJumpSeq(),
             keyword: opts.jumpKeyword,
           });
         }
-        if (opts?.jumpHeading) {
-          setJumpToHeadingText({
-            text: opts.jumpHeading,
-            occurrence: 0,
-            seq: Date.now(),
+        if (!opts?.suppressHistory) {
+          pushPaneHistory(targetPane, {
+            tabKey: existing.key,
+            path: existing.path,
+            scrollTop: rememberedScrollTop(targetPane, existing.key),
+            target: pushTarget,
           });
         }
-        return;
+        return true;
       }
 
       await flushActiveSave();
@@ -1199,7 +1441,7 @@ export function useNotevaApp() {
         const authorized = await ipc.authorizePath(rawPath);
         if (authorized.isDir) {
           await openFolderPath(authorized);
-          return;
+          return false;
         }
         const payload = await ipc.readDocument(authorized.path);
         recordDiskFingerprint(authorized.path, {
@@ -1239,42 +1481,213 @@ export function useNotevaApp() {
             : addTabToPaneBackground(layout, targetPane, session.key),
         );
         if (activate) {
-          setJumpToLine(
-            opts?.jumpLine
-              ? {
-                  line: opts.jumpLine,
-                  seq: Date.now(),
-                  keyword: opts.jumpKeyword,
-                }
-              : null,
-          );
-          setJumpToHeadingText(
-            opts?.jumpHeading
-              ? {
-                  text: opts.jumpHeading,
-                  occurrence: 0,
-                  seq: Date.now(),
-                }
-              : null,
-          );
+          clearJumpStates();
+          if (opts?.jumpAnchor) {
+            setJumpToAnchor({
+              href: anchorHrefFor(opts.jumpAnchor) ?? opts.jumpAnchor,
+              seq: opts?.jumpAnchorSeq ?? nextJumpSeq(),
+            });
+          } else if (opts?.jumpHeading) {
+            setJumpToHeadingText({
+              text: opts.jumpHeading,
+              occurrence: opts.jumpHeadingOccurrence ?? 0,
+              seq: nextJumpSeq(),
+            });
+          } else if (opts?.jumpLine) {
+            setJumpToLine({
+              line: opts.jumpLine,
+              seq: nextJumpSeq(),
+              keyword: opts.jumpKeyword,
+            });
+          }
+          if (!opts?.suppressHistory) {
+            pushPaneHistory(targetPane, {
+              tabKey: session.key,
+              path: session.path,
+              scrollTop: rememberedScrollTop(targetPane, session.key),
+              target: pushTarget,
+            });
+          }
         }
         void refreshRecents();
+        return true;
       } catch (err) {
         showToast(formatFileActionError("无法打开文件", err));
+        return false;
       }
     },
     [
       applyPaneLayout,
+      clearJumpStates,
       flushActiveSave,
       flushPendingContent,
+      nextJumpSeq,
       openFolderPath,
+      pushPaneHistory,
       recordDiskFingerprint,
       refreshRecents,
+      rememberedScrollTop,
       showToast,
     ],
   );
   const openPathRef = useRef(openPath);
   openPathRef.current = openPath;
+
+  /**
+   * Apply one history entry to its pane: an existing tab is selected and its
+   * target/scroll restored in place; a closed named tab is reopened from disk
+   * through the normal allow-list path; a closed unsaved buffer is
+   * unreachable. Returns false only when the entry cannot be applied (open
+   * failed), in which case the history pointer must stay put.
+   */
+  const restoreNavigationEntry = useCallback(
+    async (
+      paneId: PaneId,
+      entry: NavigationEntry,
+      steppedHistory: NavigationHistory,
+    ): Promise<"ok" | "failed" | "unreachable"> => {
+      const target = entry.target ?? null;
+      const existingTab = tabsRef.current.find((t) => t.key === entry.tabKey);
+      if (!existingTab) {
+        if (entry.path === null) return "unreachable";
+        const reopenOpts: {
+          pane?: PaneId;
+          suppressHistory?: boolean;
+          jumpAnchor?: string;
+          jumpAnchorSeq?: number;
+          jumpHeading?: string;
+          jumpHeadingOccurrence?: number;
+          jumpLine?: number;
+          jumpKeyword?: string;
+        } = { pane: paneId, suppressHistory: true };
+        if (target?.anchorHref) {
+          const seq = nextJumpSeq();
+          replayAnchorSeqRef.current = seq;
+          reopenOpts.jumpAnchor = target.anchorHref;
+          reopenOpts.jumpAnchorSeq = seq;
+        } else if (target?.heading) {
+          reopenOpts.jumpHeading = target.heading.text;
+          reopenOpts.jumpHeadingOccurrence = target.heading.occurrence;
+        } else if (target?.line != null) {
+          reopenOpts.jumpLine = target.line;
+          reopenOpts.jumpKeyword = target.keyword ?? undefined;
+        }
+        scrollPositionsRef.current.set(
+          scrollPositionKey(paneId, entry.path),
+          entry.scrollTop,
+        );
+        scrollPositionsRef.current.set(
+          scrollPositionKey(paneId, entry.tabKey),
+          entry.scrollTop,
+        );
+        const opened = await openPathRef.current(entry.path, reopenOpts);
+        if (!opened) return "failed";
+        setPaneHistory(paneId, steppedHistory);
+        return "ok";
+      }
+
+      const layout = paneLayoutRef.current;
+      const targetPane: PaneId = layout[paneId].keys.includes(entry.tabKey)
+        ? paneId
+        : layout.left.keys.includes(entry.tabKey)
+          ? "left"
+          : layout.right.keys.includes(entry.tabKey)
+            ? "right"
+            : paneId;
+      flushPendingContent();
+      clearJumpStates();
+      applyPaneLayout((prev) => selectPaneTab(prev, targetPane, entry.tabKey));
+      if (target?.anchorHref) {
+        const seq = nextJumpSeq();
+        replayAnchorSeqRef.current = seq;
+        setJumpToAnchor({ href: target.anchorHref, seq });
+      } else if (target?.heading) {
+        setJumpToHeadingText({
+          text: target.heading.text,
+          occurrence: target.heading.occurrence,
+          seq: nextJumpSeq(),
+        });
+      } else if (target?.line != null) {
+        setJumpToLine({
+          line: target.line,
+          seq: nextJumpSeq(),
+          keyword: target.keyword ?? undefined,
+        });
+      } else {
+        scrollPositionsRef.current.set(
+          scrollPositionKey(targetPane, entry.tabKey),
+          entry.scrollTop,
+        );
+        setRestoreScroll({ top: entry.scrollTop, seq: nextJumpSeq() });
+      }
+      setPaneHistory(paneId, steppedHistory);
+      return "ok";
+    },
+    [
+      applyPaneLayout,
+      clearJumpStates,
+      flushPendingContent,
+      nextJumpSeq,
+      setPaneHistory,
+    ],
+  );
+
+  /**
+   * Step the active pane's history by `direction` (-1 back / +1 forward),
+   * skipping closed unsaved buffers. If nothing reachable remains, the cleaned
+   * history is committed with the pointer still on the original entry and a
+   * toast explains why no navigation happened.
+   */
+  const navigateHistory = useCallback(
+    async (direction: -1 | 1) => {
+      const paneId = activePaneRef.current;
+      const initial = navHistoriesRef.current[paneId];
+      let history = refreshHistoryScroll(paneId, initial);
+      const maxAttempts = history.entries.length + 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const stepped =
+          direction < 0 ? stepBack(history) : stepForward(history);
+        if (!stepped) break;
+        const { entry } = stepped;
+        const tabExists = tabsRef.current.some((t) => t.key === entry.tabKey);
+        const outcome =
+          !tabExists && entry.path === null
+            ? "unreachable"
+            : await restoreNavigationEntry(
+                paneId,
+                entry,
+                stepped.history,
+              );
+        if (outcome === "ok") return;
+        if (outcome === "failed") return;
+        // Drop the unreachable entry and keep looking in the same direction.
+        const candidateIndex = stepped.history.index;
+        const entries = stepped.history.entries.filter(
+          (_entry, index) => index !== candidateIndex,
+        );
+        const nextIndex = direction < 0 ? history.index - 1 : history.index;
+        history = { entries, index: nextIndex };
+      }
+      setPaneHistory(paneId, history);
+      showToast(
+        direction < 0 ? "没有可后退的浏览记录" : "没有可前进的浏览记录",
+      );
+    },
+    [
+      refreshHistoryScroll,
+      restoreNavigationEntry,
+      setPaneHistory,
+      showToast,
+    ],
+  );
+
+  const handleNavigateBack = useCallback(() => {
+    void navigateHistory(-1);
+  }, [navigateHistory]);
+
+  const handleNavigateForward = useCallback(() => {
+    void navigateHistory(1);
+  }, [navigateHistory]);
 
   /**
    * Rebuild the last session in place of an empty workspace: reopen the
@@ -1430,9 +1843,30 @@ export function useNotevaApp() {
       flushPendingContent();
       const layout = paneLayoutRef.current;
       const next = cyclePaneTab(layout, layout.activePane, delta);
-      if (next !== layout) applyPaneLayout(() => next);
+      if (next === layout) return;
+      clearJumpStates();
+      const paneId = layout.activePane;
+      const nextKey = next[paneId].active;
+      const tab = nextKey
+        ? tabsRef.current.find((t) => t.key === nextKey)
+        : null;
+      if (tab) {
+        pushPaneHistory(paneId, {
+          tabKey: tab.key,
+          path: tab.path,
+          scrollTop: rememberedScrollTop(paneId, tab.key),
+          target: null,
+        });
+      }
+      applyPaneLayout(() => next);
     },
-    [applyPaneLayout, flushPendingContent],
+    [
+      applyPaneLayout,
+      clearJumpStates,
+      flushPendingContent,
+      pushPaneHistory,
+      rememberedScrollTop,
+    ],
   );
 
   const reopenClosedTab = useCallback(() => {
@@ -1451,26 +1885,54 @@ export function useNotevaApp() {
       return;
     }
     flushPendingContent();
+    clearJumpStates();
+    const paneId = paneLayoutRef.current.activePane;
     setTabs((prev) =>
       prev.some((t) => t.key === snapshot.key) ? prev : [...prev, snapshot],
     );
+    pushPaneHistory(paneId, {
+      tabKey: snapshot.key,
+      path: snapshot.path,
+      scrollTop: rememberedScrollTop(paneId, snapshot.key),
+      target: null,
+    });
     applyPaneLayout((layout) =>
       addTabToPane(layout, layout.activePane, snapshot.key),
     );
     setMarkdownSourceMode(false);
-  }, [applyPaneLayout, flushPendingContent, showToast]);
+  }, [
+    applyPaneLayout,
+    clearJumpStates,
+    flushPendingContent,
+    pushPaneHistory,
+    rememberedScrollTop,
+    showToast,
+  ]);
 
   const handleNewUntitled = useCallback(() => {
     flushPendingContent();
+    clearJumpStates();
     const seq = untitledSeqRef.current + 1;
     untitledSeqRef.current = seq;
     const session = createUntitledSession(seq);
+    const paneId = paneLayoutRef.current.activePane;
     setTabs((prev) => [...prev, session]);
+    pushPaneHistory(paneId, {
+      tabKey: session.key,
+      path: null,
+      scrollTop: 0,
+      target: null,
+    });
     applyPaneLayout((layout) =>
       addTabToPane(layout, layout.activePane, session.key),
     );
     setMarkdownSourceMode(false);
-  }, [applyPaneLayout, flushPendingContent]);
+  }, [
+    applyPaneLayout,
+    clearJumpStates,
+    flushPendingContent,
+    pushPaneHistory,
+  ]);
 
   const handleOpenFileDialog = useCallback(async () => {
     try {
@@ -1669,6 +2131,12 @@ export function useNotevaApp() {
   const handleOpenLocalLink = useCallback(
     async (href: string, sourceSession?: DocumentSession | null) => {
       const current = sourceSession ?? activeSessionRef.current;
+      // Same-document anchors never touch the filesystem or the allow-list;
+      // they work in unsaved buffers too.
+      if (isSameDocumentAnchorLink(href)) {
+        handleAnchorLink(href, current);
+        return;
+      }
       if (!current?.path) {
         showToast("请先保存当前文档，再跳转本地链接");
         return;
@@ -1692,7 +2160,7 @@ export function useNotevaApp() {
       }
       await openPathRef.current(target);
     },
-    [showToast],
+    [handleAnchorLink, showToast],
   );
 
   /**
@@ -1860,7 +2328,9 @@ export function useNotevaApp() {
     setFocusMode,
     paneLayoutRef,
     tabsRef,
-    applyPaneLayout,
+    handleSelectPaneTab: activatePaneTab,
+    handleNavigateBack,
+    handleNavigateForward,
     adjustEditorZoom,
     resetEditorZoom,
     activeSessionRef,
@@ -1967,12 +2437,24 @@ export function useNotevaApp() {
 
   const handleSelectPaneTab = (paneId: PaneId, key: string) => {
     // Tab switch is a strong flush boundary for deferred editor markdown.
-    flushPendingContent();
-    applyPaneLayout((layout) => selectPaneTab(layout, paneId, key));
+    activatePaneTab(paneId, key);
   };
 
   const handleOpenInSplit = (key: string) => {
     flushPendingContent();
+    clearJumpStates();
+    const layoutBefore = paneLayoutRef.current;
+    const right = layoutBefore.right;
+    const alreadyActiveInRight = right.active === key;
+    const target = tabsRef.current.find((t) => t.key === key);
+    if (target && !alreadyActiveInRight) {
+      pushPaneHistory("right", {
+        tabKey: target.key,
+        path: target.path,
+        scrollTop: rememberedScrollTop("right", target.key),
+        target: null,
+      });
+    }
     applyPaneLayout((layout) => openInSplit(layout, key));
   };
 
@@ -2056,23 +2538,45 @@ export function useNotevaApp() {
     }
   };
 
-  const handleOutlineClick = useCallback((item: OutlineItem) => {
-    const current = activeSessionRef.current;
-    if (!current) return;
-    if (current.editorKind === "md" && !markdownSourceModeRef.current) {
-      // Duplicate labels ("## Notes") are common; the n-th outline item with a
-      // label must jump to the n-th heading with that label, not always the first.
-      const items = outlineItemsRef.current;
-      const occurrence = outlineOccurrence(items, items.indexOf(item));
-      setJumpToHeadingText({
-        text: item.label,
-        occurrence,
-        seq: Date.now(),
-      });
-    } else if (item.line) {
-      setJumpToLine({ line: item.line, seq: Date.now() });
-    }
-  }, []);
+  const handleOutlineClick = useCallback(
+    (item: OutlineItem) => {
+      const current = activeSessionRef.current;
+      if (!current) return;
+      const paneId = activePaneRef.current;
+      clearJumpStates();
+      if (current.editorKind === "md" && !markdownSourceModeRef.current) {
+        // Duplicate labels ("## Notes") are common; the n-th outline item with a
+        // label must jump to the n-th heading with that label, not always the first.
+        const items = outlineItemsRef.current;
+        const occurrence = outlineOccurrence(items, items.indexOf(item));
+        setJumpToHeadingText({
+          text: item.label,
+          occurrence,
+          seq: nextJumpSeq(),
+        });
+        pushPaneHistory(paneId, {
+          tabKey: current.key,
+          path: current.path,
+          scrollTop: rememberedScrollTop(paneId, current.key),
+          target: { heading: { text: item.label, occurrence } },
+        });
+      } else if (item.line) {
+        setJumpToLine({ line: item.line, seq: nextJumpSeq() });
+        pushPaneHistory(paneId, {
+          tabKey: current.key,
+          path: current.path,
+          scrollTop: rememberedScrollTop(paneId, current.key),
+          target: { line: item.line, keyword: null },
+        });
+      }
+    },
+    [
+      clearJumpStates,
+      nextJumpSeq,
+      pushPaneHistory,
+      rememberedScrollTop,
+    ],
+  );
 
   const handleEncodingChange = async (nextEncoding: FileEncoding) => {
     const raw = activeSessionRef.current;
@@ -2604,6 +3108,10 @@ export function useNotevaApp() {
     return folder?.name ?? "";
   }, [activeSession, folder]);
 
+  const activePaneHistory = navHistories[paneLayout.activePane];
+  const canGoBack = historyCanGoBack(activePaneHistory);
+  const canGoForward = historyCanGoForward(activePaneHistory);
+
   return {
     persistSessionNow,
     handleScrollTopChange,
@@ -2696,6 +3204,14 @@ export function useNotevaApp() {
     setActiveOutlineIndex,
     jumpToHeadingText,
     setJumpToHeadingText,
+    jumpToAnchor,
+    restoreScroll,
+    handleAnchorOutcome,
+    handleTocJump,
+    handleNavigateBack,
+    handleNavigateForward,
+    canGoBack,
+    canGoForward,
     pendingImageInsert,
     setPendingImageInsert,
     imageInsertSeqRef,

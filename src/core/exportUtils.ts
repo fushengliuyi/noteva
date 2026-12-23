@@ -2,6 +2,7 @@ import type { DocumentSession } from "../types/document";
 import { extractFrontmatter } from "./frontmatter";
 import { footnoteNumberMap } from "./footnotes";
 import { isLocalImageSrc } from "./imagePath";
+import { assignHeadingSlugs, resolveHeadingIndex } from "./headingAnchor";
 import { markdownToHtml } from "./markdownCodec";
 
 function escapeHtml(text: string): string {
@@ -12,9 +13,56 @@ function escapeHtml(text: string): string {
 }
 
 /**
+ * Give every exported heading an id consistent with the in-app anchor rules
+ * (GitHub-style slug, duplicates suffixed `-1`, `-2`, empty slug →
+ * `noteva-sec-N`) and rewrite same-document `#anchor` links to the matching
+ * heading id. Footnote anchors are preserved; unmatched links are left as-is.
+ * Existing non-empty heading ids are kept (previous behavior).
+ */
+export function applyHeadingIdsAndAnchors(html: string): string {
+  if (!/<h[1-6][\s>]/i.test(html)) return html;
+  const doc = new DOMParser().parseFromString(
+    `<body>${html}</body>`,
+    "text/html",
+  );
+  const headings = Array.from(
+    doc.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6"),
+  );
+  if (headings.length === 0) return html;
+  const texts = headings.map((heading) => (heading.textContent ?? "").trim());
+  const slugs = assignHeadingSlugs(texts);
+  const used = new Set<string>();
+  doc.querySelectorAll<HTMLElement>("[id]").forEach((el) => {
+    if (el.id) used.add(el.id);
+  });
+  headings.forEach((heading, index) => {
+    if (heading.id) return;
+    const base = slugs[index];
+    let candidate = base;
+    let suffix = 0;
+    while (used.has(candidate)) {
+      suffix += 1;
+      candidate = `${base}-${suffix}`;
+    }
+    heading.id = candidate;
+    used.add(candidate);
+  });
+
+  doc.querySelectorAll<HTMLAnchorElement>('a[href^="#"]').forEach((link) => {
+    if (link.closest(".footnote-ref, .footnote-backref")) return;
+    const href = link.getAttribute("href") ?? "";
+    const index = resolveHeadingIndex(texts, href);
+    if (index === null) return;
+    const id = headings[index].id;
+    if (id) link.setAttribute("href", `#${id}`);
+  });
+  return doc.body.innerHTML;
+}
+
+/**
  * Expand every `[TOC]` placeholder into an anchor list of the document's
- * headings. Headings receive stable `noteva-sec-N` ids so the links work in a
- * standalone file.
+ * headings. Heading ids are assigned by `applyHeadingIdsAndAnchors` first;
+ * this only reuses them so the TOC and body anchors share one source of truth.
  */
 export function expandTocHtml(html: string): string {
   if (!html.includes('data-type="toc"')) return html;
@@ -27,16 +75,14 @@ export function expandTocHtml(html: string): string {
 
   const headings = Array.from(doc.querySelectorAll("h1, h2, h3, h4, h5, h6"));
   const entries = headings
-    .map((heading, index) => {
-      const id = heading.id || `noteva-sec-${index + 1}`;
-      heading.id = id;
+    .map((heading) => {
       return {
-        id,
+        id: heading.id,
         level: Number(heading.tagName.slice(1)),
         text: (heading.textContent ?? "").trim(),
       };
     })
-    .filter((entry) => entry.text.length > 0);
+    .filter((entry) => entry.text.length > 0 && entry.id.length > 0);
   const minLevel = entries.reduce(
     (min, entry) => Math.min(min, entry.level),
     6,
@@ -208,7 +254,9 @@ function buildRenderedBodyHtml(session: DocumentSession): string {
     const { body } = extractFrontmatter(session.content);
     return expandTocHtml(
       renderFootnotesForExport(
-        markdownToHtml(body, undefined, { noteEmbedsAsText: true }),
+        applyHeadingIdsAndAnchors(
+          markdownToHtml(body, undefined, { noteEmbedsAsText: true }),
+        ),
       ),
     );
   }

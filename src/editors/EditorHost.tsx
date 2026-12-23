@@ -62,6 +62,14 @@ interface EditorHostProps {
     occurrence: number;
     seq: number;
   } | null;
+  jumpToAnchor?: { href: string; seq: number } | null;
+  restoreScroll?: { top: number; seq: number } | null;
+  onAnchorOutcome?: (outcome: {
+    href: string;
+    seq: number;
+    target: { text: string; occurrence: number } | null;
+  }) => void;
+  onTocJump?: (heading: { text: string; occurrence: number }) => void;
   onContentChange: (content: string) => void;
   /** Selected text of the active editor (status-bar selection count). */
   onSelectionTextChange?: (text: string) => void;
@@ -123,6 +131,10 @@ export function EditorHost({
   pendingCrashDraft,
   jumpToLine,
   jumpToHeadingText,
+  jumpToAnchor,
+  restoreScroll,
+  onAnchorOutcome,
+  onTocJump,
   onContentChange,
   onSelectionTextChange,
   onActiveHeadingChange,
@@ -218,6 +230,10 @@ export function EditorHost({
                 onReadingEditAttempt={onReadingEditAttempt}
                 jumpToHeadingText={jumpToHeadingText}
                 jumpToLine={jumpToLine}
+                jumpToAnchor={jumpToAnchor}
+                restoreScroll={restoreScroll}
+                onAnchorOutcome={onAnchorOutcome}
+                onTocJump={onTocJump}
                 onOpenLocalLink={onOpenLocalLink}
                 workspaceNotes={workspaceNotes}
                 onOpenWikiLink={onOpenWikiLink}
@@ -248,6 +264,7 @@ export function EditorHost({
                     initialContent={session.content}
                     readOnly={readOnly}
                     jumpToLine={jumpToLine}
+                    restoreScroll={restoreScroll}
                     initialScrollTop={initialScrollTop}
                     onScrollTopChange={onScrollTopChange}
                     onSelectionTextChange={onSelectionTextChange}

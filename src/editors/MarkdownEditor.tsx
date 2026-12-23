@@ -110,6 +110,18 @@ interface MarkdownEditorProps {
   } | null;
   /** Full-text search / outline destination in source-line coordinates. */
   jumpToLine?: JumpToLineTarget | null;
+  /** Same-document `[text](#标题)` anchor jump request. */
+  jumpToAnchor?: { href: string; seq: number } | null;
+  /** Navigation replay: restore reading scrollTop in an already open tab. */
+  restoreScroll?: { top: number; seq: number } | null;
+  /** Reports whether an anchor jump found its heading (for history + toast). */
+  onAnchorOutcome?: (outcome: {
+    href: string;
+    seq: number;
+    target: { text: string; occurrence: number } | null;
+  }) => void;
+  /** An item in the in-document `[TOC]` block was clicked. */
+  onTocJump?: (heading: { text: string; occurrence: number }) => void;
   /** Ctrl+click on a relative `.md` link; App resolves and opens the target. */
   onOpenLocalLink?: (href: string) => void;
   /** Markdown notes in the open folder, offered by `[[` completion. */
@@ -162,6 +174,10 @@ export function MarkdownEditor({
   visible = true,
   jumpToHeadingText,
   jumpToLine,
+  jumpToAnchor,
+  restoreScroll,
+  onAnchorOutcome,
+  onTocJump,
   onOpenLocalLink,
   workspaceNotes,
   onOpenWikiLink,
@@ -237,6 +253,10 @@ export function MarkdownEditor({
   docPathRef.current = docPath ?? null;
   const onOpenLocalLinkRef = useRef(onOpenLocalLink);
   onOpenLocalLinkRef.current = onOpenLocalLink;
+  const onTocJumpRef = useRef(onTocJump);
+  onTocJumpRef.current = onTocJump;
+  const onAnchorOutcomeRef = useRef(onAnchorOutcome);
+  onAnchorOutcomeRef.current = onAnchorOutcome;
   const onOpenWikiLinkRef = useRef(onOpenWikiLink);
   onOpenWikiLinkRef.current = onOpenWikiLink;
   const workspaceNotesRef = useRef<WorkspaceNote[]>(workspaceNotes ?? []);
@@ -497,6 +517,7 @@ export function MarkdownEditor({
       docPathRef,
       workspaceNotesRef,
       onOpenLocalLinkRef,
+      onTocJumpRef,
       onOpenWikiLinkRef,
       isComposingRef,
       plainPasteRef,
@@ -858,6 +879,9 @@ export function MarkdownEditor({
     exposeDevHook,
     pendingImageInsert,
     jumpToHeadingText,
+    jumpToAnchor,
+    restoreScroll,
+    onAnchorOutcomeRef,
     scrollWrapRef,
     initialScrollTopRef,
     onScrollTopChangeRef,

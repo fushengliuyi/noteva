@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlignCenter,
+  ArrowLeft,
   ArrowLeftRight,
+  ArrowRight,
   ArrowUpCircle,
   BookOpen,
   Code2,
@@ -44,6 +46,11 @@ interface StatusBarProps {
   pageWidth: PageWidthMode;
   editorZoom: number;
   readingMode: boolean;
+  /** Active pane has an older / newer entry in its navigation history. */
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onNavigateBack?: () => void;
+  onNavigateForward?: () => void;
   rootLabel: string;
   checkingUpdates: boolean;
   autoCheckUpdates: boolean;
@@ -134,6 +141,10 @@ export function StatusBar({
   pageWidth,
   editorZoom,
   readingMode,
+  canGoBack = false,
+  canGoForward = false,
+  onNavigateBack,
+  onNavigateForward,
   rootLabel,
   checkingUpdates,
   autoCheckUpdates,
@@ -475,6 +486,26 @@ export function StatusBar({
               <button type="button" onClick={runAndClose(onOpenShortcuts)}>
                 <Keyboard size={13} />
                 <span>快捷键速查</span>
+              </button>
+              <div className="status-menu-divider" />
+              <div className="status-menu-section">导航</div>
+              <button
+                type="button"
+                disabled={!canGoBack}
+                onClick={runAndClose(() => onNavigateBack?.())}
+              >
+                <ArrowLeft size={13} />
+                <span>后退</span>
+                <span className="status-menu-value">Alt+←</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canGoForward}
+                onClick={runAndClose(() => onNavigateForward?.())}
+              >
+                <ArrowRight size={13} />
+                <span>前进</span>
+                <span className="status-menu-value">Alt+→</span>
               </button>
               <div className="status-menu-divider" />
               <div className="status-menu-section">应用</div>

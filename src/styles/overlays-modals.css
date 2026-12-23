@@ -471,6 +471,14 @@
   background: var(--bg-hover);
 }
 
+.status-menu button:disabled,
+.status-menu button:disabled:hover {
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.55;
+  cursor: default;
+}
+
 .status-menu-section {
   padding: 6px 9px 3px;
   font-size: 10.5px;

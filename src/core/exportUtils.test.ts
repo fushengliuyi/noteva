@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { DocumentSession } from "../types/document";
 import {
+  applyHeadingIdsAndAnchors,
   buildStandaloneHtml,
   expandTocHtml,
   htmlExportFileName,
@@ -102,14 +103,82 @@ describe("inlineLocalImages", () => {
   });
 });
 
+describe("applyHeadingIdsAndAnchors", () => {
+  it("assigns GitHub-style slug ids, dedupes duplicates and falls back for empty slugs", () => {
+    const html = applyHeadingIdsAndAnchors(
+      markdownToHtml(
+        "# 指南\n\n## 安装\n\n## 示例\n\n## 示例\n\n### ！！！\n\n## Getting Started\n",
+      ),
+    );
+    expect(html).toContain('id="指南"');
+    expect(html).toContain('id="安装"');
+    expect(html).toContain('id="示例"');
+    expect(html).toContain('id="示例-1"');
+    expect(html).toContain('id="noteva-sec-5"');
+    expect(html).toContain('id="getting-started"');
+  });
+
+  it("rewrites same-document anchor links including percent-encoded and numbered forms", () => {
+    const html = applyHeadingIdsAndAnchors(
+      markdownToHtml(
+        [
+          "# 指南",
+          "",
+          "## 1.1 环境准备",
+          "",
+          "## API：概览（v2）",
+          "",
+          "[一](#指南) [二](#%E5%AE%89%E8%A3%85) [三](#1.1-环境准备) [四](#api概览v2)",
+          "",
+          "## 安装",
+        ].join("\n"),
+      ),
+    );
+    expect(html).toContain('id="指南"');
+    expect(html).toContain('id="安装"');
+    expect(html).toContain('href="#指南"');
+    expect(html).toContain('href="#安装"');
+    expect(html).toContain('href="#11-环境准备"');
+    expect(html).toContain('href="#api概览v2"');
+  });
+
+  it("leaves footnote anchors, unmatched links and existing heading ids intact", () => {
+    const html = applyHeadingIdsAndAnchors(
+      '<h2 id="custom">标题</h2><p><a href="#missing">无</a></p>' +
+        '<sup class="footnote-ref"><a href="#fn-1">1</a></sup>' +
+        '<a class="footnote-backref" href="#fnref-1">↩</a>',
+    );
+    expect(html).toContain('<h2 id="custom">标题</h2>');
+    expect(html).toContain('<a href="#missing">无</a>');
+    expect(html).toContain('<a href="#fn-1">1</a>');
+    expect(html).toContain('href="#fnref-1"');
+  });
+
+  it("avoids colliding with existing non-heading ids", () => {
+    const html = applyHeadingIdsAndAnchors(
+      '<p id="标题">已有锚点</p><h2>标题</h2>',
+    );
+    expect(html).toContain('<h2 id="标题-1">标题</h2>');
+  });
+
+  it("is idempotent", () => {
+    const input = markdownToHtml("# 指南\n\n[一](#指南)\n");
+    expect(applyHeadingIdsAndAnchors(applyHeadingIdsAndAnchors(input))).toBe(
+      applyHeadingIdsAndAnchors(input),
+    );
+  });
+});
+
 describe("expandTocHtml", () => {
-  it("replaces [TOC] with an anchor list pointing at heading ids", () => {
+  it("replaces [TOC] with an anchor list pointing at slug heading ids", () => {
     const html = expandTocHtml(
-      markdownToHtml("# 指南\n\n## 安装\n\n[TOC]\n\n正文"),
+      applyHeadingIdsAndAnchors(
+        markdownToHtml("# 指南\n\n## 安装\n\n[TOC]\n\n正文"),
+      ),
     );
     expect(html).toContain('<nav class="toc">');
-    expect(html).toContain('href="#noteva-sec-1"');
-    expect(html).toContain('href="#noteva-sec-2"');
+    expect(html).toContain('href="#指南"');
+    expect(html).toContain('href="#安装"');
     expect(html).toContain(">指南</a>");
     expect(html).toContain(">安装</a>");
     expect(html).not.toContain('data-type="toc"');
@@ -124,8 +193,27 @@ describe("expandTocHtml", () => {
   it("is applied by buildStandaloneHtml and styled in the export", () => {
     const out = buildStandaloneHtml(session("# 标题\n\n[TOC]\n"));
     expect(out).toContain('<nav class="toc">');
-    expect(out).toContain('href="#noteva-sec-1"');
+    expect(out).toContain('id="标题"');
+    expect(out).toContain('href="#标题"');
     expect(out).toContain("nav.toc");
+  });
+
+  it("keeps body anchor links and [TOC] links on the same heading ids in standalone export", () => {
+    const out = buildStandaloneHtml(
+      session("# 1.1 环境准备\n\n[跳到环境](#1.1-环境准备)\n\n[TOC]\n"),
+    );
+    expect(out).toContain('id="11-环境准备"');
+    expect(out).toContain('href="#11-环境准备"');
+  });
+
+  it("keeps footnote anchors intact alongside slug heading ids", () => {
+    const out = buildStandaloneHtml(
+      session("# 标题\n\n正文[^a]\n\n[^a]: 脚注\n\n[TOC]\n"),
+    );
+    expect(out).toContain('id="标题"');
+    expect(out).toContain('href="#fn-1"');
+    expect(out).toContain('href="#fnref-1"');
+    expect(out).toContain('href="#标题"');
   });
 });
 

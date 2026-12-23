@@ -12,6 +12,7 @@ import TableRow from "@tiptap/extension-table-row";
 import { shouldExitTrailingCodeBlock } from "../../core/editorKeys";
 import { formatShortcutAction } from "../../core/formatPainter";
 import { isRelativeMarkdownLink } from "../../core/paths";
+import { isSameDocumentAnchorLink } from "../../core/headingAnchor";
 import { looksLikeMarkdown } from "../../core/markdownPaste";
 import { normalizeClipboardHtml } from "../../core/clipboardHtml";
 import { classifyRawHtml } from "../../core/htmlSafety";
@@ -91,6 +92,9 @@ export interface EditorConfigContext {
   docPathRef: MutableRefObject<string | null>;
   workspaceNotesRef: MutableRefObject<WorkspaceNote[]>;
   onOpenLocalLinkRef: MutableRefObject<((href: string) => void) | undefined>;
+  onTocJumpRef: MutableRefObject<
+    ((heading: { text: string; occurrence: number }) => void) | undefined
+  >;
   onOpenWikiLinkRef: MutableRefObject<
     ((target: string, heading?: string | null) => void) | undefined
   >;
@@ -160,6 +164,7 @@ export function buildEditorConfig(
     docPathRef,
     workspaceNotesRef,
     onOpenLocalLinkRef,
+    onTocJumpRef,
     onOpenWikiLinkRef,
     isComposingRef,
     plainPasteRef,
@@ -194,7 +199,12 @@ export function buildEditorConfig(
     const anchor = target?.closest<HTMLAnchorElement>("a[href]");
     if (anchor && view.dom.contains(anchor)) {
       const href = anchor.getAttribute("href") ?? "";
-      if (!isRelativeMarkdownLink(href)) return null;
+      if (!isRelativeMarkdownLink(href) && !isSameDocumentAnchorLink(href)) {
+        // Empty same-document fragments (`[x](#)`) are a no-op: consume the
+        // click so the native fragment handler does not move the document.
+        if (href.trim().startsWith("#")) return () => {};
+        return null;
+      }
       return () => onOpenLocalLinkRef.current?.(href);
     }
     // `[[wiki-link]]` is plain text in the document; resolve the text block
@@ -419,7 +429,9 @@ export function buildEditorConfig(
       EmptyLineHint,
       MathInline,
       MathBlock,
-      TocBlock,
+      TocBlock.configure({
+        onJump: (heading) => onTocJumpRef.current?.(heading),
+      }),
       RawHtmlBlock,
       RawHtmlInline,
       NoteEmbed.configure({

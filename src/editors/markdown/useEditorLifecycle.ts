@@ -10,6 +10,7 @@ import {
 } from "../../core/frontmatter";
 import { markdownToHtml, tiptapJsonToMarkdown } from "../../core/markdownCodec";
 import { findHeadingTargets } from "../../core/headingTarget";
+import { resolveHeadingAnchor } from "../../core/headingAnchor";
 import { imageOptionsForPath, type EditorInstance } from "./helpers";
 import { resolveTableWheelScroll } from "./tableScroll";
 import {
@@ -17,6 +18,7 @@ import {
   resetHeadingFolds,
   unfoldPositionsForRange,
 } from "../extensions/HeadingFold";
+import { flashHeading } from "../extensions/HeadingHighlight";
 import type {
   BubbleState,
   ImageBarState,
@@ -43,6 +45,16 @@ interface UseEditorLifecycleOptions {
     occurrence: number;
     seq: number;
   } | null;
+  jumpToAnchor?: { href: string; seq: number } | null;
+  restoreScroll?: { top: number; seq: number } | null;
+  onAnchorOutcomeRef: MutableRefObject<
+    | ((outcome: {
+        href: string;
+        seq: number;
+        target: { text: string; occurrence: number } | null;
+      }) => void)
+    | undefined
+  >;
   scrollWrapRef: MutableRefObject<HTMLDivElement | null>;
   initialScrollTopRef: MutableRefObject<number>;
   onScrollTopChangeRef: MutableRefObject<
@@ -77,6 +89,9 @@ export function useEditorLifecycle({
   exposeDevHook,
   pendingImageInsert,
   jumpToHeadingText,
+  jumpToAnchor,
+  restoreScroll,
+  onAnchorOutcomeRef,
   scrollWrapRef,
   initialScrollTopRef,
   onScrollTopChangeRef,
@@ -332,6 +347,7 @@ export function useEditorLifecycle({
             .setMeta("addToHistory", false);
           editor.view.dispatch(tr);
         }
+        flashHeading(editor, destination.pos);
       }
     }
     // Query DOM after the unfold dispatch so a previously hidden heading has
@@ -348,4 +364,100 @@ export function useEditorLifecycle({
       target.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }, [jumpToHeadingText, editor]);
+
+  // Same-document `[text](#标题)` anchor jump. Resolves against the current
+  // document, reports the outcome (found / missing) before scrolling so the app
+  // can record history or toast a missing target, then unfolds and highlights.
+  useEffect(() => {
+    if (!jumpToAnchor || !editor) return;
+    const target = resolveHeadingAnchor(editor.state.doc, jumpToAnchor.href);
+    onAnchorOutcomeRef.current?.({
+      href: jumpToAnchor.href,
+      seq: jumpToAnchor.seq,
+      target: target ? { text: target.text, occurrence: target.occurrence } : null,
+    });
+    if (!target) return;
+    const unfoldPositions = unfoldPositionsForRange(
+      editor.state,
+      target.pos,
+      target.end,
+    );
+    if (unfoldPositions.length > 0) {
+      editor.view.dispatch(
+        editor.state.tr
+          .setMeta(headingFoldKey, { unfoldPositions })
+          .setMeta("addToHistory", false),
+      );
+    }
+    flashHeading(editor, target.pos);
+    const dom = editor.view.nodeDOM(target.pos);
+    if (dom instanceof HTMLElement) {
+      dom.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [jumpToAnchor, editor]);
+
+  // Navigation-history replay into an already open tab: restore its recorded
+  // reading position once the editor is laid out.
+  useEffect(() => {
+    if (!restoreScroll || !editor) return;
+    const wrap = scrollWrapRef.current;
+    if (!wrap) return;
+    return smoothScrollWrap(
+      wrap,
+      Math.max(0, restoreScroll.top),
+      restoringScrollRef,
+      true,
+    );
+  }, [restoreScroll, editor]);
+}
+
+function smoothScrollWrap(
+  wrap: HTMLElement,
+  target: number,
+  restoringScrollRef: MutableRefObject<boolean>,
+  deferFrame: boolean,
+): () => void {
+  let cancelled = false;
+  let raf = 0;
+  let fallbackTimer: number | undefined;
+  let releaseTimer: number | undefined;
+  const release = () => {
+    restoringScrollRef.current = false;
+  };
+  restoringScrollRef.current = true;
+  const run = () => {
+    if (cancelled) return;
+    const start = wrap.scrollTop;
+    if (typeof wrap.scrollTo === "function") {
+      wrap.scrollTo({ top: target, behavior: "smooth" });
+    } else {
+      wrap.scrollTop = target;
+    }
+    // Some environments (including headless Chromium) skip smooth scrollTo on
+    // nested scrollers; fall back to an instant jump when nothing moved.
+    fallbackTimer = window.setTimeout(() => {
+      if (cancelled) return;
+      if (
+        Math.abs(wrap.scrollTop - start) <= 1 &&
+        Math.abs(wrap.scrollTop - target) > 1
+      ) {
+        wrap.scrollTop = target;
+      }
+    }, 120);
+    wrap.addEventListener("scrollend", release, { once: true });
+    releaseTimer = window.setTimeout(release, 800);
+  };
+  if (deferFrame) {
+    raf = requestAnimationFrame(run);
+  } else {
+    run();
+  }
+  return () => {
+    cancelled = true;
+    cancelAnimationFrame(raf);
+    if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+    if (releaseTimer !== undefined) window.clearTimeout(releaseTimer);
+    wrap.removeEventListener("scrollend", release);
+    restoringScrollRef.current = false;
+  };
 }

@@ -116,6 +116,14 @@ export function App() {
     dragActive,
     jumpToLine,
     jumpToHeadingText,
+    jumpToAnchor,
+    restoreScroll,
+    handleAnchorOutcome,
+    handleTocJump,
+    handleNavigateBack,
+    handleNavigateForward,
+    canGoBack,
+    canGoForward,
     selectedText,
     setSelectedText,
     activeOutlineIndex,
@@ -399,6 +407,18 @@ export function App() {
                       jumpToHeadingText={
                         isActivePane && visible ? jumpToHeadingText : null
                       }
+                      jumpToAnchor={
+                        isActivePane && visible ? jumpToAnchor : null
+                      }
+                      restoreScroll={
+                        isActivePane && visible ? restoreScroll : null
+                      }
+                      onAnchorOutcome={
+                        isActivePane && visible ? handleAnchorOutcome : undefined
+                      }
+                      onTocJump={
+                        isActivePane && visible ? handleTocJump : undefined
+                      }
                       onContentChange={(content) =>
                         handleContentChange(session.key, content)
                       }
@@ -558,6 +578,40 @@ export function App() {
       keywords: ["quick open", "ctrl+p", "wenjian", "recent", "zuijin"],
       shortcut: "Ctrl+P",
       run: () => setSearchModal("files"),
+    },
+    {
+      id: "palette.nav-back",
+      title: "后退",
+      hint: "导航",
+      keywords: [
+        "back",
+        "history",
+        "houtui",
+        "nav",
+        "navigation",
+        "ctrl+[",
+        "alt+left",
+      ],
+      shortcut: "Alt+←",
+      state: canGoBack ? undefined : "无记录",
+      run: handleNavigateBack,
+    },
+    {
+      id: "palette.nav-forward",
+      title: "前进",
+      hint: "导航",
+      keywords: [
+        "forward",
+        "history",
+        "qianjin",
+        "nav",
+        "navigation",
+        "ctrl+]",
+        "alt+right",
+      ],
+      shortcut: "Alt+→",
+      state: canGoForward ? undefined : "无记录",
+      run: handleNavigateForward,
     },
     {
       id: "palette.full-text",
@@ -997,6 +1051,10 @@ export function App() {
           pageWidth={pageWidth}
           editorZoom={editorZoom}
           readingMode={readingMode}
+          canGoBack={canGoBack}
+          canGoForward={canGoForward}
+          onNavigateBack={handleNavigateBack}
+          onNavigateForward={handleNavigateForward}
           rootLabel={activeLocationLabel}
           checkingUpdates={checkingUpdates}
           autoCheckUpdates={autoCheckUpdates}
