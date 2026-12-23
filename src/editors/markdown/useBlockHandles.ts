@@ -570,7 +570,14 @@ export function useBlockHandles({
       setBlockMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setBlockMenu(null);
+      if (e.key !== "Escape") return;
+      const hadSelection = blockSelection.selectionRef.current !== null;
+      setBlockMenu(null);
+      if (hadSelection) {
+        // Batch menu: return focus to the editor so a second Escape clears the
+        // selection through the normal block-selection key path.
+        editorRef.current?.view.focus();
+      }
     };
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("mousedown", onPointerDown);

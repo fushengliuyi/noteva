@@ -1248,6 +1248,7 @@ export function MarkdownEditor({
         onBatchClearSelection={() => {
           blockSelection.clear();
           setBlockMenu(null);
+          editorRef.current?.view.focus();
         }}
         foldAnchors={foldAnchors}
         onToggleFold={(pos) => {

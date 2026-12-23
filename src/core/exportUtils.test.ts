@@ -193,6 +193,31 @@ describe("expandTocHtml", () => {
     expect(html).not.toContain('data-type="toc"');
   });
 
+  it("uses document heading overrides for a TOC-only fragment", () => {
+    const html = expandTocHtml(
+      applyHeadingIdsAndAnchors(markdownToHtml("[TOC]\n")),
+      [
+        { level: 2, text: "第一节" },
+        { level: 2, text: "第一节" },
+      ],
+    );
+    expect(html).toContain('<nav class="toc">');
+    expect(html).toContain('href="#第一节"');
+    expect(html).toContain('href="#第一节-1"');
+    expect(html).toContain(">第一节</a>");
+    expect(html).not.toContain("toc-empty");
+    expect(html).not.toContain("暂无标题");
+  });
+
+  it("keeps body heading entries when overrides are also supplied", () => {
+    const html = buildRenderedBodyHtmlFromMarkdown(
+      "[TOC]\n\n## 选中的标题\n",
+      [{ level: 1, text: "章节外" }],
+    );
+    expect(html).toContain(">选中的标题</a>");
+    expect(html).not.toContain("章节外");
+  });
+
   it("is applied by buildStandaloneHtml and styled in the export", () => {
     const out = buildStandaloneHtml(session("# 标题\n\n[TOC]\n"));
     expect(out).toContain('<nav class="toc">');

@@ -59,12 +59,24 @@ export function applyHeadingIdsAndAnchors(html: string): string {
   return doc.body.innerHTML;
 }
 
+export interface DocumentHeading {
+  level: number;
+  text: string;
+  id?: string;
+}
+
 /**
  * Expand every `[TOC]` placeholder into an anchor list of the document's
  * headings. Heading ids are assigned by `applyHeadingIdsAndAnchors` first;
  * this only reuses them so the TOC and body anchors share one source of truth.
+ * When a copied fragment contains only a TOC placeholder (no headings of its
+ * own), `documentHeadings` supplies the current editor document's headings;
+ * without it the previous empty-hint behavior is preserved byte-for-byte.
  */
-export function expandTocHtml(html: string): string {
+export function expandTocHtml(
+  html: string,
+  documentHeadings?: readonly DocumentHeading[],
+): string {
   if (!html.includes('data-type="toc"')) return html;
   const doc = new DOMParser().parseFromString(
     `<body>${html}</body>`,
@@ -74,7 +86,7 @@ export function expandTocHtml(html: string): string {
   if (tocNodes.length === 0) return html;
 
   const headings = Array.from(doc.querySelectorAll("h1, h2, h3, h4, h5, h6"));
-  const entries = headings
+  let entries = headings
     .map((heading) => {
       return {
         id: heading.id,
@@ -83,6 +95,39 @@ export function expandTocHtml(html: string): string {
       };
     })
     .filter((entry) => entry.text.length > 0 && entry.id.length > 0);
+  if (entries.length === 0 && documentHeadings && documentHeadings.length > 0) {
+    const prepared = documentHeadings
+      .map((heading) => ({
+        level: Math.min(
+          6,
+          Math.max(1, Math.trunc(Number(heading.level)) || 1),
+        ),
+        text: String(heading.text ?? "").trim(),
+        id: String(heading.id ?? "").trim(),
+      }))
+      .filter((heading) => heading.text.length > 0);
+    if (prepared.length > 0) {
+      const fallbackIds = assignHeadingSlugs(prepared.map((h) => h.text));
+      const used = new Set<string>();
+      doc.querySelectorAll<HTMLElement>("[id]").forEach((el) => {
+        if (el.id) used.add(el.id);
+      });
+      entries = prepared.map((heading, index) => {
+        let id = heading.id;
+        if (!id) {
+          const base = fallbackIds[index];
+          id = base;
+          let suffix = 0;
+          while (used.has(id)) {
+            suffix += 1;
+            id = `${base}-${suffix}`;
+          }
+        }
+        used.add(id);
+        return { id, level: heading.level, text: heading.text };
+      });
+    }
+  }
   const minLevel = entries.reduce(
     (min, entry) => Math.min(min, entry.level),
     6,
@@ -292,7 +337,10 @@ export function renderFootnotesForExport(html: string): string {
  * then heading ids/anchors, then `[TOC]` expansion. Shared with block
  * selection clipboard HTML so there is a single rendering path.
  */
-export function buildRenderedBodyHtmlFromMarkdown(markdown: string): string {
+export function buildRenderedBodyHtmlFromMarkdown(
+  markdown: string,
+  documentHeadings?: readonly DocumentHeading[],
+): string {
   // Footnotes render first so their reserved `fn-N` / `fnref-N` ids are in
   // the DOM when heading ids are assigned; a heading titled "fn-1" then
   // gets a deduplicated id instead of colliding with a footnote anchor.
@@ -302,6 +350,7 @@ export function buildRenderedBodyHtmlFromMarkdown(markdown: string): string {
         markdownToHtml(markdown, undefined, { noteEmbedsAsText: true }),
       ),
     ),
+    documentHeadings,
   );
 }
 

@@ -13,6 +13,7 @@
  * HTML source of truth.
  */
 import type { JSONContent } from "@tiptap/react";
+import type { DocumentHeading } from "./exportUtils";
 import { footnoteBodyFromSource } from "./footnotes";
 import { markdownToHtml, tiptapJsonToMarkdown } from "./markdownCodec";
 
@@ -26,6 +27,15 @@ export interface BlockClipboardPayload {
   html: string;
   text: string;
   markdown: string;
+}
+
+export interface BlockPlainTextOptions {
+  /** Current-document headings used when a selected TOC has no own headings. */
+  documentHeadings?: readonly DocumentHeading[];
+}
+
+export interface BlockClipboardOptions extends BlockPlainTextOptions {
+  embedCarrier?: boolean;
 }
 
 export function selectedNodesToMarkdown(nodes: JSONContent[]): string {
@@ -53,6 +63,8 @@ function inlinePlainText(node: JSONContent): string {
       if (target) return String(target);
       return stripEmbedSource(String(source ?? ""));
     }
+    case "rawHtmlInline":
+      return rawHtmlVisibleText(String(node.attrs?.source ?? ""));
     default:
       if (node.content && node.content.length > 0) {
         return node.content.map(inlinePlainText).join("");
@@ -83,6 +95,18 @@ function htmlToText(html: string): string {
 function markdownToVisibleText(markdown: string): string {
   if (!markdown.trim()) return "";
   return htmlToText(markdownToHtml(markdown, undefined, { noteEmbedsAsText: true }));
+}
+
+/** Sanitized visible text for inline/block raw HTML sources. */
+function rawHtmlVisibleText(source: string): string {
+  if (!source.trim()) return "";
+  try {
+    return htmlToText(
+      markdownToHtml(source, undefined, { noteEmbedsAsText: true }),
+    );
+  } catch {
+    return "";
+  }
 }
 
 function joinBlockTexts(parts: string[]): string {
@@ -184,17 +208,8 @@ function plainBlockText(node: JSONContent): string {
       if (latex) return latex;
       return (node.content ?? []).map(inlinePlainText).join("").trim();
     }
-    case "rawHtmlBlock": {
-      const source = String(node.attrs?.source ?? "");
-      if (!source.trim()) return "";
-      let html = "";
-      try {
-        html = markdownToHtml(source, undefined, { noteEmbedsAsText: true });
-      } catch {
-        return "";
-      }
-      return htmlToText(html);
-    }
+    case "rawHtmlBlock":
+      return rawHtmlVisibleText(String(node.attrs?.source ?? ""));
     case "toc":
       return tocPlainText(node);
     case "noteEmbed": {
@@ -225,15 +240,30 @@ export function blockPlainText(node: JSONContent): string {
   return plainBlockText(node).trimEnd();
 }
 
-export function blocksPlainText(nodes: JSONContent[]): string {
-  // A standalone TOC block renders the document's headings; when selected
-  // nodes contain headings, reuse their plain titles (no markers/numbers).
+export function blocksPlainText(
+  nodes: JSONContent[],
+  options?: BlockPlainTextOptions,
+): string {
+  // A TOC block renders the document's headings. When the selection also
+  // contains heading blocks, keep using those selected titles (existing
+  // behavior); a lone TOC block falls back to the current-document headings
+  // passed in by the editor copy path.
   const headingLines = nodes
     .filter((node) => node.type === "heading")
-    .map((node) => inlinePlainText(node));
+    .map((node) => inlinePlainText(node))
+    .filter((line) => line.length > 0);
+  const contextHeadingLines = (options?.documentHeadings ?? [])
+    .map((heading) => String(heading.text ?? "").trim())
+    .filter((line) => line.length > 0);
+  const tocHeadingLines =
+    headingLines.length > 0 ? headingLines : contextHeadingLines;
   const parts = nodes.map((node) => {
-    if (node.type === "toc" && tocPlainText(node) === "" && headingLines.length > 0) {
-      return headingLines.join("\n");
+    if (
+      node.type === "toc" &&
+      tocPlainText(node) === "" &&
+      tocHeadingLines.length > 0
+    ) {
+      return tocHeadingLines.join("\n");
     }
     return plainBlockText(node);
   });
@@ -356,10 +386,10 @@ export function readNotevaMarkdownFromTransfer(
 export function buildBlockClipboardPayload(
   nodes: JSONContent[],
   renderHtml: (markdown: string) => string,
-  options?: { embedCarrier?: boolean },
+  options?: BlockClipboardOptions,
 ): BlockClipboardPayload {
   const markdown = selectedNodesToMarkdown(nodes);
-  const text = blocksPlainText(nodes);
+  const text = blocksPlainText(nodes, options);
   let html = renderHtml(markdown);
   if (options?.embedCarrier) {
     html = withMarkdownCarrier(html, markdown);

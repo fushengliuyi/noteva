@@ -20,6 +20,7 @@ import {
   withMarkdownCarrier,
   type BlockClipboardPayload,
 } from "../../core/blockClipboard";
+import type { DocumentHeading } from "../../core/exportUtils";
 import { normalizeClipboardHtml } from "../../core/clipboardHtml";
 import {
   buildRenderedBodyHtmlFromMarkdown,
@@ -158,6 +159,22 @@ function nodesContainMath(nodes: JSONContent[]): boolean {
   return found;
 }
 
+/** Top-level headings in the same shape/content the editor TOC renders. */
+function documentHeadingsForDoc(
+  doc: EditorInstance["state"]["doc"],
+): DocumentHeading[] {
+  const headings: DocumentHeading[] = [];
+  doc.forEach((node) => {
+    if (node.type.name !== "heading") return;
+    const text = node.textContent.trim();
+    if (!text) return;
+    const rawLevel = Number(node.attrs.level ?? 1);
+    const level = Math.min(6, Math.max(1, Math.trunc(rawLevel) || 1));
+    headings.push({ level, text });
+  });
+  return headings;
+}
+
 export function useBlockSelection({
   editor,
   editorRef,
@@ -286,13 +303,18 @@ export function useBlockSelection({
           bottom = rect.top + 10;
         }
       }
+      // Clip vertically to the scroll viewport so a partially scrolled block
+      // never paints its highlight over the tab bar / chrome.
+      top = Math.max(top, scrollRect.top);
+      bottom = Math.min(bottom, scrollRect.bottom);
+      if (bottom - top <= 0) continue;
       rects.push({
         index,
         pos: block.pos,
         left,
         top,
         width: right - left,
-        height: Math.max(1, bottom - top),
+        height: bottom - top,
       });
     }
     return rects;
@@ -581,8 +603,11 @@ export function useBlockSelection({
     const toIndex = selection.toIndex;
     void (async () => {
       try {
-        const markdown = selectedNodesToMarkdown(nodes);
-        const base = buildRenderedBodyHtmlFromMarkdown(markdown);
+            const markdown = selectedNodesToMarkdown(nodes);
+        const base = buildRenderedBodyHtmlFromMarkdown(
+          markdown,
+          documentHeadingsForDoc(doc),
+        );
         const html = await renderMathInHtml(base);
         if (cancelled) return;
         const current = selectionRef.current;
@@ -635,22 +660,27 @@ export function useBlockSelection({
     const nodes = selectedNodesForRange(instance, range);
     if (!nodes) return null;
     const doc = instance.state.doc;
-    return buildBlockClipboardPayload(nodes, (markdown) => {
-      const base = buildRenderedBodyHtmlFromMarkdown(markdown);
-      const sync = renderMathInHtmlSync(base);
-      if (sync !== null) return sync;
-      const cached = payloadCacheRef.current;
-      if (
-        cached &&
-        cached.fromIndex === range.fromIndex &&
-        cached.toIndex === range.toIndex &&
-        cached.doc === doc &&
-        cached.markdown === markdown
-      ) {
-        return cached.html;
-      }
-      return base;
-    });
+    const documentHeadings = documentHeadingsForDoc(doc);
+    return buildBlockClipboardPayload(
+      nodes,
+      (markdown) => {
+        const base = buildRenderedBodyHtmlFromMarkdown(markdown, documentHeadings);
+        const sync = renderMathInHtmlSync(base);
+        if (sync !== null) return sync;
+        const cached = payloadCacheRef.current;
+        if (
+          cached &&
+          cached.fromIndex === range.fromIndex &&
+          cached.toIndex === range.toIndex &&
+          cached.doc === doc &&
+          cached.markdown === markdown
+        ) {
+          return cached.html;
+        }
+        return base;
+      },
+      { documentHeadings },
+    );
   };
 
   const writePayloadToTransfer = (
@@ -1014,6 +1044,10 @@ export function useBlockSelection({
   const handleKeyDown = (view: EditorView, event: KeyboardEvent): boolean => {
     const instance = editorRef.current;
     if (!instance) return false;
+    if (immersiveFocus) {
+      if (selectionRef.current) clear();
+      return false;
+    }
     const mod = event.ctrlKey || event.metaKey;
     const key = event.key;
     const lower = key.toLowerCase();

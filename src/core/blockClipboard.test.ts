@@ -226,14 +226,58 @@ describe("blockPlainText", () => {
     ).toBe("一二");
   });
 
-  it("renders a selected toc from sibling heading titles when available", () => {
+  it("renders a selected toc from sibling heading titles or document heading context", () => {
     const nodes: JSONContent[] = [
       { type: "toc" },
       heading(2, "第一节"),
       heading(2, "第二节"),
     ];
+    const documentHeadings = [
+      { level: 1, text: "文档一" },
+      { level: 2, text: "文档二" },
+    ];
     expect(blockPlainText(nodes[0])).toBe("");
     expect(blocksPlainText(nodes)).toContain("第一节\n第二节");
+    // A lone TOC block uses the current document's headings supplied by the
+    // editor copy path; without context the previous empty fallback stays.
+    expect(
+      blocksPlainText([{ type: "toc" }], { documentHeadings }),
+    ).toBe("文档一\n文档二");
+    expect(blocksPlainText([{ type: "toc" }])).toBe("");
+    // Combined selection keeps the selected heading titles, not doc context.
+    expect(blocksPlainText(nodes, { documentHeadings })).toContain(
+      "第一节\n第二节",
+    );
+    expect(blocksPlainText(nodes, { documentHeadings })).not.toContain(
+      "文档一",
+    );
+  });
+
+  it("renders inline raw HTML as sanitized visible text", () => {
+    const out = blockPlainText(
+      p(
+        {
+          type: "rawHtmlInline",
+          attrs: {
+            source: '<a href="javascript:alert(1)">bad</a>可见文字',
+            kind: "renderable",
+          },
+        },
+        {
+          type: "rawHtmlInline",
+          attrs: {
+            source:
+              '<script>window.__x=1</script><img src="x.png" alt="x" onerror="window.__x=1">',
+            kind: "renderable",
+          },
+        },
+      ),
+    );
+    expect(out).toBe("bad可见文字");
+    expect(out).not.toContain("javascript:");
+    expect(out).not.toContain("alert");
+    expect(out).not.toContain("onerror");
+    expect(out).not.toContain("window.__x");
   });
 });
 
@@ -402,6 +446,55 @@ describe("block clipboard HTML payload", () => {
     expect(payload.html).toContain('<img');
     expect(payload.html).toContain('src="assets/pic.png"');
     expect(payload.html).not.toContain("data:image");
+  });
+
+  it("renders a lone toc block from document heading context and falls back when absent", () => {
+    const documentHeadings = [
+      { level: 1, text: "第一节" },
+      { level: 2, text: "第二节" },
+    ];
+    const nodes: JSONContent[] = [{ type: "toc" }];
+    const payload = buildBlockClipboardPayload(
+      nodes,
+      (md) => buildRenderedBodyHtmlFromMarkdown(md, documentHeadings),
+      { documentHeadings },
+    );
+    expect(payload.text).toBe("第一节\n第二节");
+    expect(payload.markdown).toBe("[TOC]\n");
+    expect(payload.html).toContain('<nav class="toc">');
+    expect(payload.html).toContain('href="#第一节"');
+    expect(payload.html).toContain(">第一节</a>");
+    expect(payload.html).toContain('href="#第二节"');
+    expect(payload.html).not.toContain("toc-empty");
+    expect(payload.html).not.toContain("暂无标题");
+
+    const fallback = buildBlockClipboardPayload(nodes, (md) =>
+      buildRenderedBodyHtmlFromMarkdown(md),
+    );
+    expect(fallback.text).toBe("");
+    expect(fallback.markdown).toBe("[TOC]\n");
+    expect(fallback.html).toContain("toc-empty");
+  });
+
+  it("keeps selected headings for a TOC plus heading selection even with document context", () => {
+    const documentHeadings = [
+      { level: 1, text: "章节外一" },
+      { level: 2, text: "章节外二" },
+    ];
+    const nodes: JSONContent[] = [
+      { type: "toc" },
+      heading(1, "选中的标题"),
+    ];
+    const payload = buildBlockClipboardPayload(
+      nodes,
+      (md) => buildRenderedBodyHtmlFromMarkdown(md, documentHeadings),
+      { documentHeadings },
+    );
+    expect(payload.text).toContain("选中的标题");
+    expect(payload.text).not.toContain("章节外");
+    expect(payload.html).toContain(">选中的标题</a>");
+    expect(payload.html).not.toContain("章节外");
+    expect(payload.markdown).toContain("[TOC]");
   });
 
   it("renders math through renderMathInHtml when the caller composes the pipeline", async () => {
