@@ -424,21 +424,30 @@ mod tests {
         let err = authorize_document_path(&allowed, &outside.to_string_lossy()).unwrap_err();
         assert!(matches!(err, AppError::PathOutsideWorkspace(_)));
 
+        let docs_canonical = std::fs::canonicalize(dir.join("docs")).unwrap();
         let root_display = authorize_folder_root(&allowed, &dir.join("docs").to_string_lossy()).unwrap();
-        assert_eq!(comment_doc_key(&root_display), comment_doc_key(&dir.join("docs").to_string_lossy()));
+        assert_eq!(
+            comment_doc_key(&root_display),
+            comment_doc_key(&docs_canonical.to_string_lossy())
+        );
 
         // Sidebar subfolder rows pass their own absolute path; it is a valid
         // aggregation root as long as it is a real directory inside the grant.
         let sub = dir.join("docs").join("sub");
         std::fs::create_dir_all(&sub).unwrap();
+        let sub_canonical = std::fs::canonicalize(&sub).unwrap();
         let sub_display = authorize_folder_root(&allowed, &sub.to_string_lossy()).unwrap();
-        assert_eq!(comment_doc_key(&sub_display), comment_doc_key(&sub.to_string_lossy()));
+        assert_eq!(
+            comment_doc_key(&sub_display),
+            comment_doc_key(&sub_canonical.to_string_lossy())
+        );
         std::fs::create_dir_all(sub.join("nested")).unwrap();
+        let nested_canonical = std::fs::canonicalize(sub.join("nested")).unwrap();
         let nested_display =
             authorize_folder_root(&allowed, &sub.join("nested").to_string_lossy()).unwrap();
         assert_eq!(
             comment_doc_key(&nested_display),
-            comment_doc_key(&sub.join("nested").to_string_lossy())
+            comment_doc_key(&nested_canonical.to_string_lossy())
         );
 
         // The parent outside the grant, a sibling prefix, a file, a missing
