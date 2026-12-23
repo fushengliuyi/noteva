@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 import type { DocumentSession } from "../types/document";
 import {
   applyHeadingIdsAndAnchors,
+  buildRenderedBodyHtmlFromMarkdown,
   buildStandaloneHtml,
   expandTocHtml,
   htmlExportFileName,
   inlineLocalImages,
+  preloadMathRenderer,
   renderFootnotesForExport,
   renderMathInHtml,
+  renderMathInHtmlSync,
 } from "./exportUtils";
 import { markdownToHtml } from "./markdownCodec";
 
@@ -309,6 +312,40 @@ describe("footnote export", () => {
   });
 });
 
+describe("buildRenderedBodyHtmlFromMarkdown", () => {
+  it("returns the same semantic fragment used by standalone export", () => {
+    const md = [
+      "## 标题",
+      "",
+      "正文 $E = mc^2$",
+      "",
+      "> [!TIP]",
+      "> 提示",
+      "",
+      "![[周报]]",
+      "",
+      "脚注[^1]",
+      "",
+      "[^1]: 脚注内容",
+    ].join("\n");
+    const out = buildRenderedBodyHtmlFromMarkdown(md);
+    const expected = expandTocHtml(
+      applyHeadingIdsAndAnchors(
+        renderFootnotesForExport(
+          markdownToHtml(md, undefined, { noteEmbedsAsText: true }),
+        ),
+      ),
+    );
+    expect(out).toBe(expected);
+    expect(out).toContain('data-callout="tip"');
+    expect(out).toContain("![[周报]]");
+    expect(out).toContain("fn-1");
+    expect(out).not.toContain("<!doctype");
+    expect(out).not.toContain("<head");
+    expect(out).not.toContain("<style");
+  });
+});
+
 describe("renderMathInHtml", () => {
   it("renders inline and block math as self-contained MathML", async () => {
     const out = await renderMathInHtml(
@@ -330,5 +367,13 @@ describe("renderMathInHtml", () => {
     const out = await renderMathInHtml(markdownToHtml("$\\frac{1}{$"));
     expect(out).toContain("math-inline");
     expect(out).toContain("katex");
+  });
+
+  it("renders synchronously once the KaTeX renderer is preloaded", async () => {
+    await preloadMathRenderer();
+    const withMath = markdownToHtml("公式 $x^2$");
+    expect(renderMathInHtmlSync(withMath)).toContain("<math");
+    const plain = markdownToHtml("普通文本 $100");
+    expect(renderMathInHtmlSync(plain)).toBe(plain);
   });
 });

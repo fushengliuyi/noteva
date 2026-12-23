@@ -55,6 +55,15 @@ export interface BlockDropLine {
   width: number;
 }
 
+export interface BlockSelectionRect {
+  index: number;
+  pos: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 export interface ImageBarState {
   pos: number;
   top: number;

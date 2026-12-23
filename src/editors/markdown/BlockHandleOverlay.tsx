@@ -1,4 +1,4 @@
-import type { DragEvent, MouseEvent } from "react";
+import { useRef, type DragEvent, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -22,8 +22,10 @@ import {
   OctagonAlert,
   Plus,
   Quote,
+  Scissors,
   Table as TableIcon,
   Trash2,
+  X,
 } from "lucide-react";
 import type { BlockAnchor, BlockDropLine } from "./types";
 
@@ -44,6 +46,18 @@ interface BlockHandleOverlayProps {
   menuBlockIndex: number;
   menuBlockCount: number;
   menuBlockIsTextblock: boolean;
+  handleBlockIndex?: number;
+  menuIsBatch?: boolean;
+  handleRangeSelected?: boolean;
+  selectionCount?: number;
+  onRangeHandleClick?: (
+    clickedIndex: number,
+    modifiers: { modifier: boolean; shift: boolean },
+  ) => void;
+  onBatchCopy?: () => void;
+  onBatchCut?: () => void;
+  onBatchDelete?: () => void;
+  onBatchClearSelection?: () => void;
   /** Persistent arrows for folded headings (shown even without hover). */
   foldAnchors: FoldAnchor[];
   onToggleFold: (pos: number) => void;
@@ -71,6 +85,15 @@ export function BlockHandleOverlay({
   menuBlockIndex,
   menuBlockCount,
   menuBlockIsTextblock,
+  handleBlockIndex = -1,
+  menuIsBatch = false,
+  handleRangeSelected = false,
+  selectionCount = 0,
+  onRangeHandleClick,
+  onBatchCopy,
+  onBatchCut,
+  onBatchDelete,
+  onBatchClearSelection,
   foldAnchors,
   onToggleFold,
   onBlockHandleLeave,
@@ -86,6 +109,8 @@ export function BlockHandleOverlay({
   copyBlockMarkdown,
   deleteBlock,
 }: BlockHandleOverlayProps) {
+  const handleModifierClickRef = useRef(false);
+
   const foldButton = (
     fold: { pos: number; folded: boolean },
     extraClass = "",
@@ -126,9 +151,30 @@ export function BlockHandleOverlay({
             ) : null
           ) : (
             <div
-              className="block-handle"
+              className={`block-handle${handleRangeSelected ? " is-range-selected" : ""}`}
               style={{ top: blockHandle.top, left: blockHandle.left }}
               onMouseLeave={onBlockHandleLeave}
+              onMouseDown={(event) => {
+                // Modifier click on the handle rail gap (excluding +/fold/grip
+                // buttons, which own their handlers) still extends the range.
+                const target = event.target as Element | null;
+                if (target?.closest("button")) return;
+                if (event.button !== 0) return;
+                if (!(event.ctrlKey || event.metaKey || event.shiftKey)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                handleModifierClickRef.current = true;
+                onRangeHandleClick?.(handleBlockIndex, {
+                  modifier: event.ctrlKey || event.metaKey,
+                  shift: event.shiftKey,
+                });
+              }}
+              onClick={(event) => {
+                if (!handleModifierClickRef.current) return;
+                handleModifierClickRef.current = false;
+                event.preventDefault();
+                event.stopPropagation();
+              }}
             >
               {blockHandle.fold ? foldButton(blockHandle.fold) : null}
               <button
@@ -143,10 +189,47 @@ export function BlockHandleOverlay({
                 type="button"
                 className="block-handle-btn grip"
                 title="拖动排序，或打开块菜单"
-                onClick={onOpenBlockMenu}
+                onMouseDown={(event) => {
+                  if (event.button !== 0) return;
+                  if (!(event.ctrlKey || event.metaKey || event.shiftKey)) {
+                    handleModifierClickRef.current = false;
+                    return;
+                  }
+                  event.preventDefault();
+                  event.stopPropagation();
+                  handleModifierClickRef.current = true;
+                  onRangeHandleClick?.(handleBlockIndex, {
+                    modifier: event.ctrlKey || event.metaKey,
+                    shift: event.shiftKey,
+                  });
+                }}
+                onClick={(event) => {
+                  if (handleModifierClickRef.current) {
+                    handleModifierClickRef.current = false;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    return;
+                  }
+                  onOpenBlockMenu();
+                }}
                 draggable
-                onDragStart={onStartBlockDrag}
-                onDragEnd={onEndBlockDrag}
+                onDragStart={(event) => {
+                  if (
+                    handleModifierClickRef.current ||
+                    event.ctrlKey ||
+                    event.metaKey ||
+                    event.shiftKey
+                  ) {
+                    event.preventDefault();
+                    handleModifierClickRef.current = false;
+                    return;
+                  }
+                  onStartBlockDrag(event);
+                }}
+                onDragEnd={() => {
+                  handleModifierClickRef.current = false;
+                  onEndBlockDrag();
+                }}
               >
                 <GripVertical size={13} />
               </button>
@@ -189,7 +272,42 @@ export function BlockHandleOverlay({
       )}
 
       {createPortal(
-        blockMenu && !readOnly && !immersiveFocus ? (
+        blockMenu && !immersiveFocus && (menuIsBatch || !readOnly) ? (
+          menuIsBatch ? (
+            <div
+              className="block-menu"
+              style={{ top: blockMenu.top, left: blockMenu.left }}
+              role="menu"
+            >
+              <div className="block-menu-header">
+                已选择 {selectionCount} 个块
+              </div>
+              <button type="button" onClick={onBatchCopy}>
+                <Copy size={13} /> 复制
+              </button>
+              <button
+                type="button"
+                onClick={onBatchCut}
+                disabled={readOnly}
+                title={readOnly ? "只读模式不可用" : undefined}
+              >
+                <Scissors size={13} /> 剪切
+              </button>
+              <button
+                type="button"
+                className="danger"
+                onClick={onBatchDelete}
+                disabled={readOnly}
+                title={readOnly ? "只读模式不可用" : undefined}
+              >
+                <Trash2 size={13} /> 删除
+              </button>
+              <div className="block-menu-divider" />
+              <button type="button" onClick={onBatchClearSelection}>
+                <X size={13} /> 取消选择
+              </button>
+            </div>
+          ) : (
           <div
             className="block-menu"
             style={{ top: blockMenu.top, left: blockMenu.left }}
@@ -307,6 +425,7 @@ export function BlockHandleOverlay({
               <Trash2 size={13} /> 删除块
             </button>
           </div>
+          )
         ) : null,
         document.body,
       )}

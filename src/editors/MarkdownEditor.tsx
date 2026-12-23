@@ -33,6 +33,10 @@ import { useImageOverlay } from "./markdown/useImageOverlay";
 import { useHtmlBlockToolbar } from "./markdown/useHtmlBlockToolbar";
 import { useSelectionBubble } from "./markdown/useSelectionBubble";
 import { useBlockHandles } from "./markdown/useBlockHandles";
+import {
+  useBlockSelection,
+  type BlockSelectionApi,
+} from "./markdown/useBlockSelection";
 import { useEditorLifecycle } from "./markdown/useEditorLifecycle";
 import {
   useJumpToMatch,
@@ -45,6 +49,7 @@ import { FloatingToolbar } from "./markdown/FloatingToolbar";
 import { SlashMenu } from "./markdown/SlashMenu";
 import { WikiMenu } from "./markdown/WikiMenu";
 import { BlockHandleOverlay } from "./markdown/BlockHandleOverlay";
+import { BlockSelectionOverlay } from "./markdown/BlockSelectionOverlay";
 import { ImageOverlay } from "./markdown/ImageOverlay";
 import { HtmlBlockBar } from "./markdown/HtmlBlockBar";
 import type { BlockAnchor, BlockDropLine } from "./markdown/types";
@@ -213,6 +218,8 @@ export function MarkdownEditor({
   const [inTable, setInTable] = useState(false);
   const [blockHandle, setBlockHandle] = useState<BlockAnchor | null>(null);
   const [blockMenu, setBlockMenu] = useState<BlockAnchor | null>(null);
+  const blockMenuRef = useRef<BlockAnchor | null>(null);
+  blockMenuRef.current = blockMenu;
   const [blockDropLine, setBlockDropLine] = useState<BlockDropLine | null>(
     null,
   );
@@ -236,6 +243,7 @@ export function MarkdownEditor({
   const emitTimerRef = useRef<number | null>(null);
   const emitDirtyRef = useRef(false);
   const editorRef = useRef<ReturnType<typeof useEditor>>(null);
+  const blockSelectionRef = useRef<BlockSelectionApi | null>(null);
   const onOpenTagRef = useRef(onOpenTag);
   onOpenTagRef.current = onOpenTag;
   const onReadingEditAttemptRef = useRef(onReadingEditAttempt);
@@ -526,6 +534,7 @@ export function MarkdownEditor({
       onOpenWikiLinkRef,
       isComposingRef,
       plainPasteRef,
+      blockSelectionRef,
       lastInputRef,
       typewriterPausedRef,
       setBlockHandle,
@@ -547,6 +556,54 @@ export function MarkdownEditor({
   );
 
   editorRef.current = editor;
+
+  const blockSelection = useBlockSelection({
+    editor,
+    editorRef,
+    scrollWrapRef,
+    visible,
+    docKey,
+    isReadOnly,
+    readingMode,
+    immersiveFocus,
+    docPathRef,
+    plainPasteRef,
+    focusDocEnd,
+    setBlockMenu,
+    isBlockMenuOpen: () => blockMenuRef.current !== null,
+  });
+  blockSelectionRef.current = blockSelection;
+
+  // Block selection owns the visible selection: the text toolbar stays hidden
+  // while it is active, and while the block menu is open.
+  useEffect(() => {
+    if (!blockSelection.active) return;
+    bubble.setLinkInputOpen(false);
+    bubble.setBubbleState((prev) =>
+      prev.visible ? { ...prev, visible: false } : prev,
+    );
+  }, [blockSelection.active, bubble]);
+
+  useEffect(() => {
+    if (!blockMenu) return;
+    bubble.setBubbleState((prev) =>
+      prev.visible ? { ...prev, visible: false } : prev,
+    );
+  }, [blockMenu, bubble]);
+
+  // Outline / TOC / anchor jumps and entering the format painter dismiss any
+  // transient block range (they are text-cursor actions or toolbar modes).
+  useEffect(() => {
+    if (jumpToHeadingText || jumpToAnchor || jumpToLine) {
+      blockSelection.clear();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpToHeadingText, jumpToAnchor, jumpToLine]);
+
+  useEffect(() => {
+    if (bubble.painterMode !== "off") blockSelection.clear();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bubble.painterMode]);
 
   // Document info row: refresh through metadata-only transactions so the
   // document content, dirty state and undo history stay untouched.
@@ -871,6 +928,7 @@ export function MarkdownEditor({
     setBlockMenu,
     blockDropLine,
     setBlockDropLine,
+    blockSelection,
   });
 
   const htmlBlock = useHtmlBlockToolbar(editor, readingMode);
@@ -975,6 +1033,23 @@ export function MarkdownEditor({
       onMouseMove={block.handleBlockMouseMove}
       onMouseLeave={block.handleScrollMouseLeave}
       onMouseDown={block.handleScrollMouseDown}
+      onPointerDown={(e) => {
+        // React portals bubble synthetic events through the component tree;
+        // ignore clicks on body-level overlays (handles/menus/folds) so the
+        // active block range survives opening the batch menu.
+        const target = e.target instanceof Element ? e.target : null;
+        if (target?.closest(".block-menu, .block-handle, .fold-anchor")) return;
+        if (blockSelection.handleGutterPointerDown(e)) return;
+        if (blockSelection.activeRef.current) blockSelection.clear();
+      }}
+      onPointerMove={blockSelection.handleGutterPointerMove}
+      onPointerUp={blockSelection.handleGutterPointerUp}
+      onPointerCancel={blockSelection.handleGutterPointerCancel}
+      onLostPointerCapture={blockSelection.handleGutterLostPointerCapture}
+      onDragEnter={(e) => {
+        const types = Array.from(e.dataTransfer?.types ?? []);
+        if (types.includes("Files")) blockSelection.clear();
+      }}
       onDragOver={block.handleEditorDragOver}
       onDrop={block.handleEditorDrop}
       onClickCapture={(e) => {
@@ -1018,7 +1093,6 @@ export function MarkdownEditor({
       onKeyDownCapture={(e) => {
         if (!readingMode && !isReadOnly) return;
         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-        if (e.ctrlKey || e.metaKey || e.altKey) return;
         const target = e.target as HTMLElement | null;
         if (
           target?.closest(
@@ -1027,6 +1101,16 @@ export function MarkdownEditor({
         ) {
           return;
         }
+        const blockView = editorRef.current?.view;
+        if (
+          blockView &&
+          blockSelection.handleKeyDown(blockView, e.nativeEvent)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
         // Fold controls work in read-only/reading mode too (the editor is not
         // editable there, so guard the keys here before the edit-attempt path).
         // Reading mode and immersive focus let Escape leave the mode instead of
@@ -1129,6 +1213,11 @@ export function MarkdownEditor({
       />
       )}
 
+      <BlockSelectionOverlay
+        visible={visible && !immersiveFocus && blockSelection.active}
+        rects={blockSelection.overlayRects}
+      />
+
       <BlockHandleOverlay
         blockHandle={blockHandle}
         blockMenu={blockMenu}
@@ -1139,6 +1228,27 @@ export function MarkdownEditor({
         menuBlockIndex={block.menuBlockIndex}
         menuBlockCount={block.menuBlockCount}
         menuBlockIsTextblock={block.menuBlockIsTextblock}
+        handleBlockIndex={block.handleBlockIndex}
+        menuIsBatch={block.menuIsBatch}
+        handleRangeSelected={block.handleRangeSelected}
+        selectionCount={block.selectionCount}
+        onRangeHandleClick={blockSelection.handleHandleModifierClick}
+        onBatchCopy={() => {
+          blockSelection.copySelection();
+          setBlockMenu(null);
+        }}
+        onBatchCut={() => {
+          blockSelection.cutSelection();
+          setBlockMenu(null);
+        }}
+        onBatchDelete={() => {
+          blockSelection.deleteSelection();
+          setBlockMenu(null);
+        }}
+        onBatchClearSelection={() => {
+          blockSelection.clear();
+          setBlockMenu(null);
+        }}
         foldAnchors={foldAnchors}
         onToggleFold={(pos) => {
           const instance = editorRef.current;

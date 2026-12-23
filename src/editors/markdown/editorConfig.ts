@@ -80,6 +80,8 @@ import type { FindReplaceApi } from "./useFindReplace";
 import type { SlashMenuStateApi } from "./useSlashMenu";
 import type { SelectionBubbleApi } from "./useSelectionBubble";
 import type { ImageViewerState } from "./types";
+import type { BlockSelectionApi } from "./useBlockSelection";
+import { readNotevaMarkdownFromTransfer } from "../../core/blockClipboard";
 
 export interface EditorConfigContext {
   initialSplit: { body: string; frontmatter: string | null };
@@ -100,6 +102,7 @@ export interface EditorConfigContext {
   >;
   isComposingRef: MutableRefObject<boolean>;
   plainPasteRef: MutableRefObject<boolean>;
+  blockSelectionRef: MutableRefObject<BlockSelectionApi | null>;
   lastInputRef: MutableRefObject<"keyboard" | "mouse" | null>;
   typewriterPausedRef: MutableRefObject<boolean>;
   setBlockHandle: (value: null) => void;
@@ -168,6 +171,7 @@ export function buildEditorConfig(
     onOpenWikiLinkRef,
     isComposingRef,
     plainPasteRef,
+    blockSelectionRef,
     lastInputRef,
     typewriterPausedRef,
     setBlockHandle,
@@ -506,6 +510,8 @@ export function buildEditorConfig(
         // the OS native bitmap clipboard through Rust; data-URL/SVG images
         // use ClipboardItem; remote images keep default copy and never fetch.
         copy: (view, event) => {
+          const blockSelection = blockSelectionRef.current;
+          if (blockSelection?.copyEvent(event)) return true;
           const selected = extractSingleSelectedImage(view.state);
           if (!selected) return false;
           const source = classifyImageCopySource(selected);
@@ -544,6 +550,11 @@ export function buildEditorConfig(
             }
           })();
           return true;
+        },
+        cut: (_view, event) => {
+          const blockSelection = blockSelectionRef.current;
+          if (blockSelection?.cutEvent(event)) return true;
+          return false;
         },
         compositionstart: () => {
           isComposingRef.current = true;
@@ -658,6 +669,9 @@ export function buildEditorConfig(
       handleKeyDown: (view, event) => {
         // Let the IME own Enter/arrow keys while composing; never intercept them.
         if (event.isComposing || event.keyCode === 229) return false;
+
+        const blockSelection = blockSelectionRef.current;
+        if (blockSelection?.handleKeyDown(view, event)) return true;
 
         // A real keystroke re-enables typewriter centring after a wheel scroll.
         lastInputRef.current = "keyboard";
@@ -873,11 +887,25 @@ export function buildEditorConfig(
       },
       handlePaste: (_view, event) => {
         const inst = editorRef.current;
+        const imageFile = clipboardImageFile(event.clipboardData);
+        const blockSelection = blockSelectionRef.current;
+        if (blockSelection && blockSelection.selectionRef.current) {
+          if (readOnly || readingModeRef.current) {
+            event.preventDefault();
+            return true;
+          }
+          if (imageFile) {
+            // Image files clear the selection, place the caret at fromPos
+            // without deleting the blocks, then use the normal image path.
+            blockSelection.clearAndPlacePasteCursor();
+          } else {
+            return blockSelection.handlePaste(event);
+          }
+        }
         if (!inst || readOnly) return false;
 
         // 1. Archive pasted screenshot / image to local assets/ folder, or
         // restore the original image node when Noteva itself just copied it.
-        const imageFile = clipboardImageFile(event.clipboardData);
         if (imageFile) {
           event.preventDefault();
           const rawClipboardHtml =
@@ -903,6 +931,27 @@ export function buildEditorConfig(
         const plain = event.clipboardData?.getData("text/plain")?.trim() ?? "";
         const plainPaste = plainPasteRef.current;
         plainPasteRef.current = false;
+        if (!plainPaste) {
+          const clipboardTypes = Array.from(event.clipboardData?.types ?? []);
+          const notevaMarkdown = readNotevaMarkdownFromTransfer(
+            (type) => event.clipboardData?.getData(type) ?? "",
+            clipboardTypes,
+          );
+          if (notevaMarkdown) {
+            event.preventDefault();
+            inst
+              .chain()
+              .focus()
+              .insertContent(
+                markdownToHtml(
+                  notevaMarkdown,
+                  imageOptionsForPath(docPathRef.current),
+                ),
+              )
+              .run();
+            return true;
+          }
+        }
         const { from, to, $from } = inst.state.selection;
         if (!plainPaste && from !== to && /^https?:\/\/\S+$/i.test(plain)) {
           event.preventDefault();
@@ -1020,6 +1069,14 @@ export function buildEditorConfig(
     onSelectionUpdate: ({ editor: instance }) => {
       syncBlockContext(instance);
       syncImageBar(instance);
+      if (blockSelectionRef.current?.activeRef.current) {
+        // Block selection owns the visual selection; keep the text toolbar hidden.
+        bubble.setLinkInputOpen(false);
+        bubble.setBubbleState((prev) =>
+          prev.visible ? { ...prev, visible: false } : prev,
+        );
+        return;
+      }
       centerTypewriterCaret(instance);
       bubble.setLinkInputOpen(false);
 
@@ -1070,6 +1127,7 @@ export function buildEditorConfig(
       const intoWikiMenu =
         related instanceof Element && Boolean(related.closest(".wiki-menu"));
       if (!intoWikiMenu) wiki.closeWiki();
+      blockSelectionRef.current?.handleEditorBlur(event?.relatedTarget ?? null);
       // Focus moved into the link URL input — that popover lives inside the
       // floating toolbar, so keep it mounted while the user types a URL.
       if (bubble.linkInputOpenRef.current) return;

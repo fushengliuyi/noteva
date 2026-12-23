@@ -17,6 +17,7 @@ import {
   type EditorInstance,
 } from "./helpers";
 import type { BlockAnchor, BlockDropLine, SlashState } from "./types";
+import type { BlockSelectionApi } from "./useBlockSelection";
 import {
   computeHeadingFold,
   isHeadingFolded,
@@ -38,6 +39,7 @@ interface UseBlockHandlesOptions {
   setBlockMenu: Dispatch<SetStateAction<BlockAnchor | null>>;
   blockDropLine: BlockDropLine | null;
   setBlockDropLine: Dispatch<SetStateAction<BlockDropLine | null>>;
+  blockSelection: BlockSelectionApi;
 }
 
 export function useBlockHandles({
@@ -54,6 +56,7 @@ export function useBlockHandles({
   setBlockMenu,
   blockDropLine,
   setBlockDropLine,
+  blockSelection,
 }: UseBlockHandlesOptions) {
   /** Range of the block being dragged by its handle (before-coordinates). */
   const blockDragRef = useRef<{ from: number; to: number } | null>(null);
@@ -159,10 +162,14 @@ export function useBlockHandles({
    * keep their own behavior.
    */
   const handleScrollMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (blockSelection.isGutterGestureActive()) return;
     if (readOnly || e.button !== 0) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const target = e.target instanceof HTMLElement ? e.target : null;
     if (!target) return;
+    // Portal events bubble through React; clicks in body-level block UI are
+    // not blank-canvas clicks.
+    if (target.closest(".block-menu, .block-handle, .fold-anchor")) return;
     if (
       target.closest(
         ".noteva-prose, .frontmatter-card, .editor-find-bar, .table-context-bar, button, a, input, textarea, select",
@@ -177,6 +184,24 @@ export function useBlockHandles({
   const openBlockMenu = () => {
     const anchor = blockHandle;
     if (!anchor) return;
+    const instance = editorRef.current;
+    if (instance) {
+      let clickedIndex = -1;
+      instance.state.doc.forEach((_node, offset, index) => {
+        if (offset === anchor.pos) clickedIndex = index;
+      });
+      const range = blockSelection.selectionRef.current;
+      if (
+        range &&
+        (clickedIndex < 0 ||
+          clickedIndex < range.fromIndex ||
+          clickedIndex > range.toIndex)
+      ) {
+        // Clicking a handle outside the range drops it and opens the normal
+        // single-block menu for the clicked block.
+        blockSelection.clear();
+      }
+    }
     setBlockMenu({
       pos: anchor.pos,
       top: Math.max(8, Math.min(anchor.top, window.innerHeight - 420)),
@@ -212,6 +237,7 @@ export function useBlockHandles({
     const instance = editorRef.current;
     const target = blockHandle;
     if (!instance || !target || readOnly) return;
+    blockSelection.clear();
     const doc = instance.state.doc;
     const node = doc.nodeAt(target.pos);
     if (!node) return;
@@ -465,6 +491,7 @@ export function useBlockHandles({
     const instance = editorRef.current;
     const target = blockHandle ?? blockMenu;
     if (!instance || !target) return;
+    blockSelection.clear();
     const node = instance.state.doc.nodeAt(target.pos);
     if (!node) return;
     blockDragRef.current = {
@@ -537,17 +564,19 @@ export function useBlockHandles({
   // Dismiss the block menu like any other overlay.
   useEffect(() => {
     if (!blockMenu) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: Event) => {
       const target = e.target instanceof HTMLElement ? e.target : null;
-      if (target?.closest(".block-menu, .block-handle")) return;
+      if (target?.closest(".block-menu, .block-handle, .fold-anchor")) return;
       setBlockMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setBlockMenu(null);
     };
+    window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKey);
     return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKey);
     };
@@ -576,11 +605,33 @@ export function useBlockHandles({
       if (offset === blockMenu.pos) menuBlockIndex = index;
     });
   }
+  let handleBlockIndex = -1;
+  if (blockHandle && editor) {
+    editor.state.doc.forEach((_node, offset, index) => {
+      if (offset === blockHandle.pos) handleBlockIndex = index;
+    });
+  }
   const menuBlockCount = editor?.state.doc.childCount ?? 0;
   const menuBlockIsTextblock =
     blockMenu && editor
       ? Boolean(editor.state.doc.nodeAt(blockMenu.pos)?.isTextblock)
       : true;
+  const activeRange = blockSelection.selection;
+  const inActiveRange = (index: number) =>
+    Boolean(
+      activeRange &&
+        index >= activeRange.fromIndex &&
+        index <= activeRange.toIndex,
+    );
+  const menuIsBatch =
+    Boolean(blockMenu && activeRange) && inActiveRange(menuBlockIndex);
+  const handleRangeSelected =
+    Boolean(activeRange) &&
+    ((Boolean(blockHandle) && inActiveRange(handleBlockIndex)) ||
+      (Boolean(blockMenu) && inActiveRange(menuBlockIndex)));
+  const selectionCount = activeRange
+    ? activeRange.toIndex - activeRange.fromIndex + 1
+    : 0;
 
   return {
     blockHandle,
@@ -605,7 +656,11 @@ export function useBlockHandles({
     handleEditorDrop,
     endBlockDrag,
     menuBlockIndex,
+    handleBlockIndex,
     menuBlockCount,
     menuBlockIsTextblock,
+    menuIsBatch,
+    handleRangeSelected,
+    selectionCount,
   };
 }

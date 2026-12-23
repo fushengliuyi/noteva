@@ -114,17 +114,19 @@ export function expandTocHtml(html: string): string {
   return doc.body.innerHTML;
 }
 
-/**
- * Render math placeholders to self-contained MathML via a lazily imported
- * KaTeX. Documents without math never load the KaTeX chunk.
- */
-export async function renderMathInHtml(html: string): Promise<string> {
-  if (
-    !html.includes('data-type="inline-math"') &&
-    !html.includes('data-type="block-math"')
-  ) {
-    return html;
-  }
+type KatexModule = typeof import("katex");
+
+let cachedKatex: KatexModule | null = null;
+
+function htmlHasMath(html: string): boolean {
+  return (
+    html.includes('data-type="inline-math"') ||
+    html.includes('data-type="block-math"')
+  );
+}
+
+function renderMathWithKatex(html: string, katex: KatexModule): string {
+  if (!htmlHasMath(html)) return html;
   const doc = new DOMParser().parseFromString(
     `<body>${html}</body>`,
     "text/html",
@@ -133,8 +135,6 @@ export async function renderMathInHtml(html: string): Promise<string> {
     doc.querySelectorAll('[data-type="inline-math"], [data-type="block-math"]'),
   );
   if (mathNodes.length === 0) return html;
-  const mod = await import("katex");
-  const katex = (mod.default ?? mod) as typeof import("katex");
   mathNodes.forEach((el) => {
     const displayMode = el.getAttribute("data-type") === "block-math";
     const latex = el.getAttribute("data-latex") ?? el.textContent ?? "";
@@ -156,6 +156,42 @@ export async function renderMathInHtml(html: string): Promise<string> {
     el.replaceWith(wrapper);
   });
   return doc.body.innerHTML;
+}
+
+/**
+ * Render math placeholders to self-contained MathML via a lazily imported
+ * KaTeX. Documents without math never load the KaTeX chunk.
+ */
+export async function renderMathInHtml(html: string): Promise<string> {
+  if (!htmlHasMath(html)) return html;
+  if (!cachedKatex) {
+    const mod = await import("katex");
+    cachedKatex = (mod.default ?? mod) as KatexModule;
+  }
+  return renderMathWithKatex(html, cachedKatex);
+}
+
+/**
+ * Synchronous variant for clipboard `copy`/`cut` events, which must write
+ * `clipboardData` before returning. Returns null when math is present but the
+ * lazily loaded KaTeX module has not resolved yet; callers fall back to a
+ * pre-rendered payload or the placeholder HTML.
+ */
+export function renderMathInHtmlSync(html: string): string | null {
+  if (!htmlHasMath(html)) return html;
+  if (!cachedKatex) return null;
+  return renderMathWithKatex(html, cachedKatex);
+}
+
+/** Warm the KaTeX chunk without blocking; safe to call repeatedly. */
+export async function preloadMathRenderer(): Promise<void> {
+  if (cachedKatex) return;
+  try {
+    const mod = await import("katex");
+    cachedKatex = (mod.default ?? mod) as KatexModule;
+  } catch {
+    // Math rendering is optional; export/copy fall back to placeholders.
+  }
 }
 
 /**
@@ -249,19 +285,30 @@ export function renderFootnotesForExport(html: string): string {
   return doc.body.innerHTML;
 }
 
+/**
+ * Render a Markdown fragment through the same export pipeline used by the
+ * editor's "copy as rich text" / standalone export: footnotes first (so
+ * reserved `fn-N` / `fnref-N` ids exist before heading slugs are assigned),
+ * then heading ids/anchors, then `[TOC]` expansion. Shared with block
+ * selection clipboard HTML so there is a single rendering path.
+ */
+export function buildRenderedBodyHtmlFromMarkdown(markdown: string): string {
+  // Footnotes render first so their reserved `fn-N` / `fnref-N` ids are in
+  // the DOM when heading ids are assigned; a heading titled "fn-1" then
+  // gets a deduplicated id instead of colliding with a footnote anchor.
+  return expandTocHtml(
+    applyHeadingIdsAndAnchors(
+      renderFootnotesForExport(
+        markdownToHtml(markdown, undefined, { noteEmbedsAsText: true }),
+      ),
+    ),
+  );
+}
+
 function buildRenderedBodyHtml(session: DocumentSession): string {
   if (session.editorKind === "md") {
     const { body } = extractFrontmatter(session.content);
-    // Footnotes render first so their reserved `fn-N` / `fnref-N` ids are in
-    // the DOM when heading ids are assigned; a heading titled "fn-1" then
-    // gets a deduplicated id instead of colliding with a footnote anchor.
-    return expandTocHtml(
-      applyHeadingIdsAndAnchors(
-        renderFootnotesForExport(
-          markdownToHtml(body, undefined, { noteEmbedsAsText: true }),
-        ),
-      ),
-    );
+    return buildRenderedBodyHtmlFromMarkdown(body);
   }
   return `<pre><code>${escapeHtml(session.content)}</code></pre>`;
 }

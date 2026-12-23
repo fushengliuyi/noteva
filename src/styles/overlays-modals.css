@@ -559,6 +559,35 @@
   opacity: 1;
 }
 
+/* ---- Block selection (quiet multi-block range) ---- */
+.block-selection-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 53;
+  pointer-events: none;
+}
+
+.block-selection-rect {
+  position: fixed;
+  box-sizing: border-box;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  border-left: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  pointer-events: none;
+}
+
+.md-editor-scroll.is-block-selecting {
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.block-handle.is-range-selected .block-handle-btn {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 /* ---- Block handles (hover rail left of a block) ---- */
 /* Quiet ghost buttons: no card, border or shadow; only the hovered button
    picks up a soft background so the rail never reads as a white pill. */
@@ -656,6 +685,12 @@
   padding: 4px 8px 5px;
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.block-menu-header {
+  padding: 4px 8px 5px;
+  font-size: 11px;
+  color: var(--accent);
 }
 
 .block-menu button {
