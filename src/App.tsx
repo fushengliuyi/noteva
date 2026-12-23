@@ -214,6 +214,7 @@ export function App() {
     setRightPanel,
     readingMode,
     markdownSourceMode,
+    focusMode,
     showToast,
     openPath: (path) => openPath(path),
   });
@@ -262,7 +263,7 @@ export function App() {
     [activeComments],
   );
   const commentCreateDisabledReason =
-    getCommentCreationBlockReason(activeSession, readingMode) ??
+    getCommentCreationBlockReason(activeSession, readingMode, focusMode) ??
     (markdownSourceMode && activeSession?.editorKind === "md"
       ? "请切回所见即所得视图以添加评论"
       : null);
@@ -498,6 +499,7 @@ export function App() {
                   getCommentCreationBlockReason(
                     session,
                     sessionReadingMode,
+                    focusMode,
                   ) ??
                   (markdownSourceMode && session.editorKind === "md"
                     ? "请切回所见即所得视图以添加评论"

@@ -77,6 +77,7 @@ export interface UseCommentsOptions {
   setRightPanel: Dispatch<SetStateAction<RightPanelTab>>;
   readingMode: boolean;
   markdownSourceMode: boolean;
+  focusMode: boolean;
   showToast: ToastFn;
   openPath: (path: string) => Promise<boolean>;
 }
@@ -85,12 +86,14 @@ export interface UseCommentsOptions {
 export function getCommentCreationBlockReason(
   session: DocumentSession | null,
   readingMode: boolean,
+  focusMode = false,
 ): string | null {
   if (!session) return "请先打开 Markdown 文档";
   if (session.editorKind !== "md") return "仅支持 Markdown 文档";
   if (!session.path) return "请先保存文档后再添加评论";
   if (session.isLargeFile) return "大文件只读保护模式下不启用评论";
   if (readingMode) return "阅读模式下不可添加评论";
+  if (focusMode) return "沉浸专注模式下不可添加评论";
   return null;
 }
 
@@ -179,6 +182,7 @@ export function useComments(options: UseCommentsOptions) {
     setRightPanel,
     readingMode,
     markdownSourceMode,
+    focusMode,
     showToast,
     openPath,
   } = options;
@@ -520,6 +524,10 @@ export function useComments(options: UseCommentsOptions) {
         });
         return;
       }
+      if (focusMode) {
+        showToast("沉浸专注模式下不可添加评论", null, { type: "warning" });
+        return;
+      }
       const docKey = docPathKey(session.path);
       const draft: CommentDraft = {
         docKey,
@@ -534,7 +542,14 @@ export function useComments(options: UseCommentsOptions) {
       setRightPanel("comments");
       setDraftFocusSeq((seq) => seq + 1);
     },
-    [activeSessionRef, markdownSourceMode, readingMode, setRightPanel, showToast],
+    [
+      activeSessionRef,
+      focusMode,
+      markdownSourceMode,
+      readingMode,
+      setRightPanel,
+      showToast,
+    ],
   );
 
   const createDocumentDraft = useCallback(() => {

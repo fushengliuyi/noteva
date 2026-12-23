@@ -1620,7 +1620,7 @@ export function MarkdownEditor({
     if (!hoverComment) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
-      const target = event.target as HTMLElement | null;
+      const target = event.target instanceof Element ? event.target : null;
       if (
         target?.closest(
           ".comment-hover-card textarea, .comment-hover-card input, .comment-hover-card select",

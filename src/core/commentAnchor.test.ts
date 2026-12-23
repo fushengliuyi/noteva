@@ -233,6 +233,79 @@ describe("resolveCommentAnchor", () => {
     }
   });
 
+  it("normalizes extra quote whitespace even when the document is already normalized", () => {
+    const quote = (text: string, offset = 0): CommentAnchor => ({
+      version: 1,
+      quote: text,
+      prefix: "",
+      suffix: "",
+      offset,
+    });
+
+    const compact = resolveCommentAnchor(doc("a b"), quote("a  b"), "selection");
+    expect(compact.status).toBe("located");
+    if (compact.status === "located") {
+      expect(compact.match).toBe("normalized");
+      expect(compact.from).toBe(0);
+      expect(compact.to).toBe(3);
+    }
+
+    const shifted = resolveCommentAnchor(
+      doc("x a b y"),
+      quote("a  b", 2),
+      "selection",
+    );
+    expect(shifted.status).toBe("located");
+    if (shifted.status === "located") {
+      expect(shifted.match).toBe("normalized");
+      expect(shifted.from).toBe(2);
+      expect(shifted.to).toBe(5);
+    }
+
+    const newlineTab = resolveCommentAnchor(
+      doc("x a b y"),
+      quote("a\n\tb", 2),
+      "selection",
+    );
+    expect(newlineTab.status).toBe("located");
+    if (newlineTab.status === "located") {
+      expect(newlineTab.match).toBe("normalized");
+      expect(newlineTab.from).toBe(2);
+      expect(newlineTab.to).toBe(5);
+    }
+
+    const padded = resolveCommentAnchor(
+      doc("a b"),
+      quote("  a b  "),
+      "selection",
+    );
+    expect(padded.status).toBe("located");
+    if (padded.status === "located") {
+      expect(padded.from).toBe(0);
+      expect(padded.to).toBe(3);
+    }
+
+    // Reverse direction: the document carries the extra whitespace instead.
+    const reverse = resolveCommentAnchor(
+      doc("x a  b y"),
+      quote("a b", 2),
+      "selection",
+    );
+    expect(reverse.status).toBe("located");
+    if (reverse.status === "located") {
+      expect(reverse.match).toBe("normalized");
+      expect(reverse.from).toBe(2);
+      expect(reverse.to).toBe(6);
+    }
+
+    const missing = resolveCommentAnchor(
+      doc("alpha beta gamma"),
+      quote("zeta   theta iota kappa"),
+      "selection",
+    );
+    expect(missing.status).toBe("unlocated");
+  });
+
   it("falls back to fuzzy matching for small edits inside the quote", () => {
     const anchor: CommentAnchor = {
       version: 1,

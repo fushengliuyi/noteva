@@ -1096,16 +1096,22 @@ impl AppDb {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let rows: Vec<(String, String)> = {
-            let mut stmt = tx.prepare("SELECT id, doc_key FROM comments")?;
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, doc_key, doc_path FROM comments")?;
             let mapped = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
         let base = new_prefix.trim_end_matches(['/', '\\']);
-        for (id, stored_key) in rows {
-            let Some(suffix) = relative_suffix(&stored_key, &old_key) else {
+        for (id, stored_key, stored_path) in rows {
+            let Some(suffix) = relative_suffix(&stored_path, &old_key)
+                .or_else(|| relative_suffix(&stored_key, &old_key))
+            else {
                 continue;
             };
             let updated_path = if suffix.is_empty() {
@@ -2025,6 +2031,37 @@ mod tests {
         db.remove_comments_under("F:/Notes2/other.md").unwrap();
         assert!(db.list_comments("F:/Notes2/other.md").unwrap().is_empty());
         assert_eq!(db.list_comments("F:/Notes2/b.md").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn comments_rename_preserves_descendant_display_path_casing() {
+        let (_dir, db) = temp_db();
+        let root = db
+            .create_comment("F:/Notes/Root.md", "selection", &selection_anchor("root"), "root", None)
+            .unwrap();
+        let sub = db
+            .create_comment("F:/Notes/Sub/C.md", "selection", &selection_anchor("c"), "sub", None)
+            .unwrap();
+
+        db.rename_comments_under("F:/Notes", "F:/Archive/Notes").unwrap();
+
+        let moved_root = db.list_comments("f:/archive/notes/root.md").unwrap();
+        assert_eq!(moved_root.len(), 1);
+        assert_eq!(moved_root[0].id, root.id);
+        assert_eq!(moved_root[0].doc_path, "F:/Archive/Notes/Root.md");
+
+        let moved_sub = db.list_comments("f:/archive/notes/sub/c.md").unwrap();
+        assert_eq!(moved_sub.len(), 1);
+        assert_eq!(moved_sub[0].id, sub.id);
+        assert_eq!(moved_sub[0].doc_path, "F:/Archive/Notes/Sub/C.md");
+        assert!(db.list_comments("f:/notes/sub/c.md").unwrap().is_empty());
+
+        // Direct file rename keeps the mixed-case display path too.
+        db.rename_comments_under("F:/Archive/Notes/Sub/C.md", "F:/Archive/Notes/Sub/Renamed.md")
+            .unwrap();
+        let renamed = db.list_comments("f:/archive/notes/sub/renamed.md").unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].doc_path, "F:/Archive/Notes/Sub/Renamed.md");
     }
 
     #[test]

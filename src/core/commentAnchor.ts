@@ -363,7 +363,7 @@ function resolveNormalized(
   const foldedQuote = foldWhitespace(anchor.quote);
   if (!foldedQuote) return null;
   const foldedDoc = foldWhitespaceWithMap(snapshot.text);
-  if (foldedDoc.folded === snapshot.text) return null;
+  if (foldedDoc.folded === snapshot.text && foldedQuote === anchor.quote) return null;
   const positions = findLiteral(foldedDoc.folded, foldedQuote);
   if (positions.length === 0) return null;
   const candidates: Array<Candidate & { from: number; to: number }> = [];

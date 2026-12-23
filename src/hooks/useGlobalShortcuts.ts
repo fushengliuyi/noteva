@@ -13,10 +13,15 @@ import { isEditableTableCellTarget } from "../core/tableOps";
 
 /** Overlays that own keyboard/mouse input; navigation shortcuts ignore them. */
 const OVERLAY_SELECTOR =
-  ".modal-backdrop, .slash-menu, .floating-toolbar, .status-menu, .editor-find-bar, .block-menu, .tab-menu, .comment-hover-card, .comment-margin-layer, .comment-margin-marker";
+  ".modal-backdrop, .slash-menu, .floating-toolbar, .status-menu, .editor-find-bar, .block-menu, .tab-menu, .comment-hover-card";
+
+/** True when an element that owns keyboard/mouse input is present. */
+export function hasBlockingOverlay(root: ParentNode = document): boolean {
+  return Boolean(root.querySelector(OVERLAY_SELECTOR));
+}
 
 function overlayOpen(): boolean {
-  return Boolean(document.querySelector(OVERLAY_SELECTOR));
+  return hasBlockingOverlay(document);
 }
 
 interface GlobalShortcutDeps {
