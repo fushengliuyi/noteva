@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
-import { TextSelection } from "@tiptap/pm/state";
+import { TextSelection, type Transaction } from "@tiptap/pm/state";
 import { Paintbrush } from "lucide-react";
 import {
   combineFrontmatter,
@@ -49,9 +49,12 @@ import { ImageOverlay } from "./markdown/ImageOverlay";
 import { HtmlBlockBar } from "./markdown/HtmlBlockBar";
 import type { BlockAnchor, BlockDropLine } from "./markdown/types";
 import { WORKSPACE_NOTES_CHANGED_EVENT } from "./extensions/NoteEmbed";
+import { computeActiveHeadingIndex } from "./markdown/headingScrollSpy";
 import {
   getFoldedHeadingInfos,
   handleHeadingFoldKey,
+  headingFoldKey,
+  resetHeadingFolds,
   toggleHeadingFold,
 } from "./extensions/HeadingFold";
 import {
@@ -547,6 +550,20 @@ export function MarkdownEditor({
     docInfo?.modifiedMs,
   ]);
 
+  // Folds never carry over across tabs: when a hidden tab is shown again its
+  // editor resets to every heading expanded. Declared before the anchor
+  // measuring effect below so the re-shown tab measures the reset state. The
+  // reset is view-only (meta-only transaction, no history step, doc untouched).
+  const wasVisibleRef = useRef(visible);
+  useEffect(() => {
+    const wasVisible = wasVisibleRef.current;
+    wasVisibleRef.current = visible;
+    if (!visible || wasVisible) return;
+    const instance = editorRef.current;
+    if (!instance || instance.isDestroyed) return;
+    resetHeadingFolds(instance.view);
+  }, [visible]);
+
   // Hidden tabs keep no fixed overlay state: clear hover handles and drop the
   // fold anchors so nothing lingers on the active tab's screen coordinates.
   useEffect(() => {
@@ -705,28 +722,44 @@ export function MarkdownEditor({
     // at the top of the viewport. Only tracked while the outline is visible.
     const wrap = scrollWrapRef.current;
     let scrollFrame = 0;
+    const computeScrollHeading = () => {
+      const current = editorRef.current;
+      const container = scrollWrapRef.current;
+      if (!current || !container) return;
+      const top = container.getBoundingClientRect().top + 80;
+      const elements = current.view.dom.querySelectorAll(
+        "h1, h2, h3, h4, h5, h6",
+      );
+      // Folded blocks and collapsed boxes never become the active heading;
+      // surviving candidates keep their document-order outline index.
+      onActiveHeadingChangeRef.current?.(
+        computeActiveHeadingIndex(elements, top),
+      );
+    };
     const onScroll = () => {
       if (!isOutlinePanelVisible() || scrollFrame) return;
       scrollFrame = window.requestAnimationFrame(() => {
         scrollFrame = 0;
         if (!isOutlinePanelVisible()) return;
-        const current = editorRef.current;
-        const container = scrollWrapRef.current;
-        if (!current || !container) return;
-        const top = container.getBoundingClientRect().top + 80;
-        const elements = current.view.dom.querySelectorAll(
-          "h1, h2, h3, h4, h5, h6",
-        );
-        let index = -1;
-        elements.forEach((element, elementIndex) => {
-          if (element.getBoundingClientRect().top <= top) {
-            index = elementIndex;
-          }
-        });
-        onActiveHeadingChangeRef.current?.(index);
+        computeScrollHeading();
       });
     };
     wrap?.addEventListener("scroll", onScroll, { passive: true });
+
+    // Folding hides headings without scrolling: after a fold/unfold/reset
+    // transaction renders its decorations, recompute on the next frame so the
+    // outline never stays parked on a heading that just became hidden.
+    let foldFrame = 0;
+    const onFoldTransaction = (payload: { transaction: Transaction }) => {
+      if (payload.transaction.getMeta(headingFoldKey) === undefined) return;
+      if (!isOutlinePanelVisible() || foldFrame) return;
+      foldFrame = window.requestAnimationFrame(() => {
+        foldFrame = 0;
+        if (!isOutlinePanelVisible()) return;
+        computeScrollHeading();
+      });
+    };
+    editor.on("transaction", onFoldTransaction);
 
     const onOutlineVisibility = () => {
       if (!isOutlinePanelVisible()) {
@@ -738,6 +771,10 @@ export function MarkdownEditor({
           window.cancelAnimationFrame(scrollFrame);
           scrollFrame = 0;
         }
+        if (foldFrame) {
+          window.cancelAnimationFrame(foldFrame);
+          foldFrame = 0;
+        }
         return;
       }
       scheduleSelectionHeading();
@@ -747,10 +784,12 @@ export function MarkdownEditor({
 
     return () => {
       editor.off("selectionUpdate", report);
+      editor.off("transaction", onFoldTransaction);
       wrap?.removeEventListener("scroll", onScroll);
       window.removeEventListener(OUTLINE_PANEL_EVENT, onOutlineVisibility);
       if (selectionFrame) window.cancelAnimationFrame(selectionFrame);
       if (scrollFrame) window.cancelAnimationFrame(scrollFrame);
+      if (foldFrame) window.cancelAnimationFrame(foldFrame);
     };
   }, [editor]);
 
@@ -960,12 +999,13 @@ export function MarkdownEditor({
         }
         // Fold controls work in read-only/reading mode too (the editor is not
         // editable there, so guard the keys here before the edit-attempt path).
-        // Reading mode lets Escape leave the mode instead of unfolding first.
+        // Reading mode and immersive focus let Escape leave the mode instead of
+        // unfolding first; Delete/Backspace guards stay active in both.
         const foldView = editorRef.current?.view;
         const foldKeyAllowed =
           e.key === "Delete" ||
           e.key === "Backspace" ||
-          (e.key === "Escape" && !readingMode);
+          (e.key === "Escape" && !readingMode && !immersiveFocus);
         if (
           foldView &&
           foldKeyAllowed &&
