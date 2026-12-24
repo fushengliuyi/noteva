@@ -118,7 +118,7 @@ export type TemplateTitleResult =
   | { ok: true; title: string; fileName: string }
   | { ok: false; code: TemplateTitleError; message: string };
 
-const INVALID_TITLE_CHARS_RE = /[\u0000-\u001F\u007F<>:"/\\|?*]/;
+const INVALID_TITLE_CHARS_RE = /[\u0000-\u001F\u007F-\u009F<>:"/\\|?*]/;
 
 /** Trimmed title + filename, or a user-facing Chinese error. Mirrors Rust `validate_entry_name`. */
 export function validateTemplateTitle(raw: string): TemplateTitleResult {
@@ -279,11 +279,39 @@ export function listTemplateTargets(tree: readonly FileNode[]): TemplateTarget[]
 
 export const TEMPLATE_NAME_CONFLICT_MESSAGE = "目标位置同名项目过多，无法自动重命名";
 
+/** Rust serializes `AppError::InvalidPath` as `Invalid path: <detail>`. */
+const RUST_INVALID_PATH_PREFIX = "Invalid path: ";
+
+/**
+ * Chinese text for an `INVALID_PATH` rejection from `create_template_document`:
+ * non-folder targets map to the location hint (no English/path leak), title
+ * failures mirror the Rust `validate_entry_name` detail in Chinese, and any
+ * unknown detail keeps the raw text as a last resort.
+ */
+function invalidPathCreateMessage(raw: string): string {
+  const detail = raw.startsWith(RUST_INVALID_PATH_PREFIX)
+    ? raw.slice(RUST_INVALID_PATH_PREFIX.length).trim()
+    : raw;
+  if (detail.startsWith("Not a folder:")) return "目标位置不可用，请重新打开文件夹";
+  if (detail === "Name cannot be empty") return "标题无效：标题不能为空";
+  if (detail === "Name is too long") return "标题无效：标题过长";
+  if (detail.startsWith("Name is not allowed:")) {
+    return "标题无效：不能为 . 或 ..，且不能以 . 结尾";
+  }
+  if (detail.startsWith("Name contains characters that are not allowed:")) {
+    return "标题无效：包含不允许的字符";
+  }
+  if (detail.startsWith("Name is reserved by Windows:")) {
+    return "标题无效：使用了 Windows 保留名称";
+  }
+  return `标题无效：${raw}`;
+}
+
 /** IPC error -> Chinese message for the create flow. */
 export function templateCreateErrorText(err: unknown): string {
   const code = errorCodeOf(err);
   if (code === "NAME_CONFLICT") return TEMPLATE_NAME_CONFLICT_MESSAGE;
   if (code === "PATH_OUTSIDE_WORKSPACE") return "目标位置不可用，请重新打开文件夹";
-  if (code === "INVALID_PATH") return `标题无效：${rawErrorMessage(err)}`;
+  if (code === "INVALID_PATH") return invalidPathCreateMessage(rawErrorMessage(err));
   return rawErrorMessage(err);
 }

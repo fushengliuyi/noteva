@@ -189,6 +189,17 @@ describe("validateTemplateTitle", () => {
     }
   });
 
+  it("rejects C1 control characters (U+0080-U+009F)", () => {
+    for (const raw of ["a\u0080b", "a\u0085b", "a\u009Fb"]) {
+      const result = validateTemplateTitle(raw);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe("invalid-char");
+        expect(result.message).toBe('标题不能包含 \\ / : * ? " < > | 或控制字符');
+      }
+    }
+  });
+
   it("rejects Windows reserved names before the first dot", () => {
     for (const raw of [
       "CON",
@@ -397,7 +408,10 @@ describe("listTemplateTargets", () => {
 });
 
 describe("templateCreateErrorText", () => {
-  it("maps NAME_CONFLICT, PATH_OUTSIDE_WORKSPACE and INVALID_PATH to Chinese", () => {
+  const invalidPath = (message: string) =>
+    templateCreateErrorText({ code: "INVALID_PATH", message });
+
+  it("maps NAME_CONFLICT and PATH_OUTSIDE_WORKSPACE to Chinese", () => {
     expect(templateCreateErrorText({ code: "NAME_CONFLICT" })).toBe(
       TEMPLATE_NAME_CONFLICT_MESSAGE,
     );
@@ -407,9 +421,62 @@ describe("templateCreateErrorText", () => {
     expect(templateCreateErrorText({ code: "PATH_OUTSIDE_WORKSPACE" })).toBe(
       "目标位置不可用，请重新打开文件夹",
     );
-    expect(
-      templateCreateErrorText({ code: "INVALID_PATH", message: "Name is too long" }),
-    ).toBe("标题无效：Name is too long");
+  });
+
+  it("maps a non-folder INVALID_PATH target to the location hint without the raw path", () => {
+    expect(invalidPath("Not a folder: \\\\?\\C:\\Notes\\gone.txt")).toBe(
+      "目标位置不可用，请重新打开文件夹",
+    );
+  });
+
+  it("maps INVALID_PATH empty title to Chinese", () => {
+    expect(invalidPath("Name cannot be empty")).toBe("标题无效：标题不能为空");
+  });
+
+  it("maps INVALID_PATH too-long title to Chinese", () => {
+    expect(invalidPath("Name is too long")).toBe("标题无效：标题过长");
+  });
+
+  it("maps INVALID_PATH disallowed dot names to Chinese", () => {
+    expect(invalidPath("Name is not allowed: 周报.")).toBe(
+      "标题无效：不能为 . 或 ..，且不能以 . 结尾",
+    );
+  });
+
+  it("maps INVALID_PATH forbidden characters to Chinese", () => {
+    expect(invalidPath("Name contains characters that are not allowed: a/b")).toBe(
+      "标题无效：包含不允许的字符",
+    );
+  });
+
+  it("maps INVALID_PATH Windows reserved names to Chinese", () => {
+    expect(invalidPath("Name is reserved by Windows: CON")).toBe(
+      "标题无效：使用了 Windows 保留名称",
+    );
+  });
+
+  it("keeps the raw detail behind the title prefix for unlisted INVALID_PATH messages", () => {
+    expect(invalidPath("Something unexpected")).toBe("标题无效：Something unexpected");
+  });
+
+  it("strips the Rust Invalid path: wrapper before mapping known details", () => {
+    expect(invalidPath("Invalid path: Not a folder: \\\\?\\C:\\Notes\\gone.txt")).toBe(
+      "目标位置不可用，请重新打开文件夹",
+    );
+    expect(invalidPath("Invalid path: Name cannot be empty")).toBe("标题无效：标题不能为空");
+    expect(invalidPath("Invalid path: Name is too long")).toBe("标题无效：标题过长");
+    expect(invalidPath("Invalid path: Name is not allowed: .")).toBe(
+      "标题无效：不能为 . 或 ..，且不能以 . 结尾",
+    );
+    expect(invalidPath("Invalid path: Name contains characters that are not allowed: a/b")).toBe(
+      "标题无效：包含不允许的字符",
+    );
+    expect(invalidPath("Invalid path: Name is reserved by Windows: CON")).toBe(
+      "标题无效：使用了 Windows 保留名称",
+    );
+    expect(invalidPath("Invalid path: Something unexpected")).toBe(
+      "标题无效：Invalid path: Something unexpected",
+    );
   });
 
   it("falls back to the raw message for other errors", () => {

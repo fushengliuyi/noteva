@@ -151,7 +151,10 @@ export function untitledSeqOf(key: string): number | null {
 export interface UntitledSessionSeed {
   /** Suggested file name (defaults to `未命名-<seq>.md`). */
   fileName?: string;
-  /** Initial Markdown text (defaults to empty; non-empty marks the buffer dirty). */
+  /**
+   * Initial Markdown text (defaults to empty). Passing a seed always creates
+   * the buffer dirty, even when `content` is empty (template creation, E5).
+   */
   content?: string;
   /** UTF-8 byte length of `content`; defaults to 0 like an empty buffer. */
   sizeBytes?: number;
@@ -162,7 +165,9 @@ export function createUntitledSession(
   initial?: UntitledSessionSeed,
 ): DocumentSession {
   const content = initial?.content ?? "";
-  const isDirty = content.length > 0;
+  // Seeded buffers come from template creation: always start dirty, even for
+  // an empty render (zero-byte template or only `{{cursor}}`), per PRD §8.4/E5.
+  const isDirty = initial !== undefined;
   return {
     key: `untitled:${seq}`,
     path: null,
