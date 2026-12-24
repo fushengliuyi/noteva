@@ -46,6 +46,7 @@ import type {
   TrashSettings,
 } from "./commands";
 import { docPathKey } from "../core/paths";
+import { validateTemplateTitle } from "../core/template";
 
 declare global {
   interface Window {
@@ -175,6 +176,10 @@ const tauriClient: NotevaIpcClient = {
 
   createPathEntry(params) {
     return invoke<string>("create_path_entry", params);
+  },
+
+  createTemplateDocument(params) {
+    return invoke<string>("create_template_document", params);
   },
 
   revealInFileManager(path) {
@@ -409,6 +414,40 @@ function createBrowserPreviewClient(): NotevaIpcClient {
   );
   files.set(`${DEMO_FOLDER}/assets/old-diagram.png`, "not-a-real-png");
   files.set(`${DEMO_FOLDER}/sub/assets/old-sketch.jpg`, "not-a-real-jpg");
+  files.set(
+    `${DEMO_FOLDER}/模板/周报模板.md`,
+    [
+      "# {{title}}",
+      "",
+      "日期：{{date}}",
+      "",
+      "## 本周进展",
+      "",
+      "- ",
+      "",
+      "## 下周计划",
+      "",
+      "- ",
+      "",
+    ].join("\n"),
+  );
+  files.set(
+    `${DEMO_FOLDER}/模板/会议纪要模板.md`,
+    [
+      "# {{title}}",
+      "",
+      "日期：{{date}} {{time}}",
+      "",
+      "## 议题与讨论",
+      "",
+      "- ",
+      "",
+      "## 待办事项",
+      "",
+      "- [ ] 事项 — 负责人 — 截止日期",
+      "",
+    ].join("\n"),
+  );
 
   const recents: RecentFile[] = [];
   const pinnedPaths: string[] = [];
@@ -1620,6 +1659,37 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       if (files.has(path)) throw new Error("已存在同名文件");
       files.set(path, "");
       const now = Date.now();
+      mtimes.set(path, now);
+      createdTimes.set(path, now);
+      rememberMockDirChain(path, false);
+      remember(path);
+      return path;
+    },
+
+    async createTemplateDocument({ parentDir, title, content }) {
+      const validation = validateTemplateTitle(title);
+      if (!validation.ok) {
+        throw mockTrashError("INVALID_PATH", validation.message);
+      }
+      const parent = cleanMockPath(parentDir);
+      if (!isMockPathAllowed(parent)) {
+        throw mockTrashError(
+          "PATH_OUTSIDE_WORKSPACE",
+          `Path access denied outside authorized workspace: ${parentDir}`,
+        );
+      }
+      if (!mockDirExists(parent)) {
+        throw mockTrashError("INVALID_PATH", `Not a folder: ${parent}`);
+      }
+      let fileName: string;
+      try {
+        fileName = mockUniqueName(parent, validation.fileName, "file");
+      } catch {
+        throw mockTrashError("NAME_CONFLICT", "目标位置同名项目过多，无法自动重命名");
+      }
+      const path = `${parent}/${fileName}`;
+      const now = Date.now();
+      files.set(path, content);
       mtimes.set(path, now);
       createdTimes.set(path, now);
       rememberMockDirChain(path, false);

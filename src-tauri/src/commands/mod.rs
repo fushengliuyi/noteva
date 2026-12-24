@@ -2,6 +2,7 @@ pub mod comments;
 pub mod paths;
 pub mod picker;
 pub mod session;
+pub mod templates;
 pub mod trash;
 pub mod window;
 

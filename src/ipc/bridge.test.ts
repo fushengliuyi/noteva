@@ -583,3 +583,82 @@ describe("browser mock recycle bin", () => {
     expect(await ipc.listTrash()).toEqual([]);
   });
 });
+
+describe("browser mock document templates", () => {
+  it("creates a template document with exact content and refreshes the tree", async () => {
+    const content = "# 模板测试 创建\n\n日期：2026-12-25\n";
+    const created = await ipc.createTemplateDocument({
+      parentDir: "F:/Notes",
+      title: "模板测试 创建",
+      content,
+    });
+    expect(created).toBe("F:/Notes/模板测试 创建.md");
+    const doc = await ipc.readDocument(created);
+    expect(doc.content).toBe(content);
+    expect(await ipc.readNotePreview(created)).toBe(content);
+    const tree = await ipc.scanFolder("F:/Notes");
+    expect(tree.map((node) => node.name)).toContain("模板测试 创建.md");
+  });
+
+  it("auto-renames conflicts with (2) and leaves existing files untouched", async () => {
+    const first = await ipc.createTemplateDocument({
+      parentDir: "F:/Notes",
+      title: "模板测试 冲突",
+      content: "first",
+    });
+    const second = await ipc.createTemplateDocument({
+      parentDir: "F:/Notes",
+      title: "模板测试 冲突",
+      content: "second",
+    });
+    // A title that already ends in .md is kept as-is; the conflict still renames.
+    const third = await ipc.createTemplateDocument({
+      parentDir: "F:/Notes",
+      title: "模板测试 冲突.md",
+      content: "third",
+    });
+    expect(first).toBe("F:/Notes/模板测试 冲突.md");
+    expect(second).toBe("F:/Notes/模板测试 冲突 (2).md");
+    expect(third).toBe("F:/Notes/模板测试 冲突 (3).md");
+    expect((await ipc.readDocument(first)).content).toBe("first");
+    expect((await ipc.readDocument(second)).content).toBe("second");
+  });
+
+  it("creates inside a subfolder and rejects invalid titles or unauthorized parents", async () => {
+    const created = await ipc.createTemplateDocument({
+      parentDir: "F:/Notes/scripts",
+      title: "模板测试 子目录",
+      content: "sub",
+    });
+    expect(created).toBe("F:/Notes/scripts/模板测试 子目录.md");
+
+    for (const title of ["", "   ", "a/b", "CON", "模板测试."]) {
+      await expect(
+        ipc.createTemplateDocument({ parentDir: "F:/Notes", title, content: "x" }),
+      ).rejects.toMatchObject({ code: "INVALID_PATH" });
+    }
+
+    const outside = await ipc
+      .createTemplateDocument({ parentDir: "C:/Windows", title: "模板测试 越权", content: "x" })
+      .catch((err: unknown) => err);
+    expect(outside).toMatchObject({ code: "PATH_OUTSIDE_WORKSPACE" });
+
+    const tree = await ipc.scanFolder("F:/Notes");
+    const names = tree.map((node) => node.name);
+    expect(names).not.toContain("模板测试 越权.md");
+    expect(names).not.toContain("模板测试.md");
+  });
+
+  it("exposes demo templates under the 模板 folder and reads their preview", async () => {
+    const tree = await ipc.scanFolder("F:/Notes");
+    const templateDir = tree.find((node) => node.isDir && node.name === "模板");
+    expect(templateDir).toBeTruthy();
+    const childNames = (templateDir?.children ?? []).map((node) => node.name);
+    expect(childNames).toContain("周报模板.md");
+    expect(childNames).toContain("会议纪要模板.md");
+
+    const preview = await ipc.readNotePreview("F:/Notes/模板/周报模板.md");
+    expect(preview).toContain("# {{title}}");
+    expect(preview).toContain("{{date}}");
+  });
+});

@@ -40,6 +40,8 @@ pub enum AppError {
     TrashInvalidRetention,
     #[error("回收站操作失败：{0}")]
     TrashIoError(String),
+    #[error("目标位置同名项目过多，无法自动重命名")]
+    NameConflict,
     #[error("Symlink target does not exist: {0}")]
     BrokenSymlink(String),
     #[error("Clipboard error: {0}")]
@@ -91,6 +93,7 @@ impl Serialize for AppError {
             AppError::TrashConflict => ("TRASH_CONFLICT", None),
             AppError::TrashInvalidRetention => ("TRASH_INVALID_RETENTION", None),
             AppError::TrashIoError(_) => ("TRASH_IO_ERROR", None),
+            AppError::NameConflict => ("NAME_CONFLICT", None),
             AppError::BrokenSymlink(_) => ("BROKEN_SYMLINK", None),
             AppError::Clipboard(_) => ("CLIPBOARD_ERROR", None),
             AppError::LockPoisoned => ("LOCK_POISONED", None),
@@ -163,5 +166,13 @@ mod tests {
             assert_eq!(value["message"], message);
             assert!(value["diskSha256"].is_null());
         }
+    }
+
+    #[test]
+    fn name_conflict_serializes_with_stable_code() {
+        let value = serde_json::to_value(AppError::NameConflict).unwrap();
+        assert_eq!(value["code"], "NAME_CONFLICT");
+        assert_eq!(value["message"], "目标位置同名项目过多，无法自动重命名");
+        assert!(value["diskSha256"].is_null());
     }
 }

@@ -198,6 +198,7 @@ pub fn run() {
             commands::comments::delete_comment,
             commands::comments::relocate_comment,
             commands::comments::list_folder_comments,
+            commands::templates::create_template_document,
             commands::trash::trash_entry,
             commands::trash::list_trash,
             commands::trash::restore_trash,

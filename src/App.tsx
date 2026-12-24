@@ -25,6 +25,7 @@ import { Sidebar } from "./components/Sidebar";
 import { SplitDivider } from "./components/SplitDivider";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
+import { TemplatePickerModal } from "./components/TemplatePickerModal";
 import { ToastHost } from "./components/ToastHost";
 import { TrashPanel } from "./components/TrashPanel";
 import { UpdateModal } from "./components/UpdateModal";
@@ -74,6 +75,12 @@ export function App() {
   const [trashVersion, setTrashVersion] = useState(0);
   const openTrashPanel = useCallback(() => setTrashOpen(true), []);
   const closeTrashPanel = useCallback(() => setTrashOpen(false), []);
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
+  const openTemplatePicker = useCallback(() => setTemplatePickerOpen(true), []);
+  const closeTemplatePicker = useCallback(
+    () => setTemplatePickerOpen(false),
+    [],
+  );
   const handleTrashChanged = useCallback(
     () => setTrashVersion((value) => value + 1),
     [],
@@ -191,6 +198,7 @@ export function App() {
     openPath,
     openFolderPath,
     handleNewUntitled,
+    handleCreateFromTemplate,
     handleOpenFileDialog,
     handleOpenFolderDialog,
     handleCloseFolder,
@@ -810,6 +818,15 @@ export function App() {
       keywords: ["new", "xinjian", "ctrl+n"],
       shortcut: "Ctrl+N",
       run: handleNewUntitled,
+    },
+    {
+      id: "palette.new-from-template",
+      title: "从模板新建…",
+      keywords: ["模板", "从模板新建", "template", "moban", "new from template"],
+      run: () => {
+        setCommandPaletteOpen(false);
+        setTemplatePickerOpen(true);
+      },
     },
     {
       id: "palette.open-file",
@@ -1498,6 +1515,7 @@ export function App() {
           onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
           onOpenUpdate={() => setUpdateOpen(true)}
           onOpenTrash={openTrashPanel}
+          onOpenTemplates={openTemplatePicker}
         />
         )}
       </main>
@@ -1599,6 +1617,17 @@ export function App() {
             if (!unusedTrashing) setUnusedScan(null);
           }}
           onConfirm={(relPaths) => void handleTrashUnusedAssets(relPaths)}
+        />
+      )}
+
+      {templatePickerOpen && (
+        <TemplatePickerModal
+          folder={folder}
+          tree={tree}
+          activePath={activeSession?.path ?? null}
+          refreshFolder={refreshFolder}
+          onClose={closeTemplatePicker}
+          onCreate={handleCreateFromTemplate}
         />
       )}
 

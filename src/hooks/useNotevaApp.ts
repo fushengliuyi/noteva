@@ -21,6 +21,10 @@ import {
   setOutlinePanelVisible,
 } from "../core/outline";
 import { chooseAction, confirmAction } from "../components/ConfirmDialog";
+import type {
+  TemplateCreateOutcome,
+  TemplateCreateRequest,
+} from "../components/TemplatePickerModal";
 import {
   prepareSessionForClose,
   prepareWindowClose,
@@ -125,6 +129,7 @@ import type {
   TrashRetentionDays,
 } from "../ipc/commands";
 import { trashErrorMessage } from "../core/trashUtils";
+import { templateCreateErrorText } from "../core/template";
 import {
   CLOSED_TAB_STACK_LIMIT,
   DROPPABLE_IMAGE_EXTS,
@@ -2064,6 +2069,82 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     pushPaneHistory,
   ]);
 
+  /**
+   * Create a document from a template (#63). With a folder open the Rust
+   * command writes a collision-free `<title>.md` atomically; without one the
+   * rendered content becomes a dirty untitled buffer (nothing touches disk).
+   * Errors are toasted once here and returned for the modal's inline alert.
+   */
+  const handleCreateFromTemplate = useCallback(
+    async (request: TemplateCreateRequest): Promise<TemplateCreateOutcome> => {
+      const currentFolder = folderRef.current;
+      try {
+        if (currentFolder) {
+          const parentDir = joinFolderPath(currentFolder.path, request.targetRelDir);
+          const created = await ipc.createTemplateDocument({
+            parentDir,
+            title: request.title,
+            content: request.content,
+          });
+          await refreshFolder(currentFolder.path);
+          const opened = await openPath(created);
+          const finalName =
+            created.replace(/\\/g, "/").split("/").pop() || request.fileName;
+          if (!opened) {
+            showToast(
+              `已从模板新建「${finalName}」，但无法打开该文档`,
+              undefined,
+              { type: "error" },
+            );
+            return { ok: true };
+          }
+          if (readingMode) setReadingMode(false);
+          showToast(`已从模板新建「${finalName}」`);
+          return { ok: true };
+        }
+
+        flushPendingContent();
+        clearJumpStates();
+        const seq = untitledSeqRef.current + 1;
+        untitledSeqRef.current = seq;
+        const session = createUntitledSession(seq, {
+          fileName: request.fileName,
+          content: request.content,
+          sizeBytes: new TextEncoder().encode(request.content).length,
+        });
+        const paneId = paneLayoutRef.current.activePane;
+        setTabs((prev) => [...prev, session]);
+        pushPaneHistory(paneId, {
+          tabKey: session.key,
+          path: null,
+          scrollTop: 0,
+          target: null,
+        });
+        applyPaneLayout((layout) =>
+          addTabToPane(layout, layout.activePane, session.key),
+        );
+        setMarkdownSourceMode(false);
+        if (readingMode) setReadingMode(false);
+        showToast("已创建未命名文档，按 Ctrl+S 保存");
+        return { ok: true };
+      } catch (err) {
+        const message = templateCreateErrorText(err);
+        showToast(`新建失败：${message}`, undefined, { type: "error" });
+        return { ok: false, message };
+      }
+    },
+    [
+      applyPaneLayout,
+      clearJumpStates,
+      flushPendingContent,
+      openPath,
+      pushPaneHistory,
+      readingMode,
+      refreshFolder,
+      showToast,
+    ],
+  );
+
   const handleOpenFileDialog = useCallback(async () => {
     try {
       const picked = await ipc.pickOpenFile();
@@ -3486,6 +3567,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     cycleTab,
     reopenClosedTab,
     handleNewUntitled,
+    handleCreateFromTemplate,
     handleOpenFileDialog,
     handleOpenFolderDialog,
     handleCloseFolder,

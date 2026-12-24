@@ -442,6 +442,9 @@
   bottom: 30px;
   z-index: 70;
   width: 208px;
+  max-height: calc(100vh - 60px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 5px;
   background: var(--bg-elevated);
   border: 0.5px solid var(--ring-hairline);

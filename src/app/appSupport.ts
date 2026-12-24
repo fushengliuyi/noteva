@@ -148,23 +148,37 @@ export function untitledSeqOf(key: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-export function createUntitledSession(seq: number): DocumentSession {
+export interface UntitledSessionSeed {
+  /** Suggested file name (defaults to `未命名-<seq>.md`). */
+  fileName?: string;
+  /** Initial Markdown text (defaults to empty; non-empty marks the buffer dirty). */
+  content?: string;
+  /** UTF-8 byte length of `content`; defaults to 0 like an empty buffer. */
+  sizeBytes?: number;
+}
+
+export function createUntitledSession(
+  seq: number,
+  initial?: UntitledSessionSeed,
+): DocumentSession {
+  const content = initial?.content ?? "";
+  const isDirty = content.length > 0;
   return {
     key: `untitled:${seq}`,
     path: null,
-    fileName: `未命名-${seq}.md`,
+    fileName: initial?.fileName ?? `未命名-${seq}.md`,
     extension: "md",
     editorKind: "md",
-    content: "",
+    content,
     diskSha256: "",
     encoding: "utf-8",
     eol: "lf",
-    sizeBytes: 0,
+    sizeBytes: initial?.sizeBytes ?? 0,
     isLargeFile: false,
-    isDirty: false,
+    isDirty,
     pinned: false,
     reloadVersion: 0,
-    saveState: "clean",
+    saveState: isDirty ? "dirty" : "clean",
     lastSavedAt: null,
   };
 }

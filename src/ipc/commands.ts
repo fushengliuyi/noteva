@@ -239,6 +239,16 @@ export interface NotevaIpcClient {
     name: string;
     kind: "file" | "folder";
   }): Promise<string>;
+  /**
+   * Create a Markdown document from a template inside an authorized folder:
+   * writes `content` (UTF-8, LF) to a collision-free `<title>.md` without
+   * overwriting existing files, and returns the display path of the new file.
+   */
+  createTemplateDocument(params: {
+    parentDir: string;
+    title: string;
+    content: string;
+  }): Promise<string>;
   /** Reveal an authorized file or folder in the OS file manager. */
   revealInFileManager(path: string): Promise<void>;
   /**

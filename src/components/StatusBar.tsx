@@ -9,6 +9,7 @@ import {
   Code2,
   Copy,
   FileDown,
+  FilePlus2,
   FileText,
   FolderOpen,
   Info,
@@ -87,6 +88,7 @@ interface StatusBarProps {
   onToggleAutoCheckUpdates: () => void;
   onOpenUpdate: () => void;
   onOpenTrash: () => void;
+  onOpenTemplates: () => void;
 }
 
 const THEME_LABELS: Record<ThemeMode, string> = {
@@ -186,6 +188,7 @@ export function StatusBar({
   onToggleAutoCheckUpdates,
   onOpenUpdate,
   onOpenTrash,
+  onOpenTemplates,
 }: StatusBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -343,6 +346,12 @@ export function StatusBar({
 
           {menuOpen && (
             <div className="status-menu" role="menu">
+              <div className="status-menu-section">新建</div>
+              <button type="button" onClick={runAndClose(onOpenTemplates)}>
+                <FilePlus2 size={13} />
+                <span>从模板新建…</span>
+              </button>
+              <div className="status-menu-divider" />
               {session && (
                 <>
                   <div className="status-menu-section">文档</div>

@@ -787,7 +787,7 @@ const RESERVED_WINDOWS_NAMES: &[&str] = &[
 /// Blocks path separators, control characters, reserved device names, and the
 /// trailing dots/spaces Windows silently strips (which would make the created
 /// path differ from what the user asked for).
-fn validate_entry_name(name: &str) -> Result<String, AppError> {
+pub(crate) fn validate_entry_name(name: &str) -> Result<String, AppError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidPath("Name cannot be empty".to_string()));

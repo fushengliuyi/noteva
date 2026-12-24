@@ -360,6 +360,115 @@ pub fn write_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> 
     write_bytes_atomic(target, bytes)
 }
 
+/// Result of a non-overwriting create. `AlreadyExists` means the caller may
+/// try the next candidate name; an existing file is never touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateOutcome {
+    Created,
+    AlreadyExists,
+}
+
+/// Why `hard_link` could not publish a new file. Any failure other than the
+/// target already existing is reported as `Unsupported` so the caller falls
+/// back to `create_file_new_direct` (e.g. exFAT/FAT32 volumes without hard
+/// links); the fallback then surfaces the real I/O error if the cause wasn't
+/// actually a missing capability.
+#[derive(Debug)]
+pub enum LinkError {
+    Unsupported,
+}
+
+/// Temp file prepared for `hard_link` publication, with its cleanup guard.
+/// Dropping it removes the `.noteva-tmp-*` file, whether the publish
+/// succeeded, the target already existed, or an error occurred.
+pub struct PendingNewFile {
+    path: PathBuf,
+    _guard: TempFileGuard,
+}
+
+impl PendingNewFile {
+    /// Path of the prepared temp file, to pass to [`publish_new_file_link`].
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Create-new preparation (PM ruling E1, main path): write `content` to a
+/// fresh `.noteva-tmp-<uuid>` in `parent`, fsync it and close the handle. The
+/// returned value owns a `TempFileGuard`, so no early return or panic leaves a
+/// temp file behind. Publish it with [`publish_new_file_link`]; on
+/// `AlreadyExists` the same temp file can be retried against the next
+/// candidate name.
+pub fn prepare_new_file_temp(parent: &Path, content: &[u8]) -> Result<PendingNewFile, AppError> {
+    let temp_path = parent.join(format!(".noteva-tmp-{}", Uuid::new_v4()));
+    let mut temp_file: File = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)?;
+    let guard = TempFileGuard::new(temp_path.clone());
+    temp_file.write_all(content)?;
+    temp_file.sync_all()?;
+    drop(temp_file);
+    Ok(PendingNewFile {
+        path: temp_path,
+        _guard: guard,
+    })
+}
+
+/// Publish a prepared temp file under `target` with `fs::hard_link`, which is
+/// atomic and never overwrites: an existing target yields
+/// `Ok(CreateOutcome::AlreadyExists)`. Any other link failure is reported as
+/// `LinkError::Unsupported` for the caller to retry via `create_file_new_direct`.
+pub fn publish_new_file_link(temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+    match fs::hard_link(temp, target) {
+        Ok(()) => Ok(CreateOutcome::Created),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(CreateOutcome::AlreadyExists)
+        }
+        Err(_) => Err(LinkError::Unsupported),
+    }
+}
+
+/// Fallback path for volumes without hard links: create `target` exclusively
+/// with `create_new`, write `content` and fsync. Never overwrites; if the
+/// write or sync fails the freshly created target is removed (best effort)
+/// and the error is returned as `IO_ERROR`.
+pub(crate) fn create_file_new_direct(
+    target: &Path,
+    content: &[u8],
+) -> Result<CreateOutcome, AppError> {
+    create_file_new_direct_with(target, |file| {
+        file.write_all(content)?;
+        file.sync_all()
+    })
+}
+
+/// Testable core of [`create_file_new_direct`]; the injected writer lets tests
+/// exercise a failed write/sync without a full disk.
+fn create_file_new_direct_with<F>(target: &Path, write: F) -> Result<CreateOutcome, AppError>
+where
+    F: FnOnce(&mut File) -> std::io::Result<()>,
+{
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(CreateOutcome::AlreadyExists)
+        }
+        Err(err) => return Err(AppError::Io(err)),
+    };
+    let write_result = write(&mut file);
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(target);
+        return Err(AppError::Io(err));
+    }
+    Ok(CreateOutcome::Created)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Per-test-thread count of real temp-file writes, so tests can prove the
@@ -656,5 +765,113 @@ mod tests {
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(written.created_ms, created_ms(&metadata));
         cleanup(&path);
+    }
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("noteva-{tag}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn temp_leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".noteva-tmp-"))
+            .collect()
+    }
+
+    #[test]
+    fn prepare_and_link_publishes_without_leftovers() {
+        let dir = fresh_dir("newfile");
+        let pending = prepare_new_file_temp(&dir, b"hello\nworld").unwrap();
+        let temp_path = pending.path().to_path_buf();
+        assert!(temp_path.exists());
+        assert_eq!(temp_leftovers(&dir).len(), 1);
+
+        let target = dir.join("note.md");
+        assert!(matches!(
+            publish_new_file_link(pending.path(), &target),
+            Ok(CreateOutcome::Created)
+        ));
+        drop(pending);
+        assert_eq!(fs::read(&target).unwrap(), b"hello\nworld");
+        assert!(!temp_path.exists());
+        assert!(temp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_reports_existing_target_and_reuses_temp_for_next_candidate() {
+        let dir = fresh_dir("newfile-exists");
+        let first = dir.join("周报.md");
+        fs::write(&first, b"original bytes").unwrap();
+
+        let pending = prepare_new_file_temp(&dir, b"new content").unwrap();
+        assert!(matches!(
+            publish_new_file_link(pending.path(), &first),
+            Ok(CreateOutcome::AlreadyExists)
+        ));
+        // Existing file was never touched.
+        assert_eq!(fs::read(&first).unwrap(), b"original bytes");
+
+        // The same prepared temp file publishes under the next candidate name.
+        let second = dir.join("周报 (2).md");
+        assert!(matches!(
+            publish_new_file_link(pending.path(), &second),
+            Ok(CreateOutcome::Created)
+        ));
+        drop(pending);
+        assert_eq!(fs::read(&first).unwrap(), b"original bytes");
+        assert_eq!(fs::read(&second).unwrap(), b"new content");
+        assert!(temp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_an_unpublished_temp_leaves_nothing_behind() {
+        let dir = fresh_dir("newfile-drop");
+        let pending = prepare_new_file_temp(&dir, b"scratch").unwrap();
+        let temp_path = pending.path().to_path_buf();
+        assert!(temp_path.exists());
+        drop(pending);
+        assert!(!temp_path.exists());
+        assert!(temp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_file_new_direct_creates_and_never_overwrites() {
+        let dir = fresh_dir("newfile-direct");
+        let target = dir.join("plan.md");
+        assert!(matches!(
+            create_file_new_direct(&target, b"line one\n"),
+            Ok(CreateOutcome::Created)
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"line one\n");
+
+        assert!(matches!(
+            create_file_new_direct(&target, b"replacement"),
+            Ok(CreateOutcome::AlreadyExists)
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"line one\n");
+        assert!(temp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_file_new_direct_write_failure_removes_created_file() {
+        let dir = fresh_dir("newfile-direct-fail");
+        let target = dir.join("broken.md");
+        let err = create_file_new_direct_with(&target, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        assert!(matches!(err, AppError::Io(_)));
+        assert!(!target.exists());
+        assert!(temp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
