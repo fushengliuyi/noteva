@@ -11,6 +11,7 @@ import {
   FileDown,
   FilePlus2,
   FileText,
+  FolderInput,
   FolderOpen,
   Info,
   Keyboard,
@@ -89,6 +90,7 @@ interface StatusBarProps {
   onOpenUpdate: () => void;
   onOpenTrash: () => void;
   onOpenTemplates: () => void;
+  onOpenImportWizard: () => void;
 }
 
 const THEME_LABELS: Record<ThemeMode, string> = {
@@ -189,6 +191,7 @@ export function StatusBar({
   onOpenUpdate,
   onOpenTrash,
   onOpenTemplates,
+  onOpenImportWizard,
 }: StatusBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -350,6 +353,10 @@ export function StatusBar({
               <button type="button" onClick={runAndClose(onOpenTemplates)}>
                 <FilePlus2 size={13} />
                 <span>从模板新建…</span>
+              </button>
+              <button type="button" onClick={runAndClose(onOpenImportWizard)}>
+                <FolderInput size={13} />
+                <span>从其他应用导入…</span>
               </button>
               <div className="status-menu-divider" />
               {session && (

@@ -125,6 +125,112 @@ export interface MarkdownExportCopyParams {
   attachments: MarkdownExportAttachment[];
 }
 
+// ---- Migration import wizard (#58) ----------------------------------------
+
+export type ImportKind = "obsidian" | "logseq" | "markdown";
+export type ImportSkipReason =
+  | "app-config"
+  | "hidden"
+  | "ignored"
+  | "symlink"
+  | "too-large"
+  | "too-deep"
+  | "unreadable";
+
+export interface ImportSkippedEntry {
+  relPath: string;
+  reason: ImportSkipReason;
+  isDir: boolean;
+}
+
+export interface ImportConflictPreview {
+  /** Source files whose target relative path already exists as any entry. */
+  existingFileConflicts: number;
+  /** Real target directories that will be merged. */
+  existingDirMerges: number;
+  /** Target name is a file/link, or an intermediate directory is unsafe. */
+  targetUnsafeCount: number;
+  /** Final target path exceeds the Windows 259 UTF-16 limit (Windows only). */
+  tooLongPathCount: number;
+}
+
+export interface ImportAnalysis {
+  sourceDir: string;
+  kind: ImportKind;
+  markers: string[];
+  warnings: string[];
+  markdownCount: number;
+  markdownBytes: number;
+  imageCount: number;
+  attachmentCount: number;
+  attachmentBytes: number;
+  totalBytes: number;
+  dirCount: number;
+  hasImportable: boolean;
+  skipped: ImportSkippedEntry[];
+  skippedTotal: number;
+  skippedTruncated: boolean;
+  scanTruncated: boolean;
+  scanLimit: number;
+  conflict: ImportConflictPreview | null;
+}
+
+export interface ImportExecuteRequest {
+  jobId: string;
+  sourceDir: string;
+  targetDir: string;
+  skipExisting: boolean;
+}
+
+export type ImportFailureCode =
+  | "IO_ERROR"
+  | "NAME_CONFLICT"
+  | "SOURCE_CHANGED"
+  | "TARGET_UNSAFE"
+  | "PATH_TOO_LONG"
+  | "INVALID_NAME";
+
+export interface ImportFailure {
+  relPath: string;
+  code: ImportFailureCode;
+  message: string;
+}
+
+export interface ImportSummary {
+  jobId: string;
+  sourceDir: string;
+  targetDir: string;
+  kind: ImportKind;
+  cancelled: boolean;
+  abortedReason: "DISK_FULL" | null;
+  importedCount: number;
+  renamedCount: number;
+  renamedDirCount: number;
+  createdDirCount: number;
+  mergedDirCount: number;
+  skippedExistingCount: number;
+  skippedCount: number;
+  skipped: ImportSkippedEntry[];
+  skippedTruncated: boolean;
+  failed: ImportFailure[];
+  failedCount: number;
+  failedTruncated: boolean;
+  bytesCopied: number;
+  notProcessedCount: number;
+}
+
+export interface ImportProgress {
+  jobId: string;
+  phase: "scanning" | "copying";
+  processed: number;
+  total: number;
+  currentRelPath: string | null;
+  bytesDone: number;
+  bytesTotal: number;
+  renamedCount: number;
+  failedCount: number;
+}
+
 export interface CopiedImagePayload {
   width: number;
   height: number;
@@ -249,6 +355,23 @@ export interface NotevaIpcClient {
     title: string;
     content: string;
   }): Promise<string>;
+  /** Native folder picker for an import source; grants it without a recent entry. */
+  pickImportSourceFolder(): Promise<AuthorizedPath | null>;
+  /** Native folder picker for an external import target; grants the chosen folder. */
+  pickImportTargetFolder(): Promise<AuthorizedPath | null>;
+  /** Read-only source analysis; `targetDir` returns conflict previews when set. */
+  analyzeImportSource(
+    sourceDir: string,
+    targetDir: string | null,
+  ): Promise<ImportAnalysis>;
+  /** Run the import job; progress is delivered via `onImportProgress`. */
+  executeImport(request: ImportExecuteRequest): Promise<ImportSummary>;
+  /** Request cancellation of a running job; false when the job is unknown. */
+  cancelImport(jobId: string): Promise<boolean>;
+  /** Subscribe to `app:import-progress`; call the returned function to stop. */
+  onImportProgress(
+    listener: (progress: ImportProgress) => void,
+  ): Promise<() => void>;
   /** Reveal an authorized file or folder in the OS file manager. */
   revealInFileManager(path: string): Promise<void>;
   /**

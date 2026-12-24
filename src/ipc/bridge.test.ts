@@ -662,3 +662,277 @@ describe("browser mock document templates", () => {
     expect(preview).toContain("{{date}}");
   });
 });
+
+describe("browser mock import wizard", () => {
+  it("picks and analyzes the demo import source", async () => {
+    const source = await ipc.pickImportSourceFolder();
+    expect(source).toEqual({
+      path: "F:/导入演示/我的知识库",
+      isDir: true,
+      name: "我的知识库",
+    });
+
+    const analyzed = await ipc.analyzeImportSource(source!.path, null);
+    expect(analyzed.sourceDir).toBe("F:/导入演示/我的知识库");
+    expect(analyzed.kind).toBe("obsidian");
+    expect(analyzed.markers).toEqual([".obsidian/"]);
+    expect(analyzed.warnings).toEqual([]);
+    expect(analyzed.markdownCount).toBe(3);
+    expect(analyzed.imageCount).toBe(1);
+    expect(analyzed.attachmentCount).toBe(3);
+    expect(analyzed.dirCount).toBe(5);
+    expect(analyzed.hasImportable).toBe(true);
+    expect(analyzed.markdownBytes).toBeGreaterThan(0);
+    expect(analyzed.attachmentBytes).toBeGreaterThan(0);
+    expect(analyzed.totalBytes).toBe(
+      analyzed.markdownBytes + analyzed.attachmentBytes,
+    );
+    expect(analyzed.skippedTotal).toBe(8);
+    expect(analyzed.skippedTruncated).toBe(false);
+    expect(analyzed.scanTruncated).toBe(false);
+    expect(analyzed.scanLimit).toBe(50000);
+    expect(analyzed.conflict).toBeNull();
+    const reasons = analyzed.skipped.map((entry) => entry.reason);
+    expect(new Set(reasons)).toEqual(
+      new Set([
+        "app-config",
+        "hidden",
+        "ignored",
+        "symlink",
+        "too-large",
+        "too-deep",
+        "unreadable",
+      ]),
+    );
+    expect(
+      analyzed.skipped.filter((entry) => entry.reason === "app-config"),
+    ).toHaveLength(2);
+  });
+
+  it("validates source/target folder relations for analysis", async () => {
+    const root = await ipc.createPathEntry({
+      parentDir: "F:/Notes",
+      name: "mock-import-rel-root",
+      kind: "folder",
+    });
+    const inside = await ipc.createPathEntry({
+      parentDir: root,
+      name: "inside",
+      kind: "folder",
+    });
+
+    await expect(ipc.analyzeImportSource(root, root)).rejects.toMatchObject({
+      code: "IMPORT_ERROR",
+      message: "来源文件夹与目标文件夹不能是同一个文件夹",
+    });
+    await expect(ipc.analyzeImportSource(root, inside)).rejects.toMatchObject({
+      message: "目标文件夹不能位于来源文件夹内",
+    });
+    await expect(ipc.analyzeImportSource(inside, root)).rejects.toMatchObject({
+      message: "来源文件夹不能位于目标文件夹内",
+    });
+    await expect(
+      ipc.analyzeImportSource("F:/Notes/mock-import-missing", root),
+    ).rejects.toMatchObject({
+      message: "来源文件夹不存在或不是文件夹",
+    });
+    await expect(
+      ipc.analyzeImportSource(root, "F:/Notes/mock-import-rel-root/missing"),
+    ).rejects.toMatchObject({
+      message: "目标文件夹不存在或不是文件夹",
+    });
+
+    const sibling = await ipc.createPathEntry({
+      parentDir: "F:/Notes",
+      name: "mock-import-rel-target",
+      kind: "folder",
+    });
+    const valid = await ipc.analyzeImportSource(root, sibling);
+    expect(valid.kind).toBe("markdown");
+    expect(valid.hasImportable).toBe(false);
+    expect(valid.conflict).toEqual({
+      existingFileConflicts: 0,
+      existingDirMerges: 0,
+      targetUnsafeCount: 0,
+      tooLongPathCount: 0,
+    });
+  });
+
+  it("creates folder entries and exposes them in the mock tree", async () => {
+    const folderPath = await ipc.createPathEntry({
+      parentDir: "F:/Notes",
+      name: "mock-import-new-folder",
+      kind: "folder",
+    });
+    expect(folderPath).toBe("F:/Notes/mock-import-new-folder");
+
+    const tree = await ipc.scanFolder("F:/Notes");
+    const created = tree.find(
+      (node) => node.isDir && node.relPath === "mock-import-new-folder",
+    );
+    expect(created?.isDir).toBe(true);
+    expect(created?.name).toBe("mock-import-new-folder");
+
+    const child = await ipc.createPathEntry({
+      parentDir: folderPath,
+      name: "inside",
+      kind: "file",
+    });
+    expect(child).toBe("F:/Notes/mock-import-new-folder/inside.md");
+
+    await expect(
+      ipc.createPathEntry({
+        parentDir: "F:/Notes",
+        name: "mock-import-new-folder",
+        kind: "folder",
+      }),
+    ).rejects.toMatchObject({ code: "NAME_CONFLICT" });
+    await expect(
+      ipc.createPathEntry({
+        parentDir: "F:/Notes",
+        name: "bad/name",
+        kind: "folder",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_PATH" });
+    await expect(
+      ipc.createPathEntry({
+        parentDir: "F:/Notes",
+        name: "CON",
+        kind: "folder",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_PATH" });
+    await expect(
+      ipc.createPathEntry({
+        parentDir: "F:/Notes/mock-import-new-folder/inside.md",
+        name: "nested",
+        kind: "folder",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_PATH" });
+  });
+
+  it("executes an import with progress, conflict renames and skip-existing", async () => {
+    const source = await ipc.pickImportSourceFolder();
+    const target = await ipc.pickImportTargetFolder();
+    const targetDir = target!.path;
+    expect(targetDir).toBe("F:/导入演示/导入目标");
+
+    const events: import("./commands").ImportProgress[] = [];
+    const unlisten = await ipc.onImportProgress((progress) => {
+      events.push(progress);
+    });
+
+    const first = await ipc.executeImport({
+      jobId: "bridge-import-first",
+      sourceDir: source!.path,
+      targetDir,
+      skipExisting: false,
+    });
+    unlisten();
+
+    expect(first.jobId).toBe("bridge-import-first");
+    expect(first.targetDir).toBe(targetDir);
+    expect(first.kind).toBe("obsidian");
+    expect(first.cancelled).toBe(false);
+    expect(first.abortedReason).toBeNull();
+    expect(first.importedCount).toBe(6);
+    expect(first.renamedCount).toBe(0);
+    expect(first.createdDirCount).toBe(5);
+    expect(first.mergedDirCount).toBe(0);
+    expect(first.renamedDirCount).toBe(0);
+    expect(first.skippedExistingCount).toBe(0);
+    expect(first.skippedCount).toBe(8);
+    expect(first.failedCount).toBe(0);
+    expect(first.bytesCopied).toBeGreaterThan(0);
+    expect(first.notProcessedCount).toBe(0);
+
+    expect(events.every((event) => event.jobId === "bridge-import-first")).toBe(
+      true,
+    );
+    expect(events[0].phase).toBe("scanning");
+    const copying = events.filter((event) => event.phase === "copying");
+    expect(copying.length).toBeGreaterThanOrEqual(6);
+    const last = copying[copying.length - 1];
+    expect(last.processed).toBe(6);
+    expect(last.total).toBe(6);
+    expect(last.bytesDone).toBe(last.bytesTotal);
+    expect(last.bytesTotal).toBe(first.bytesCopied);
+
+    const copied = await ipc.readDocument(`${targetDir}/首页.md`);
+    expect(copied.content).toContain("欢迎来到我的知识库");
+    const tree = await ipc.scanFolder(targetDir);
+    const dirNames = tree.map((node) => node.name);
+    expect(dirNames).toContain("空目录");
+    expect(dirNames).toContain("项目");
+    expect(dirNames).toContain("附件");
+    expect(dirNames).toContain("旧库");
+
+    const conflicted = await ipc.analyzeImportSource(source!.path, targetDir);
+    expect(conflicted.conflict).toEqual({
+      existingFileConflicts: 6,
+      existingDirMerges: 5,
+      targetUnsafeCount: 0,
+      tooLongPathCount: 0,
+    });
+
+    const renamed = await ipc.executeImport({
+      jobId: "bridge-import-renamed",
+      sourceDir: source!.path,
+      targetDir,
+      skipExisting: false,
+    });
+    expect(renamed.importedCount).toBe(6);
+    expect(renamed.renamedCount).toBe(6);
+    expect(renamed.createdDirCount).toBe(0);
+    expect(renamed.mergedDirCount).toBe(5);
+    const renamedDoc = await ipc.readDocument(`${targetDir}/首页 (2).md`);
+    expect(renamedDoc.content).toContain("欢迎来到我的知识库");
+
+    const skipped = await ipc.executeImport({
+      jobId: "bridge-import-skip",
+      sourceDir: source!.path,
+      targetDir,
+      skipExisting: true,
+    });
+    expect(skipped.importedCount).toBe(0);
+    expect(skipped.renamedCount).toBe(0);
+    expect(skipped.skippedExistingCount).toBe(6);
+    expect(skipped.mergedDirCount).toBe(5);
+    expect(skipped.skippedCount).toBe(8);
+  });
+
+  it("stops delivering progress after unlisten", async () => {
+    const source = await ipc.pickImportSourceFolder();
+    const target = await ipc.pickImportTargetFolder();
+    let calls = 0;
+    const unlisten = await ipc.onImportProgress(() => {
+      calls += 1;
+    });
+    unlisten();
+    await ipc.executeImport({
+      jobId: "bridge-import-muted",
+      sourceDir: source!.path,
+      targetDir: target!.path,
+      skipExisting: true,
+    });
+    expect(calls).toBe(0);
+  });
+
+  it("cancels a running mock import and reports unprocessed files", async () => {
+    const source = await ipc.pickImportSourceFolder();
+    const target = await ipc.pickImportTargetFolder();
+    const jobId = "bridge-import-cancel";
+    const running = ipc.executeImport({
+      jobId,
+      sourceDir: source!.path,
+      targetDir: target!.path,
+      skipExisting: true,
+    });
+    const cancelRequested = await ipc.cancelImport(jobId);
+    expect(cancelRequested).toBe(true);
+    const result = await running;
+    expect(result.cancelled).toBe(true);
+    expect(result.importedCount).toBe(0);
+    expect(result.notProcessedCount).toBe(6);
+    expect(await ipc.cancelImport(jobId)).toBe(false);
+  });
+});

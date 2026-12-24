@@ -16,6 +16,7 @@ import { ConfirmHost } from "./components/ConfirmDialog";
 import { CommentsPanel } from "./components/CommentsPanel";
 import { ExportMarkdownModal } from "./components/ExportMarkdownModal";
 import { FolderCommentsDialog } from "./components/FolderCommentsDialog";
+import { ImportWizardModal } from "./components/ImportWizardModal";
 import { LogoMark } from "./components/LogoMark";
 import { OutlinePanel } from "./components/OutlinePanel";
 import { PanelResizer } from "./components/PanelResizer";
@@ -46,7 +47,12 @@ import {
 } from "./core/commentThreads";
 import { EditorHost, editorDocKey } from "./editors/EditorHost";
 import { ipc } from "./ipc/bridge";
-import type { CommentRecord, RestoreTrashPayload } from "./ipc/commands";
+import type {
+  CommentRecord,
+  ImportSummary,
+  RestoreTrashPayload,
+} from "./ipc/commands";
+import { isPathInsideFolder } from "./core/importWizard";
 import {
   IMAGE_PLACEMENT_LABELS,
   PANEL_MAX,
@@ -81,6 +87,9 @@ export function App() {
     () => setTemplatePickerOpen(false),
     [],
   );
+  const [importWizardOpen, setImportWizardOpen] = useState(false);
+  const openImportWizard = useCallback(() => setImportWizardOpen(true), []);
+  const closeImportWizard = useCallback(() => setImportWizardOpen(false), []);
   const handleTrashChanged = useCallback(
     () => setTrashVersion((value) => value + 1),
     [],
@@ -329,6 +338,16 @@ export function App() {
     void refreshPinnedFiles();
     void refreshSidebarSortPrefs();
   };
+
+  const handleImportCompleted = useCallback(
+    async (_summary: ImportSummary, targetDir: string) => {
+      if (folder && isPathInsideFolder(folder.path, targetDir)) {
+        await refreshFolder(folder.path);
+      }
+      void refreshRecents();
+    },
+    [folder, refreshFolder, refreshRecents],
+  );
 
   // Source view has no ProseMirror decorations: a pending locate request that
   // targets the active Markdown source editor is explained and consumed here.
@@ -826,6 +845,25 @@ export function App() {
       run: () => {
         setCommandPaletteOpen(false);
         setTemplatePickerOpen(true);
+      },
+    },
+    {
+      id: "palette.import-other-app",
+      title: "从其他应用导入…",
+      keywords: [
+        "导入",
+        "迁移",
+        "从其他应用导入",
+        "import",
+        "obsidian",
+        "logseq",
+        "typora",
+        "ia writer",
+        "daoru",
+      ],
+      run: () => {
+        setCommandPaletteOpen(false);
+        setImportWizardOpen(true);
       },
     },
     {
@@ -1516,6 +1554,7 @@ export function App() {
           onOpenUpdate={() => setUpdateOpen(true)}
           onOpenTrash={openTrashPanel}
           onOpenTemplates={openTemplatePicker}
+          onOpenImportWizard={openImportWizard}
         />
         )}
       </main>
@@ -1628,6 +1667,17 @@ export function App() {
           refreshFolder={refreshFolder}
           onClose={closeTemplatePicker}
           onCreate={handleCreateFromTemplate}
+        />
+      )}
+
+      {importWizardOpen && (
+        <ImportWizardModal
+          folder={folder}
+          tree={tree}
+          refreshFolder={refreshFolder}
+          openFolderPath={openFolderPath}
+          onImported={handleImportCompleted}
+          onClose={closeImportWizard}
         />
       )}
 

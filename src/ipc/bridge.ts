@@ -35,6 +35,14 @@ import type {
   EmptyTrashPayload,
   FolderCommentGroup,
   FolderCommentsResult,
+  ImportAnalysis,
+  ImportConflictPreview,
+  ImportExecuteRequest,
+  ImportFailure,
+  ImportKind,
+  ImportProgress,
+  ImportSkippedEntry,
+  ImportSummary,
   MarkdownExportLocation,
   MarkdownExportPayload,
   NotevaIpcClient,
@@ -46,6 +54,7 @@ import type {
   TrashSettings,
 } from "./commands";
 import { docPathKey } from "../core/paths";
+import { validateImportFolderName } from "../core/importWizard";
 import { validateTemplateTitle } from "../core/template";
 
 declare global {
@@ -180,6 +189,38 @@ const tauriClient: NotevaIpcClient = {
 
   createTemplateDocument(params) {
     return invoke<string>("create_template_document", params);
+  },
+
+  pickImportSourceFolder() {
+    return invoke<AuthorizedPath | null>("pick_import_source_folder");
+  },
+
+  pickImportTargetFolder() {
+    return invoke<AuthorizedPath | null>("pick_import_target_folder");
+  },
+
+  analyzeImportSource(sourceDir, targetDir) {
+    return invoke<ImportAnalysis>("analyze_import_source", {
+      sourceDir,
+      targetDir,
+    });
+  },
+
+  executeImport(request) {
+    return invoke<ImportSummary>("execute_import", { request });
+  },
+
+  cancelImport(jobId) {
+    return invoke<boolean>("cancel_import", { jobId });
+  },
+
+  async onImportProgress(listener) {
+    const { listen } = await import("@tauri-apps/api/event");
+    const unlisten = await listen<ImportProgress>(
+      "app:import-progress",
+      (event) => listener(event.payload),
+    );
+    return unlisten;
   },
 
   revealInFileManager(path) {
@@ -456,6 +497,8 @@ function createBrowserPreviewClient(): NotevaIpcClient {
   // In-memory stand-in for file mtimes so the mock payloads stay complete.
   const mtimes = new Map<string, number>();
   const createdTimes = new Map<string, number>();
+  // Display-cased directory paths keyed by normalized path (empty folders too).
+  const mockDirNames = new Map<string, string>();
   {
     const base = Date.now() - 7 * 24 * 60 * 60 * 1000;
     let seq = 1;
@@ -498,7 +541,8 @@ function createBrowserPreviewClient(): NotevaIpcClient {
             children: null,
           });
         } else {
-          let dir = dirs.get(prefix);
+          const dirKey = prefix.toLowerCase();
+          let dir = dirs.get(dirKey);
           if (!dir) {
             dir = {
               name: part,
@@ -508,12 +552,40 @@ function createBrowserPreviewClient(): NotevaIpcClient {
               modifiedMs: 0,
               children: [],
             };
-            dirs.set(prefix, dir);
+            dirs.set(dirKey, dir);
             children.push(dir);
           }
           children = dir.children!;
         }
       });
+    }
+    const rootClean = root.replace(/\\/g, "/").replace(/\/+$/, "");
+    const rootKey = rootClean.toLowerCase();
+    for (const [dirKey, display] of Array.from(mockDirNames.entries())) {
+      if (!dirKey.startsWith(`${rootKey}/`)) continue;
+      const displayClean = display.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!displayClean.toLowerCase().startsWith(`${rootKey}/`)) continue;
+      const rel = displayClean.slice(rootClean.length + 1);
+      let children = out;
+      let prefix = "";
+      for (const part of rel.split("/").filter(Boolean)) {
+        prefix = prefix ? `${prefix}/${part}` : part;
+        const key = prefix.toLowerCase();
+        let dir = dirs.get(key);
+        if (!dir) {
+          dir = {
+            name: part,
+            relPath: prefix,
+            isDir: true,
+            fileType: null,
+            modifiedMs: 0,
+            children: [],
+          };
+          dirs.set(key, dir);
+          children.push(dir);
+        }
+        children = dir.children!;
+      }
     }
     const finish = (nodes: FileNode[]): number => {
       let newest = 0;
@@ -653,7 +725,9 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     let current = cleanMockPath(path);
     if (!includeSelf) current = parentMockPath(current);
     while (current) {
-      mockKnownDirs.add(normalizeMockPath(current));
+      const dirKey = normalizeMockPath(current);
+      mockKnownDirs.add(dirKey);
+      if (!mockDirNames.has(dirKey)) mockDirNames.set(dirKey, current);
       const parent = parentMockPath(current);
       if (!parent || parent === current) break;
       current = parent;
@@ -775,6 +849,507 @@ function createBrowserPreviewClient(): NotevaIpcClient {
   const mockCanRestoreInPlace = (entry: TrashEntry) => {
     const parent = parentMockPath(entry.originalPath);
     return parent.length > 0 && mockDirExists(parent) && isMockPathAllowed(parent);
+  };
+
+  // ---- Browser-preview migration import wizard -------------------------
+  const DEMO_IMPORT_SOURCE_PATH = "F:/导入演示/我的知识库";
+  const DEMO_IMPORT_TARGET_PATH = "F:/导入演示/导入目标";
+  const MOCK_IMPORT_STEP_DELAY_MS = 25;
+  const MOCK_IMPORT_IMAGE_EXTS = new Set([
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "svg",
+    "avif",
+    "ico",
+    "tif",
+    "tiff",
+    "heic",
+    "heif",
+  ]);
+  interface MockImportSourceFile {
+    relPath: string;
+    content: string;
+  }
+  interface MockImportSourceDir {
+    relPath: string;
+  }
+  interface MockImportSource {
+    files: MockImportSourceFile[];
+    dirs: MockImportSourceDir[];
+    skipped: ImportSkippedEntry[];
+    kind?: ImportKind;
+    markers?: string[];
+  }
+  const mockImportSources = new Map<string, MockImportSource>();
+  {
+    const demo: MockImportSource = {
+      kind: "obsidian",
+      markers: [".obsidian/"],
+      dirs: [
+        { relPath: "项目" },
+        { relPath: "项目/附件" },
+        { relPath: "附件" },
+        { relPath: "旧库" },
+        { relPath: "空目录" },
+      ],
+      files: [
+        {
+          relPath: "首页.md",
+          content:
+            "# 首页\n\n欢迎来到我的知识库，这里是导入演示用的示例笔记。\n\n- [[项目/计划]]\n- [[项目/设计稿]]\n",
+        },
+        {
+          relPath: "项目/计划.md",
+          content: "# 计划\n\n- [ ] 整理笔记\n- [ ] 归档附件\n",
+        },
+        {
+          relPath: "项目/设计稿.md",
+          content: "# 设计稿\n\n> 记录迁移后的界面思路。\n",
+        },
+        {
+          relPath: "项目/附件/示意图.png",
+          content: "mock-png-bytes",
+        },
+        {
+          relPath: "附件/资料.pdf",
+          content: "%PDF-1.4 mock attachment",
+        },
+        {
+          relPath: "旧库/数据.canvas",
+          content: '{"nodes":[]}',
+        },
+      ],
+      skipped: [
+        { relPath: ".obsidian", reason: "app-config", isDir: true },
+        { relPath: ".trash", reason: "app-config", isDir: true },
+        { relPath: ".secret.md", reason: "hidden", isDir: false },
+        { relPath: "node_modules", reason: "ignored", isDir: true },
+        { relPath: "旧库/链接.md", reason: "symlink", isDir: false },
+        { relPath: "旧库/超大附件.bin", reason: "too-large", isDir: false },
+        { relPath: "旧库/深层", reason: "too-deep", isDir: true },
+        { relPath: "旧库/无权限", reason: "unreadable", isDir: true },
+      ],
+    };
+    mockImportSources.set(normalizeMockPath(DEMO_IMPORT_SOURCE_PATH), demo);
+  }
+
+  const mockEncoder = new TextEncoder();
+  const mockByteLength = (text: string) => mockEncoder.encode(text).length;
+  const mockLastSegment = (relPath: string) => {
+    const parts = relPath.split("/");
+    return parts[parts.length - 1] ?? relPath;
+  };
+  const mockExtensionOfName = (name: string): string => {
+    const dot = name.lastIndexOf(".");
+    return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : "";
+  };
+  const mockRelPathCompare = (a: string, b: string) =>
+    a < b ? -1 : a > b ? 1 : 0;
+  const mockEntryKind = (path: string): "none" | "file" | "dir" => {
+    const clean = cleanMockPath(path);
+    const key = normalizeMockPath(clean);
+    if (!key) return "none";
+    for (const fileKey of files.keys()) {
+      if (normalizeMockPath(fileKey) === key) return "file";
+    }
+    if (
+      mockKnownDirs.has(key) ||
+      mockAllowedFolders.some((folder) => normalizeMockPath(folder) === key)
+    ) {
+      return "dir";
+    }
+    const prefix = `${key}/`;
+    for (const fileKey of files.keys()) {
+      if (normalizeMockPath(fileKey).startsWith(prefix)) return "dir";
+    }
+    return "none";
+  };
+  const collectMockImportSource = (sourceDir: string): MockImportSource => {
+    const clean = cleanMockPath(sourceDir);
+    const virtual = mockImportSources.get(normalizeMockPath(clean));
+    if (virtual) return virtual;
+    const prefix = `${normalizeMockPath(clean)}/`;
+    const dirSet = new Set<string>();
+    const out: MockImportSourceFile[] = [];
+    for (const [path, content] of files) {
+      if (!normalizeMockPath(path).startsWith(prefix)) continue;
+      const rel = cleanMockPath(path).slice(clean.length + 1);
+      if (!rel) continue;
+      out.push({ relPath: rel, content });
+      const parts = rel.split("/");
+      for (let i = 1; i < parts.length; i += 1) {
+        dirSet.add(parts.slice(0, i).join("/"));
+      }
+    }
+    return {
+      files: out.sort((a, b) => mockRelPathCompare(a.relPath, b.relPath)),
+      dirs: Array.from(dirSet)
+        .sort(mockRelPathCompare)
+        .map((relPath) => ({ relPath })),
+      skipped: [],
+    };
+  };
+  const detectMockImportKind = (
+    source: MockImportSource,
+  ): { kind: ImportKind; markers: string[]; warnings: string[] } => {
+    if (source.kind) {
+      return { kind: source.kind, markers: source.markers ?? [], warnings: [] };
+    }
+    const topDirs = new Set(
+      source.dirs
+        .map((dir) => dir.relPath)
+        .filter((rel) => !rel.includes("/"))
+        .map((name) => name.toLowerCase()),
+    );
+    const hasObsidian = topDirs.has(".obsidian");
+    const hasLogseqA = topDirs.has("logseq");
+    const hasLogseqB = topDirs.has("pages") && topDirs.has("journals");
+    if (hasObsidian) {
+      const warnings: string[] = [];
+      if (hasLogseqA || hasLogseqB) {
+        warnings.push(
+          "同时检测到 .obsidian/ 与 Logseq 标记，按 Obsidian 库处理；logseq/ 将作为普通文件夹导入",
+        );
+      }
+      return { kind: "obsidian", markers: [".obsidian/"], warnings };
+    }
+    if (hasLogseqA) {
+      return { kind: "logseq", markers: ["logseq/"], warnings: [] };
+    }
+    if (hasLogseqB) {
+      return { kind: "logseq", markers: ["pages/", "journals/"], warnings: [] };
+    }
+    return { kind: "markdown", markers: [], warnings: [] };
+  };
+  const assertMockImportRelation = (sourceDir: string, targetDir: string) => {
+    const cleanSource = cleanMockPath(sourceDir);
+    const cleanTarget = cleanMockPath(targetDir);
+    const sourceKey = normalizeMockPath(cleanSource);
+    const targetKey = normalizeMockPath(cleanTarget);
+    const sourceExists =
+      mockImportSources.has(sourceKey) || mockEntryKind(cleanSource) === "dir";
+    if (!sourceExists) {
+      throw mockTrashError("IMPORT_ERROR", "来源文件夹不存在或不是文件夹");
+    }
+    if (mockEntryKind(cleanTarget) !== "dir") {
+      throw mockTrashError("IMPORT_ERROR", "目标文件夹不存在或不是文件夹");
+    }
+    if (sourceKey === targetKey) {
+      throw mockTrashError(
+        "IMPORT_ERROR",
+        "来源文件夹与目标文件夹不能是同一个文件夹",
+      );
+    }
+    if (targetKey.startsWith(`${sourceKey}/`)) {
+      throw mockTrashError("IMPORT_ERROR", "目标文件夹不能位于来源文件夹内");
+    }
+    if (sourceKey.startsWith(`${targetKey}/`)) {
+      throw mockTrashError("IMPORT_ERROR", "来源文件夹不能位于目标文件夹内");
+    }
+  };
+  const mockImportConflictPreview = (
+    source: MockImportSource,
+    cleanTarget: string,
+  ): ImportConflictPreview => {
+    let existingFileConflicts = 0;
+    let existingDirMerges = 0;
+    let targetUnsafeCount = 0;
+    let tooLongPathCount = 0;
+    for (const file of source.files) {
+      const targetPath = `${cleanTarget}/${file.relPath}`;
+      if (mockEntryKind(targetPath) !== "none") existingFileConflicts += 1;
+      if (targetPath.length > 259) tooLongPathCount += 1;
+    }
+    for (const dir of source.dirs) {
+      const targetPath = `${cleanTarget}/${dir.relPath}`;
+      const kind = mockEntryKind(targetPath);
+      if (kind === "dir") existingDirMerges += 1;
+      else if (kind === "file") targetUnsafeCount += 1;
+    }
+    return {
+      existingFileConflicts,
+      existingDirMerges,
+      targetUnsafeCount,
+      tooLongPathCount,
+    };
+  };
+  const buildMockImportAnalysis = (
+    sourceDir: string,
+    targetDir: string | null,
+  ): ImportAnalysis => {
+    const cleanSource = cleanMockPath(sourceDir);
+    const source = collectMockImportSource(cleanSource);
+    const detection = detectMockImportKind(source);
+    let markdownCount = 0;
+    let markdownBytes = 0;
+    let imageCount = 0;
+    let attachmentCount = 0;
+    let attachmentBytes = 0;
+    let totalBytes = 0;
+    for (const file of source.files) {
+      const ext = mockExtensionOfName(mockLastSegment(file.relPath));
+      const bytes = mockByteLength(file.content);
+      totalBytes += bytes;
+      if (ext === "md" || ext === "markdown") {
+        markdownCount += 1;
+        markdownBytes += bytes;
+      } else {
+        attachmentCount += 1;
+        attachmentBytes += bytes;
+        if (MOCK_IMPORT_IMAGE_EXTS.has(ext)) imageCount += 1;
+      }
+    }
+    let conflict: ImportConflictPreview | null = null;
+    if (targetDir !== null) {
+      const cleanTarget = cleanMockPath(targetDir);
+      assertMockImportRelation(cleanSource, cleanTarget);
+      conflict = mockImportConflictPreview(source, cleanTarget);
+    }
+    const skipped = source.skipped
+      .slice()
+      .sort((a, b) => mockRelPathCompare(a.relPath, b.relPath))
+      .map((entry) => ({ ...entry }));
+    return {
+      sourceDir: cleanSource,
+      kind: detection.kind,
+      markers: detection.markers,
+      warnings: detection.warnings,
+      markdownCount,
+      markdownBytes,
+      imageCount,
+      attachmentCount,
+      attachmentBytes,
+      totalBytes,
+      dirCount: source.dirs.length,
+      hasImportable: markdownCount + attachmentCount > 0,
+      skipped: skipped.slice(0, 200),
+      skippedTotal: source.skipped.length,
+      skippedTruncated: source.skipped.length > 200,
+      scanTruncated: false,
+      scanLimit: 50_000,
+      conflict,
+    };
+  };
+  const mockImportJobs = new Map<string, { cancelled: boolean }>();
+  const mockImportProgressListeners = new Set<(progress: ImportProgress) => void>();
+  const emitMockImportProgress = (progress: ImportProgress) => {
+    for (const listener of Array.from(mockImportProgressListeners)) {
+      try {
+        listener(progress);
+      } catch {
+        // A broken test listener must not break the mock worker.
+      }
+    }
+  };
+  const waitMockImportStep = () =>
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, MOCK_IMPORT_STEP_DELAY_MS);
+    });
+  const runMockImport = async (
+    request: ImportExecuteRequest,
+  ): Promise<ImportSummary> => {
+    const cleanSource = cleanMockPath(request.sourceDir);
+    const cleanTarget = cleanMockPath(request.targetDir);
+    assertMockImportRelation(cleanSource, cleanTarget);
+    const source = collectMockImportSource(cleanSource);
+    const detection = detectMockImportKind(source);
+    const job = { cancelled: false };
+    mockImportJobs.set(request.jobId, job);
+    const dirs = source.dirs
+      .slice()
+      .sort((a, b) => mockRelPathCompare(a.relPath, b.relPath));
+    const filesSorted = source.files
+      .slice()
+      .sort((a, b) => mockRelPathCompare(a.relPath, b.relPath));
+    const total = filesSorted.length;
+    const bytesTotal = filesSorted.reduce(
+      (sum, file) => sum + mockByteLength(file.content),
+      0,
+    );
+    let processed = 0;
+    let bytesDone = 0;
+    let importedCount = 0;
+    let renamedCount = 0;
+    let renamedDirCount = 0;
+    let createdDirCount = 0;
+    let mergedDirCount = 0;
+    let skippedExistingCount = 0;
+    let bytesCopied = 0;
+    const failed: ImportFailure[] = [];
+    let cancelled = false;
+    const dirRenameMap = new Map<string, string>();
+    try {
+      emitMockImportProgress({
+        jobId: request.jobId,
+        phase: "scanning",
+        processed: 0,
+        total: 0,
+        currentRelPath: null,
+        bytesDone: 0,
+        bytesTotal: 0,
+        renamedCount: 0,
+        failedCount: 0,
+      });
+      await waitMockImportStep();
+      if (job.cancelled) {
+        cancelled = true;
+      } else {
+        for (const dir of dirs) {
+          if (job.cancelled) {
+            cancelled = true;
+            break;
+          }
+          const parentRel = dir.relPath.includes("/")
+            ? dir.relPath.slice(0, dir.relPath.lastIndexOf("/"))
+            : "";
+          const mappedParent = parentRel
+            ? (dirRenameMap.get(parentRel) ?? parentRel)
+            : "";
+          const baseName = mockLastSegment(dir.relPath);
+          const parentAbs = `${cleanTarget}${mappedParent ? `/${mappedParent}` : ""}`;
+          const originalTarget = `${parentAbs}/${baseName}`;
+          const existingKind = mockEntryKind(originalTarget);
+          let finalName = baseName;
+          let finalRel = mappedParent ? `${mappedParent}/${baseName}` : baseName;
+          if (existingKind === "dir") {
+            mergedDirCount += 1;
+          } else {
+            if (existingKind === "file") {
+              try {
+                finalName = mockUniqueName(parentAbs, baseName, "dir");
+              } catch {
+                finalName = baseName;
+              }
+              if (finalName !== baseName) renamedDirCount += 1;
+            }
+            finalRel = mappedParent ? `${mappedParent}/${finalName}` : finalName;
+            createdDirCount += 1;
+            mockKnownDirs.add(normalizeMockPath(`${cleanTarget}/${finalRel}`));
+          }
+          rememberMockDirChain(`${cleanTarget}/${finalRel}`, true);
+          dirRenameMap.set(dir.relPath, finalRel);
+        }
+        const scannedEntries =
+          source.dirs.length + source.files.length + source.skipped.length;
+        emitMockImportProgress({
+          jobId: request.jobId,
+          phase: "scanning",
+          processed: scannedEntries,
+          total: 0,
+          currentRelPath: null,
+          bytesDone: 0,
+          bytesTotal: 0,
+          renamedCount: 0,
+          failedCount: 0,
+        });
+        if (job.cancelled) cancelled = true;
+        for (const file of filesSorted) {
+          if (cancelled || job.cancelled) {
+            cancelled = true;
+            break;
+          }
+          const parentRel = file.relPath.includes("/")
+            ? file.relPath.slice(0, file.relPath.lastIndexOf("/"))
+            : "";
+          const mappedParent = parentRel
+            ? (dirRenameMap.get(parentRel) ?? parentRel)
+            : "";
+          const parentAbs = `${cleanTarget}${mappedParent ? `/${mappedParent}` : ""}`;
+          rememberMockDirChain(`${parentAbs}/__entry__`, false);
+          const originalName = mockLastSegment(file.relPath);
+          const targetPath = `${parentAbs}/${originalName}`;
+          const existingKind = mockEntryKind(targetPath);
+          if (existingKind !== "none" && request.skipExisting) {
+            skippedExistingCount += 1;
+          } else {
+            let finalName = originalName;
+            let fileFailed = false;
+            if (existingKind !== "none") {
+              try {
+                finalName = mockUniqueName(parentAbs, originalName, "file");
+              } catch {
+                fileFailed = true;
+                failed.push({
+                  relPath: file.relPath,
+                  code: "NAME_CONFLICT",
+                  message: "目标位置同名项目过多，无法自动重命名",
+                });
+              }
+            }
+            if (!fileFailed) {
+              const finalPath = `${parentAbs}/${finalName}`;
+              const now = Date.now();
+              files.set(finalPath, file.content);
+              mtimes.set(finalPath, now);
+              createdTimes.set(finalPath, now);
+              rememberMockDirChain(finalPath, false);
+              importedCount += 1;
+              const size = mockByteLength(file.content);
+              bytesCopied += size;
+              bytesDone += size;
+              if (finalName !== originalName) renamedCount += 1;
+            }
+          }
+          processed += 1;
+          emitMockImportProgress({
+            jobId: request.jobId,
+            phase: "copying",
+            processed,
+            total,
+            currentRelPath: file.relPath,
+            bytesDone,
+            bytesTotal,
+            renamedCount,
+            failedCount: failed.length,
+          });
+          await waitMockImportStep();
+        }
+        emitMockImportProgress({
+          jobId: request.jobId,
+          phase: "copying",
+          processed,
+          total,
+          currentRelPath:
+            processed > 0 ? filesSorted[processed - 1].relPath : null,
+          bytesDone,
+          bytesTotal,
+          renamedCount,
+          failedCount: failed.length,
+        });
+      }
+      const skipped = source.skipped
+        .slice()
+        .sort((a, b) => mockRelPathCompare(a.relPath, b.relPath))
+        .map((entry) => ({ ...entry }));
+      return {
+        jobId: request.jobId,
+        sourceDir: cleanSource,
+        targetDir: cleanTarget,
+        kind: detection.kind,
+        cancelled,
+        abortedReason: null,
+        importedCount,
+        renamedCount,
+        renamedDirCount,
+        createdDirCount,
+        mergedDirCount,
+        skippedExistingCount,
+        skippedCount: source.skipped.length,
+        skipped: skipped.slice(0, 200),
+        skippedTruncated: source.skipped.length > 200,
+        failed: failed.slice(0, 200),
+        failedCount: failed.length,
+        failedTruncated: failed.length > 200,
+        bytesCopied,
+        notProcessedCount: cancelled ? total - processed : 0,
+      };
+    } finally {
+      mockImportJobs.delete(request.jobId);
+    }
   };
 
   return {
@@ -1653,7 +2228,32 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async createPathEntry({ parentDir, name, kind }) {
-      if (kind === "folder") throw new Error("浏览器预览不支持新建文件夹");
+      if (kind === "folder") {
+        const validation = validateImportFolderName(name);
+        if (!validation.ok) {
+          throw mockTrashError("INVALID_PATH", validation.message);
+        }
+        const parent = cleanMockPath(parentDir);
+        if (!isMockPathAllowed(parent)) {
+          throw mockTrashError(
+            "PATH_OUTSIDE_WORKSPACE",
+            `Path access denied outside authorized workspace: ${parentDir}`,
+          );
+        }
+        if (!mockDirExists(parent)) {
+          throw mockTrashError("INVALID_PATH", `Not a folder: ${parent}`);
+        }
+        const folderPath = `${parent}/${validation.name}`;
+        if (mockEntryKind(folderPath) !== "none") {
+          throw mockTrashError(
+            "NAME_CONFLICT",
+            "目标位置同名项目过多，无法自动重命名",
+          );
+        }
+        mockKnownDirs.add(normalizeMockPath(folderPath));
+        rememberMockDirChain(folderPath, true);
+        return folderPath;
+      }
       const fileName = /\.[^.\\/]+$/.test(name) ? name : `${name}.md`;
       const path = `${parentDir}/${fileName}`;
       if (files.has(path)) throw new Error("已存在同名文件");
@@ -1695,6 +2295,54 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       rememberMockDirChain(path, false);
       remember(path);
       return path;
+    },
+
+    async pickImportSourceFolder() {
+      const sourceKey = normalizeMockPath(DEMO_IMPORT_SOURCE_PATH);
+      if (!mockAllowedFolders.some((folder) => normalizeMockPath(folder) === sourceKey)) {
+        mockAllowedFolders.push(DEMO_IMPORT_SOURCE_PATH);
+      }
+      return {
+        path: DEMO_IMPORT_SOURCE_PATH,
+        isDir: true,
+        name: "我的知识库",
+      };
+    },
+
+    async pickImportTargetFolder() {
+      const targetKey = normalizeMockPath(DEMO_IMPORT_TARGET_PATH);
+      if (!mockAllowedFolders.some((folder) => normalizeMockPath(folder) === targetKey)) {
+        mockAllowedFolders.push(DEMO_IMPORT_TARGET_PATH);
+      }
+      mockKnownDirs.add(targetKey);
+      rememberMockDirChain(DEMO_IMPORT_TARGET_PATH, true);
+      return {
+        path: DEMO_IMPORT_TARGET_PATH,
+        isDir: true,
+        name: "导入目标",
+      };
+    },
+
+    async analyzeImportSource(sourceDir, targetDir) {
+      return buildMockImportAnalysis(sourceDir, targetDir);
+    },
+
+    async executeImport(request) {
+      return runMockImport(request);
+    },
+
+    async cancelImport(jobId) {
+      const job = mockImportJobs.get(jobId);
+      if (!job) return false;
+      job.cancelled = true;
+      return true;
+    },
+
+    async onImportProgress(listener) {
+      mockImportProgressListeners.add(listener);
+      return () => {
+        mockImportProgressListeners.delete(listener);
+      };
     },
 
     async revealInFileManager() {

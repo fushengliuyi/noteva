@@ -315,3 +315,8 @@ export function templateCreateErrorText(err: unknown): string {
   if (code === "INVALID_PATH") return invalidPathCreateMessage(rawErrorMessage(err));
   return rawErrorMessage(err);
 }
+
+/** Generic alias shared by other create-entry flows (e.g. import subfolders). */
+export function createEntryErrorText(err: unknown): string {
+  return templateCreateErrorText(err);
+}
