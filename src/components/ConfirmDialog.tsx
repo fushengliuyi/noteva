@@ -131,7 +131,7 @@ export function ConfirmHost() {
   if (request.kind === "choice") {
     const { options } = request;
     return (
-      <div className="modal-backdrop" onClick={() => settle(false)}>
+      <div className="modal-backdrop confirm-backdrop" onClick={() => settle(false)}>
         <div
           className="modal-card confirm-dialog"
           role="dialog"
@@ -171,7 +171,7 @@ export function ConfirmHost() {
   const { options } = request;
 
   return (
-    <div className="modal-backdrop" onClick={() => settle(false)}>
+    <div className="modal-backdrop confirm-backdrop" onClick={() => settle(false)}>
       <div
         className="modal-card confirm-dialog"
         role="alertdialog"

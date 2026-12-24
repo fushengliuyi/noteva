@@ -27,16 +27,23 @@ import type {
   UnusedAsset,
 } from "../types/workspace";
 import type {
+  CleanupTrashPayload,
   CommentAnchor,
   CommentKind,
   CommentRecord,
   CopiedImagePayload,
+  EmptyTrashPayload,
   FolderCommentGroup,
   FolderCommentsResult,
   MarkdownExportLocation,
   MarkdownExportPayload,
   NotevaIpcClient,
+  RestoreTrashPayload,
   SaveCommentInput,
+  TrashEntry,
+  TrashKind,
+  TrashRetentionDays,
+  TrashSettings,
 } from "./commands";
 import { docPathKey } from "../core/paths";
 
@@ -211,6 +218,42 @@ const tauriClient: NotevaIpcClient = {
 
   trashPath(path) {
     return invoke<void>("trash_path", { path });
+  },
+
+  trashEntry(path) {
+    return invoke<TrashEntry>("trash_entry", { path });
+  },
+
+  listTrash() {
+    return invoke<TrashEntry[]>("list_trash");
+  },
+
+  restoreTrash(id, targetDir) {
+    return invoke<RestoreTrashPayload>("restore_trash", { id, targetDir });
+  },
+
+  purgeTrash(id) {
+    return invoke<void>("purge_trash", { id });
+  },
+
+  emptyTrash() {
+    return invoke<EmptyTrashPayload>("empty_trash");
+  },
+
+  cleanupExpiredTrash() {
+    return invoke<CleanupTrashPayload>("cleanup_expired_trash");
+  },
+
+  getTrashSettings() {
+    return invoke<TrashSettings>("get_trash_settings");
+  },
+
+  setTrashSettings(retentionDays) {
+    return invoke<TrashSettings>("set_trash_settings", { retentionDays });
+  },
+
+  pickRestoreFolder() {
+    return invoke<string | null>("pick_restore_folder");
   },
 
   movePathEntry(sourcePath, destDir, restoreAssets) {
@@ -542,6 +585,159 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     }
   };
 
+  // ---- Browser-preview in-app recycle bin -------------------------------
+  interface MockTrashFile {
+    rel: string;
+    content: string;
+  }
+  type MockTrashPayload =
+    | { kind: "file"; content: string }
+    | { kind: "dir"; files: MockTrashFile[] };
+  interface MockTrashRecord {
+    entry: TrashEntry;
+    payload: MockTrashPayload | null;
+  }
+  const mockAllowedFolders: string[] = [DEMO_FOLDER];
+  const mockKnownDirs = new Set<string>();
+  const trashRecords: MockTrashRecord[] = [];
+  let mockTrashRetention: TrashRetentionDays = 30;
+  let mockLastDeletedAt = 0;
+  let mockTrashSeq = 0;
+
+  const cleanMockPath = (path: string) => path.replace(/\\/g, "/").replace(/\/+$/, "");
+  const parentMockPath = (path: string) => {
+    const clean = cleanMockPath(path);
+    const index = clean.lastIndexOf("/");
+    return index >= 0 ? clean.slice(0, index) : "";
+  };
+  const rememberMockDirChain = (path: string, includeSelf: boolean) => {
+    let current = cleanMockPath(path);
+    if (!includeSelf) current = parentMockPath(current);
+    while (current) {
+      mockKnownDirs.add(normalizeMockPath(current));
+      const parent = parentMockPath(current);
+      if (!parent || parent === current) break;
+      current = parent;
+    }
+  };
+  for (const filePath of files.keys()) rememberMockDirChain(filePath, false);
+
+  const isMockPathAllowed = (path: string) => {
+    const target = normalizeMockPath(path);
+    return mockAllowedFolders.some((folder) => {
+      const key = normalizeMockPath(folder);
+      return target === key || target.startsWith(`${key}/`);
+    });
+  };
+  const mockDirExists = (dir: string) => {
+    const key = normalizeMockPath(cleanMockPath(dir));
+    if (!key) return false;
+    if (mockAllowedFolders.some((folder) => normalizeMockPath(folder) === key)) {
+      return true;
+    }
+    if (mockKnownDirs.has(key)) return true;
+    for (const fileKey of files.keys()) {
+      if (normalizeMockPath(fileKey).startsWith(`${key}/`)) return true;
+    }
+    return false;
+  };
+  const mockLongestRoot = (path: string): string | null => {
+    let best: string | null = null;
+    for (const folder of mockAllowedFolders) {
+      const display = cleanMockPath(folder);
+      const targetKey = normalizeMockPath(path);
+      const folderKey = normalizeMockPath(display);
+      if (targetKey !== folderKey && !targetKey.startsWith(`${folderKey}/`)) continue;
+      if (best === null || display.length > best.length) best = display;
+    }
+    return best;
+  };
+  const mockTrashError = (code: string, message: string) =>
+    Object.assign(new Error(message), { code, message });
+  const mockExpiresAt = (deletedAt: number, retention: TrashRetentionDays) =>
+    retention === null ? null : deletedAt + retention * 86_400_000;
+  const remapMockKnownDirs = (oldPath: string, newPath: string) => {
+    const oldKey = normalizeMockPath(cleanMockPath(oldPath));
+    const newKey = normalizeMockPath(cleanMockPath(newPath));
+    for (const existing of Array.from(mockKnownDirs)) {
+      if (existing === oldKey) {
+        mockKnownDirs.delete(existing);
+        mockKnownDirs.add(newKey);
+      } else if (existing.startsWith(`${oldKey}/`)) {
+        mockKnownDirs.delete(existing);
+        mockKnownDirs.add(`${newKey}${existing.slice(oldKey.length)}`);
+      }
+    }
+  };
+  const mockUniqueName = (parent: string, displayName: string, kind: TrashKind): string => {
+    const nameTaken = (candidate: string) => {
+      const candidateKey = normalizeMockPath(`${parent}/${candidate}`);
+      if (mockKnownDirs.has(candidateKey)) return true;
+      for (const fileKey of files.keys()) {
+        const normalized = normalizeMockPath(fileKey);
+        if (normalized === candidateKey || normalized.startsWith(`${candidateKey}/`)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!nameTaken(displayName)) return displayName;
+    let stem = displayName;
+    let extension: string | null = null;
+    if (kind === "file") {
+      const dot = displayName.lastIndexOf(".");
+      if (dot > 0 && dot < displayName.length - 1) {
+        stem = displayName.slice(0, dot);
+        extension = displayName.slice(dot + 1);
+      }
+    }
+    for (let index = 2; index <= 9999; index += 1) {
+      const candidate = extension !== null
+        ? `${stem} (${index}).${extension}`
+        : `${stem} (${index})`;
+      if (!nameTaken(candidate)) return candidate;
+    }
+    throw mockTrashError("TRASH_CONFLICT", "目标位置同名项目过多，无法自动重命名");
+  };
+  const clearMockPathState = (cleanPath: string) => {
+    const prefix = `${normalizeMockPath(cleanPath)}/`;
+    const matchesPath = (value: string) =>
+      sameMockPath(value, cleanPath) || normalizeMockPath(value).startsWith(prefix);
+    const pathsToClear = new Set<string>([cleanPath]);
+    for (const key of Array.from(files.keys())) {
+      if (matchesPath(key)) pathsToClear.add(key);
+    }
+    for (const key of Array.from(mtimes.keys())) {
+      if (matchesPath(key)) pathsToClear.add(key);
+    }
+    for (const key of Array.from(createdTimes.keys())) {
+      if (matchesPath(key)) pathsToClear.add(key);
+    }
+    for (const key of pathsToClear) {
+      files.delete(key);
+      mtimes.delete(key);
+      createdTimes.delete(key);
+    }
+    for (let i = recents.length - 1; i >= 0; i -= 1) {
+      if (matchesPath(recents[i].path)) recents.splice(i, 1);
+    }
+    for (let i = pinnedPaths.length - 1; i >= 0; i -= 1) {
+      if (matchesPath(pinnedPaths[i])) pinnedPaths.splice(i, 1);
+    }
+    const knownKey = normalizeMockPath(cleanPath);
+    for (const dirKey of Array.from(mockKnownDirs)) {
+      if (dirKey === knownKey || dirKey.startsWith(`${knownKey}/`)) {
+        mockKnownDirs.delete(dirKey);
+      }
+    }
+    mockSortPrefs = removeSortStateUnder(mockSortPrefs, cleanPath);
+    removeMockCommentsUnder(cleanPath);
+  };
+  const mockCanRestoreInPlace = (entry: TrashEntry) => {
+    const parent = parentMockPath(entry.originalPath);
+    return parent.length > 0 && mockDirExists(parent) && isMockPathAllowed(parent);
+  };
+
   return {
     isDesktopRuntime: false,
 
@@ -714,6 +910,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       mtimes.set(path, now);
       const createdMs = createdTimes.get(path) ?? now;
       createdTimes.set(path, createdMs);
+      rememberMockDirChain(path, false);
       drafts.delete(path);
       remember(path);
       return {
@@ -793,6 +990,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
           if (sameMockPath(pinnedPaths[i], key)) pinnedPaths[i] = nextKey;
         }
       }
+      remapMockKnownDirs(oldPath, newPath);
       mockSortPrefs = renameSortStateUnder(mockSortPrefs, oldPath, newPath);
       remapMockComments(oldPath, newPath);
       const idx = recents.findIndex((r) => r.path === oldPath);
@@ -824,33 +1022,205 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async trashPath(path) {
-      const cleanPath = path.replace(/\\/g, "/").replace(/\/+$/, "");
-      const prefix = `${normalizeMockPath(cleanPath)}/`;
-      const matchesPath = (value: string) =>
-        sameMockPath(value, cleanPath) || normalizeMockPath(value).startsWith(prefix);
-      const pathsToClear = new Set<string>([path]);
-      for (const key of Array.from(files.keys())) {
-        if (matchesPath(key)) pathsToClear.add(key);
+      const cleanPath = cleanMockPath(path);
+      clearMockPathState(cleanPath);
+      rememberMockDirChain(cleanPath, false);
+    },
+
+    async trashEntry(path) {
+      const clean = cleanMockPath(path);
+      if (!isMockPathAllowed(clean)) {
+        throw mockTrashError("PATH_OUTSIDE_WORKSPACE", "尚未授权访问该位置");
       }
-      for (const key of Array.from(mtimes.keys())) {
-        if (matchesPath(key)) pathsToClear.add(key);
+      const fileKey = Array.from(files.keys()).find((key) => sameMockPath(key, clean));
+      const prefix = `${normalizeMockPath(clean)}/`;
+      const dirFiles = fileKey
+        ? []
+        : Array.from(files.entries()).filter(([key]) =>
+            normalizeMockPath(key).startsWith(prefix),
+          );
+      const knownDir = mockKnownDirs.has(normalizeMockPath(clean));
+      if (!fileKey && dirFiles.length === 0 && !knownDir) {
+        throw mockTrashError("TRASH_SOURCE_MISSING", "要删除的文件或文件夹不存在");
       }
-      for (const key of Array.from(createdTimes.keys())) {
-        if (matchesPath(key)) pathsToClear.add(key);
+      const displayName = clean.split("/").pop() ?? clean;
+      const encoder = new TextEncoder();
+      let kind: TrashKind;
+      let payload: MockTrashPayload;
+      let sizeBytes: number;
+      let childCount: number;
+      if (fileKey) {
+        const content = files.get(fileKey) ?? "";
+        kind = "file";
+        payload = { kind: "file", content };
+        sizeBytes = encoder.encode(content).length;
+        childCount = 0;
+      } else {
+        const captured: MockTrashFile[] = dirFiles.map(([key, content]) => ({
+          rel: key.replace(/\\/g, "/").slice(clean.length + 1),
+          content,
+        }));
+        kind = "dir";
+        payload = { kind: "dir", files: captured };
+        sizeBytes = captured.reduce(
+          (sum, item) => sum + encoder.encode(item.content).length,
+          0,
+        );
+        childCount = captured.length;
       }
-      for (const key of pathsToClear) {
-        files.delete(key);
-        mtimes.delete(key);
-        createdTimes.delete(key);
+      const deletedAt = Math.max(Date.now(), mockLastDeletedAt + 1);
+      mockLastDeletedAt = deletedAt;
+      const entry: TrashEntry = {
+        id: `00000000-0000-4000-8000-${(++mockTrashSeq).toString(16).padStart(12, "0")}`,
+        displayName,
+        originalPath: clean,
+        kind,
+        rootPath: mockLongestRoot(clean),
+        deletedAt,
+        expiresAt: mockExpiresAt(deletedAt, mockTrashRetention),
+        sizeBytes,
+        childCount,
+        payloadMissing: false,
+        canRestoreInPlace: true,
+      };
+      const record: MockTrashRecord = { entry, payload };
+      clearMockPathState(clean);
+      rememberMockDirChain(clean, false);
+      entry.canRestoreInPlace = mockCanRestoreInPlace(entry);
+      trashRecords.push(record);
+      return { ...entry };
+    },
+
+    async listTrash() {
+      return [...trashRecords]
+        .sort((a, b) =>
+          a.entry.deletedAt !== b.entry.deletedAt
+            ? b.entry.deletedAt - a.entry.deletedAt
+            : a.entry.id.localeCompare(b.entry.id),
+        )
+        .map((record) => ({
+          ...record.entry,
+          payloadMissing: record.payload === null,
+          canRestoreInPlace: mockCanRestoreInPlace(record.entry),
+        }));
+    },
+
+    async restoreTrash(id, targetDir) {
+      const index = trashRecords.findIndex((record) => record.entry.id === id);
+      if (index < 0) {
+        throw mockTrashError("TRASH_NOT_FOUND", "回收站条目不存在或已被删除");
       }
-      for (let i = recents.length - 1; i >= 0; i -= 1) {
-        if (matchesPath(recents[i].path)) recents.splice(i, 1);
+      const record = trashRecords[index];
+      if (record.payload === null) {
+        throw mockTrashError("TRASH_PAYLOAD_MISSING", "回收站中的文件内容缺失，无法还原");
       }
-      for (let i = pinnedPaths.length - 1; i >= 0; i -= 1) {
-        if (matchesPath(pinnedPaths[i])) pinnedPaths.splice(i, 1);
+      let parent: string;
+      if (targetDir === null) {
+        const originalParent = parentMockPath(record.entry.originalPath);
+        if (!originalParent || !mockDirExists(originalParent)) {
+          throw mockTrashError("TRASH_PARENT_MISSING", "原位置文件夹不存在，请选择新位置");
+        }
+        if (!isMockPathAllowed(originalParent)) {
+          throw mockTrashError("TRASH_NOT_AUTHORIZED", "尚未授权访问原位置，请先打开原文件夹或选择新位置");
+        }
+        parent = originalParent;
+      } else {
+        const cleanTarget = cleanMockPath(targetDir);
+        if (
+          !cleanTarget ||
+          !isMockPathAllowed(cleanTarget) ||
+          !mockDirExists(cleanTarget)
+        ) {
+          throw mockTrashError("TRASH_TARGET_NOT_AUTHORIZED", "目标文件夹未授权或不存在");
+        }
+        parent = cleanTarget;
       }
-      mockSortPrefs = removeSortStateUnder(mockSortPrefs, cleanPath);
-      removeMockCommentsUnder(cleanPath);
+      const displayName = record.entry.displayName;
+      const chosenName = mockUniqueName(parent, displayName, record.entry.kind);
+      const restoredPath = `${parent}/${chosenName}`;
+      const now = Date.now();
+      if (record.payload.kind === "file") {
+        files.set(restoredPath, record.payload.content);
+        mtimes.set(restoredPath, now);
+        createdTimes.set(restoredPath, now);
+        rememberMockDirChain(restoredPath, false);
+      } else {
+        rememberMockDirChain(restoredPath, true);
+        for (const file of record.payload.files) {
+          const target = `${restoredPath}/${file.rel}`;
+          files.set(target, file.content);
+          mtimes.set(target, now);
+          createdTimes.set(target, now);
+          rememberMockDirChain(target, false);
+        }
+      }
+      trashRecords.splice(index, 1);
+      return {
+        entryId: id,
+        restoredPath,
+        displayName,
+        ...(chosenName !== displayName ? { renamedTo: chosenName } : {}),
+      };
+    },
+
+    async purgeTrash(id) {
+      const index = trashRecords.findIndex((record) => record.entry.id === id);
+      if (index < 0) {
+        throw mockTrashError("TRASH_NOT_FOUND", "回收站条目不存在或已被删除");
+      }
+      trashRecords.splice(index, 1);
+    },
+
+    async emptyTrash() {
+      const purgedCount = trashRecords.length;
+      const freedBytes = trashRecords.reduce(
+        (sum, record) => sum + record.entry.sizeBytes,
+        0,
+      );
+      trashRecords.length = 0;
+      return { purgedCount, freedBytes, failedCount: 0 };
+    },
+
+    async cleanupExpiredTrash() {
+      const now = Date.now();
+      let purgedCount = 0;
+      let freedBytes = 0;
+      for (let i = trashRecords.length - 1; i >= 0; i -= 1) {
+        const entry = trashRecords[i].entry;
+        if (entry.expiresAt !== null && entry.expiresAt <= now) {
+          purgedCount += 1;
+          freedBytes += entry.sizeBytes;
+          trashRecords.splice(i, 1);
+        }
+      }
+      return { purgedCount, freedBytes, failedCount: 0 };
+    },
+
+    async getTrashSettings() {
+      return { retentionDays: mockTrashRetention };
+    },
+
+    async setTrashSettings(retentionDays) {
+      if (
+        retentionDays !== null &&
+        retentionDays !== 7 &&
+        retentionDays !== 30 &&
+        retentionDays !== 90
+      ) {
+        throw mockTrashError(
+          "TRASH_INVALID_RETENTION",
+          "不支持的保留天数",
+        );
+      }
+      mockTrashRetention = retentionDays;
+      for (const record of trashRecords) {
+        record.entry.expiresAt = mockExpiresAt(record.entry.deletedAt, retentionDays);
+      }
+      return { retentionDays };
+    },
+
+    async pickRestoreFolder() {
+      return DEMO_FOLDER;
     },
 
     async movePathEntry(sourcePath, destDir, restoreAssets) {
@@ -911,6 +1281,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
           if (sameMockPath(recents[i].path, cleanSource)) recents.splice(i, 1);
         }
       }
+      remapMockKnownDirs(cleanSource, target);
       mockSortPrefs = renameSortStateUnder(mockSortPrefs, cleanSource, target);
       remapMockComments(cleanSource, target);
       if (!isDir) remember(target);
@@ -1251,6 +1622,7 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       const now = Date.now();
       mtimes.set(path, now);
       createdTimes.set(path, now);
+      rememberMockDirChain(path, false);
       remember(path);
       return path;
     },

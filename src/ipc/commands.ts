@@ -65,6 +65,46 @@ export interface FolderCommentsResult {
   groups: FolderCommentGroup[];
 }
 
+export type TrashKind = "file" | "dir";
+export type TrashRetentionDays = 7 | 30 | 90 | null;
+
+export interface TrashEntry {
+  id: string;
+  displayName: string;
+  originalPath: string;
+  kind: TrashKind;
+  rootPath: string | null;
+  deletedAt: number;
+  expiresAt: number | null;
+  sizeBytes: number;
+  childCount: number;
+  payloadMissing: boolean;
+  canRestoreInPlace: boolean;
+}
+
+export interface RestoreTrashPayload {
+  entryId: string;
+  restoredPath: string;
+  displayName: string;
+  renamedTo?: string;
+}
+
+export interface EmptyTrashPayload {
+  purgedCount: number;
+  freedBytes: number;
+  failedCount: number;
+}
+
+export interface CleanupTrashPayload {
+  purgedCount: number;
+  freedBytes: number;
+  failedCount: number;
+}
+
+export interface TrashSettings {
+  retentionDays: TrashRetentionDays;
+}
+
 export interface MarkdownExportLocation {
   path: string;
   name: string;
@@ -141,7 +181,20 @@ export interface NotevaIpcClient {
   removeRecentFile(path: string): Promise<void>;
   openExternal(url: string): Promise<void>;
   renamePath(oldPath: string, newPath: string): Promise<RelocateResult>;
+  /** Deprecated system-recycle-bin delete; new document deletes use `trashEntry`. */
   trashPath(path: string): Promise<void>;
+  /** Move an authorized document or folder into the in-app recycle bin. */
+  trashEntry(path: string): Promise<TrashEntry>;
+  listTrash(): Promise<TrashEntry[]>;
+  /** Restore to the original parent when `targetDir` is null, else to that authorized folder. */
+  restoreTrash(id: string, targetDir: string | null): Promise<RestoreTrashPayload>;
+  purgeTrash(id: string): Promise<void>;
+  emptyTrash(): Promise<EmptyTrashPayload>;
+  cleanupExpiredTrash(): Promise<CleanupTrashPayload>;
+  getTrashSettings(): Promise<TrashSettings>;
+  setTrashSettings(retentionDays: TrashRetentionDays): Promise<TrashSettings>;
+  /** Directory picker that authorizes a restore target without opening it. */
+  pickRestoreFolder(): Promise<string | null>;
   /**
    * Move an authorized file into an authorized sub-folder (duplicate refused).
    * Resources referenced only by the document follow it and Markdown relative

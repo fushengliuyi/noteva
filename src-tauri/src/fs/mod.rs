@@ -6,3 +6,4 @@ pub mod obsidian;
 pub mod relocate;
 pub mod search;
 pub mod tree;
+pub mod trash;

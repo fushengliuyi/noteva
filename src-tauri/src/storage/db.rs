@@ -29,6 +29,66 @@ pub struct RecentFileRecord {
     pub last_opened_at: i64,
 }
 
+pub const TRASH_RETENTION_KEY: &str = "trash.retentionDays";
+pub const TRASH_RETENTION_DEFAULT_DAYS: u32 = 30;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrashEntryRecord {
+    pub id: String,
+    pub original_path: String,
+    pub original_path_key: String,
+    pub display_name: String,
+    pub kind: String,
+    pub root_path: Option<String>,
+    pub deleted_at: i64,
+    pub expires_at: Option<i64>,
+    pub size_bytes: i64,
+    pub child_count: i64,
+    pub payload_name: String,
+}
+
+fn is_valid_trash_kind(kind: &str) -> bool {
+    matches!(kind, "file" | "dir")
+}
+
+fn retention_storage_value(retention: Option<u32>) -> Option<&'static str> {
+    match retention {
+        Some(7) => Some("7"),
+        Some(30) => Some("30"),
+        Some(90) => Some("90"),
+        None => Some("never"),
+        _ => None,
+    }
+}
+
+fn parse_retention_value(value: &str) -> Option<Option<u32>> {
+    match value {
+        "7" => Some(Some(7)),
+        "30" => Some(Some(30)),
+        "90" => Some(Some(90)),
+        "never" => Some(None),
+        _ => None,
+    }
+}
+
+fn parse_trash_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrashEntryRecord> {
+    Ok(TrashEntryRecord {
+        id: row.get(0)?,
+        original_path: row.get(1)?,
+        original_path_key: row.get(2)?,
+        display_name: row.get(3)?,
+        kind: row.get(4)?,
+        root_path: row.get(5)?,
+        deleted_at: row.get(6)?,
+        expires_at: row.get(7)?,
+        size_bytes: row.get(8)?,
+        child_count: row.get(9)?,
+        payload_name: row.get(10)?,
+    })
+}
+
+const TRASH_COLUMNS: &str = "id, original_path, original_path_key, display_name, kind, root_path, deleted_at, expires_at, size_bytes, child_count, payload_name";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarSortPrefs {
@@ -387,7 +447,26 @@ impl AppDb {
                  parent_id         TEXT
              );
              CREATE INDEX IF NOT EXISTS comments_doc_key_idx ON comments(doc_key);
-             CREATE INDEX IF NOT EXISTS comments_parent_idx ON comments(parent_id);",
+             CREATE INDEX IF NOT EXISTS comments_parent_idx ON comments(parent_id);
+             CREATE TABLE IF NOT EXISTS trash_entries (
+                 id                TEXT PRIMARY KEY,
+                 original_path     TEXT NOT NULL,
+                 original_path_key TEXT NOT NULL,
+                 display_name      TEXT NOT NULL,
+                 kind              TEXT NOT NULL CHECK (kind IN ('file','dir')),
+                 root_path         TEXT,
+                 deleted_at        INTEGER NOT NULL,
+                 expires_at        INTEGER,
+                 size_bytes        INTEGER NOT NULL,
+                 child_count       INTEGER NOT NULL,
+                 payload_name      TEXT NOT NULL UNIQUE
+             );
+             CREATE INDEX IF NOT EXISTS idx_trash_entries_deleted_at ON trash_entries(deleted_at);
+             CREATE TABLE IF NOT EXISTS app_settings (
+                 key        TEXT PRIMARY KEY,
+                 value      TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );",
         )?;
 
         Ok(Self {
@@ -398,6 +477,131 @@ impl AppDb {
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
         self.conn.lock().map_err(|_| AppError::LockPoisoned)
+    }
+
+    pub fn app_data_dir(&self) -> &Path {
+        &self.app_data_dir
+    }
+
+    pub fn insert_trash_entry(&self, record: &TrashEntryRecord) -> Result<(), AppError> {
+        if !is_valid_trash_kind(&record.kind) {
+            return Err(AppError::InvalidPath(format!(
+                "Invalid trash kind: {}",
+                record.kind
+            )));
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO trash_entries
+             (id, original_path, original_path_key, display_name, kind, root_path,
+              deleted_at, expires_at, size_bytes, child_count, payload_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                record.id,
+                record.original_path,
+                record.original_path_key,
+                record.display_name,
+                record.kind,
+                record.root_path,
+                record.deleted_at,
+                record.expires_at,
+                record.size_bytes,
+                record.child_count,
+                record.payload_name,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_trash_entries(&self) -> Result<Vec<TrashEntryRecord>, AppError> {
+        let conn = self.lock()?;
+        let sql =
+            format!("SELECT {TRASH_COLUMNS} FROM trash_entries ORDER BY deleted_at DESC, id ASC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], parse_trash_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_trash_entry(&self, id: &str) -> Result<Option<TrashEntryRecord>, AppError> {
+        let conn = self.lock()?;
+        let sql = format!("SELECT {TRASH_COLUMNS} FROM trash_entries WHERE id = ?1");
+        let record = conn
+            .query_row(&sql, params![id], parse_trash_row)
+            .optional()?;
+        Ok(record)
+    }
+
+    pub fn delete_trash_entry(&self, id: &str) -> Result<bool, AppError> {
+        let conn = self.lock()?;
+        let changed = conn.execute("DELETE FROM trash_entries WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_expired_trash_entries(&self, now: i64) -> Result<Vec<TrashEntryRecord>, AppError> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {TRASH_COLUMNS} FROM trash_entries
+             WHERE expires_at IS NOT NULL AND expires_at <= ?1
+             ORDER BY deleted_at ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![now], parse_trash_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Retention setting; a missing (or unrecognized) row falls back to 30 days.
+    pub fn get_trash_retention_days(&self) -> Result<Option<u32>, AppError> {
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![TRASH_RETENTION_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let parsed = raw.as_deref().and_then(parse_retention_value);
+        Ok(parsed.unwrap_or(Some(TRASH_RETENTION_DEFAULT_DAYS)))
+    }
+
+    /// Persist the retention setting and re-evaluate every stored `expires_at`
+    /// in the same transaction. Never deletes entries immediately.
+    pub fn set_trash_retention_days(&self, retention: Option<u32>) -> Result<(), AppError> {
+        let Some(stored) = retention_storage_value(retention) else {
+            return Err(AppError::TrashInvalidRetention);
+        };
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at",
+            params![TRASH_RETENTION_KEY, stored, now_ms()],
+        )?;
+        let rows: Vec<(String, i64)> = {
+            let mut stmt = tx.prepare("SELECT id, deleted_at FROM trash_entries")?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        for (id, deleted_at) in rows {
+            let expires = crate::fs::trash::expires_at_for(deleted_at, retention);
+            tx.execute(
+                "UPDATE trash_entries SET expires_at = ?1 WHERE id = ?2",
+                params![expires, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn record_recent_file(&self, path: &str, file_name: &str) -> Result<(), AppError> {
@@ -2074,5 +2278,129 @@ mod tests {
         let records = db.list_comments_under_prefix("C:/foo").unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].doc_path, "C:/foo/a.md");
+    }
+
+    fn trash_record(id: &str, deleted_at: i64, expires_at: Option<i64>) -> TrashEntryRecord {
+        TrashEntryRecord {
+            id: id.to_string(),
+            original_path: format!(r"F:\Notes\{id}.md"),
+            original_path_key: crate::allowed::path_key(Path::new(&format!("F:/Notes/{id}.md"))),
+            display_name: format!("{id}.md"),
+            kind: "file".to_string(),
+            root_path: Some(r"F:\Notes".to_string()),
+            deleted_at,
+            expires_at,
+            size_bytes: 12,
+            child_count: 0,
+            payload_name: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    #[test]
+    fn trash_entries_crud_sort_expiry_and_reopen() {
+        let (dir, db) = temp_db();
+        let early = trash_record("early", 1_000, Some(2_000));
+        let boundary = trash_record("boundary", 2_000, Some(3_000));
+        let never = trash_record("never", 3_000, None);
+        db.insert_trash_entry(&early).unwrap();
+        db.insert_trash_entry(&boundary).unwrap();
+        db.insert_trash_entry(&never).unwrap();
+
+        let listed = db.list_trash_entries().unwrap();
+        assert_eq!(
+            listed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["never", "boundary", "early"]
+        );
+        assert_eq!(db.get_trash_entry("early").unwrap(), Some(early.clone()));
+        assert!(db.get_trash_entry("missing").unwrap().is_none());
+
+        // `expires_at == now` counts as expired; NULL is never selected.
+        let expired = db.list_expired_trash_entries(3_000).unwrap();
+        assert_eq!(
+            expired.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["early", "boundary"]
+        );
+        assert_eq!(db.list_expired_trash_entries(2_999).unwrap().len(), 1);
+
+        assert!(db.delete_trash_entry("boundary").unwrap());
+        assert!(!db.delete_trash_entry("boundary").unwrap());
+
+        drop(db);
+        let reopened = AppDb::open(&dir).unwrap();
+        assert_eq!(reopened.list_trash_entries().unwrap().len(), 2);
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trash_retention_defaults_persists_and_recalculates_all_rows() {
+        let (dir, db) = temp_db();
+        assert_eq!(db.get_trash_retention_days().unwrap(), Some(30));
+        let deleted = 1_000i64;
+        db.insert_trash_entry(&trash_record("a", deleted, Some(deleted + 30 * 86_400_000)))
+            .unwrap();
+        db.set_trash_retention_days(Some(7)).unwrap();
+        assert_eq!(db.get_trash_retention_days().unwrap(), Some(7));
+        assert_eq!(
+            db.get_trash_entry("a").unwrap().unwrap().expires_at,
+            Some(deleted + 7 * 86_400_000)
+        );
+
+        db.set_trash_retention_days(Some(90)).unwrap();
+        assert_eq!(
+            db.get_trash_entry("a").unwrap().unwrap().expires_at,
+            Some(deleted + 90 * 86_400_000)
+        );
+        db.set_trash_retention_days(None).unwrap();
+        assert_eq!(db.get_trash_retention_days().unwrap(), None);
+        assert_eq!(
+            db.get_trash_entry("a").unwrap().unwrap().expires_at,
+            None
+        );
+        // Switching from never back to 7 days can make old entries expired
+        // without deleting them immediately.
+        db.set_trash_retention_days(Some(7)).unwrap();
+        assert_eq!(db.list_expired_trash_entries(i64::MAX).unwrap().len(), 1);
+        assert_eq!(db.list_trash_entries().unwrap().len(), 1);
+
+        for invalid in [Some(0), Some(1), Some(31), Some(365)] {
+            assert!(matches!(
+                db.set_trash_retention_days(invalid),
+                Err(AppError::TrashInvalidRetention)
+            ));
+        }
+        assert_eq!(db.get_trash_retention_days().unwrap(), Some(7));
+
+        drop(db);
+        let reopened = AppDb::open(&dir).unwrap();
+        assert_eq!(reopened.get_trash_retention_days().unwrap(), Some(7));
+        assert_eq!(
+            reopened.list_expired_trash_entries(i64::MAX).unwrap().len(),
+            1
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_database_gets_trash_and_settings_tables_on_open() {
+        let dir = std::env::temp_dir().join(format!("noteva-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join("state.db")).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE pinned_files (path TEXT PRIMARY KEY, pinned_at INTEGER NOT NULL);").unwrap();
+        }
+        let db = AppDb::open(&dir).unwrap();
+        assert!(db.list_trash_entries().unwrap().is_empty());
+        assert_eq!(db.get_trash_retention_days().unwrap(), Some(30));
+        db.insert_trash_entry(&trash_record("legacy", 1, None)).unwrap();
+        db.set_trash_retention_days(Some(30)).unwrap();
+        drop(db);
+        // Reopening is idempotent and keeps data.
+        let reopened = AppDb::open(&dir).unwrap();
+        assert_eq!(reopened.list_trash_entries().unwrap().len(), 1);
+        assert_eq!(reopened.get_trash_retention_days().unwrap(), Some(30));
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

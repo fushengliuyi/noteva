@@ -21,6 +21,7 @@ import {
   Printer,
   RefreshCw,
   Save,
+  Trash2,
   Type,
 } from "lucide-react";
 import { countWords, type WordCountStats } from "../core/wordCount";
@@ -85,6 +86,7 @@ interface StatusBarProps {
   onCheckUpdates: () => void;
   onToggleAutoCheckUpdates: () => void;
   onOpenUpdate: () => void;
+  onOpenTrash: () => void;
 }
 
 const THEME_LABELS: Record<ThemeMode, string> = {
@@ -183,6 +185,7 @@ export function StatusBar({
   onCheckUpdates,
   onToggleAutoCheckUpdates,
   onOpenUpdate,
+  onOpenTrash,
 }: StatusBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -537,6 +540,12 @@ export function StatusBar({
                 <ArrowRight size={13} />
                 <span>前进</span>
                 <span className="status-menu-value">Alt+→</span>
+              </button>
+              <div className="status-menu-divider" />
+              <div className="status-menu-section">回收站</div>
+              <button type="button" onClick={runAndClose(onOpenTrash)}>
+                <Trash2 size={13} />
+                <span>打开回收站…</span>
               </button>
               <div className="status-menu-divider" />
               <div className="status-menu-section">应用</div>

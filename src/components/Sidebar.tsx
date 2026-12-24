@@ -81,7 +81,7 @@ interface SidebarProps {
   onOpenRecent: (path: string, split?: boolean) => void;
   onRemoveRecent: (path: string) => void;
   onRenamePath: (relPath: string, newName: string) => void;
-  onTrashPath: (relPath: string) => void;
+  onTrashPath: (relPath: string, isDir?: boolean) => void;
   /** Create a document/folder inside `parentRelPath` ("" = folder root). */
   onCreateEntry: (
     parentRelPath: string,
@@ -888,10 +888,10 @@ function SidebarComponent({
                     </button>
                     <button
                       type="button"
-                      title="移入系统回收站"
+                      title="移入回收站"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onTrashPath(node.relPath);
+                        onTrashPath(node.relPath, true);
                       }}
                     >
                       <Trash2 size={12} />
@@ -1038,10 +1038,10 @@ function SidebarComponent({
                 </button>
                 <button
                   type="button"
-                  title="移入系统回收站"
+                  title="移入回收站"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onTrashPath(node.relPath);
+                    onTrashPath(node.relPath, false);
                   }}
                 >
                   <Trash2 size={12} />

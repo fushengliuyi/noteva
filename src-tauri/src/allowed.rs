@@ -52,7 +52,7 @@ fn symlink_target_is_allowed(
 /// coming from dialogs and the UI do not carry that prefix. Normalizing both
 /// forms here keeps grants and checks consistent; the same key also collapses
 /// `/` and `\` separators.
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     let trimmed = raw.strip_prefix("//?/").unwrap_or(&raw);
     let trimmed = trimmed.trim_end_matches('/');

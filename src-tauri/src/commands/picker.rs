@@ -230,6 +230,27 @@ pub async fn pick_open_folder(
     grant_chosen(&state, chosen)
 }
 
+/// Directory picker used when restoring a trash entry outside its original
+/// location. Grants exactly the chosen folder without loading it into the
+/// sidebar; returns `None` when the user cancels.
+#[tauri::command]
+pub async fn pick_restore_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, AppError> {
+    let dialog_app = app.clone();
+    let chosen = run_dialog(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .set_title("选择还原位置")
+            .blocking_pick_folder()
+            .and_then(|picked| picked.into_path().ok())
+    })
+    .await?;
+    Ok(grant_chosen_with(&state, chosen, false)?.map(|result| result.path))
+}
+
 /// Save dialog for an untitled buffer. A name without an extension gets
 /// `.md` appended (the buffer is a Markdown document by default). The
 /// frontend may pass a full suggested path when a folder is open; split it

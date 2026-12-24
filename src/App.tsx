@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FilePlus2,
   MessageSquare,
@@ -26,6 +26,7 @@ import { SplitDivider } from "./components/SplitDivider";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { ToastHost } from "./components/ToastHost";
+import { TrashPanel } from "./components/TrashPanel";
 import { UpdateModal } from "./components/UpdateModal";
 import {
   addTabToPaneBackground,
@@ -44,16 +45,18 @@ import {
 } from "./core/commentThreads";
 import { EditorHost, editorDocKey } from "./editors/EditorHost";
 import { ipc } from "./ipc/bridge";
-import type { CommentRecord } from "./ipc/commands";
+import type { CommentRecord, RestoreTrashPayload } from "./ipc/commands";
 import {
   IMAGE_PLACEMENT_LABELS,
   PANEL_MAX,
   PANEL_MIN,
   THEME_CYCLE,
+  pathIsUnder,
   type RightPanelTab,
 } from "./app/appSupport";
 import { getToastsSnapshot, pushToast } from "./core/toastStore";
 import { useNotevaApp, type CommentsPathChange } from "./hooks/useNotevaApp";
+import { useTrashCleanup } from "./hooks/useTrashCleanup";
 import {
   getCommentCreationBlockReason,
   useComments,
@@ -67,6 +70,14 @@ export function App() {
   const commentsPathChangeRef = useRef<
     ((change: CommentsPathChange) => void) | null
   >(null);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashVersion, setTrashVersion] = useState(0);
+  const openTrashPanel = useCallback(() => setTrashOpen(true), []);
+  const closeTrashPanel = useCallback(() => setTrashOpen(false), []);
+  const handleTrashChanged = useCallback(
+    () => setTrashVersion((value) => value + 1),
+    [],
+  );
   const {
     handleScrollTopChange,
     persistPathSession,
@@ -129,6 +140,8 @@ export function App() {
     sidebarSortPrefs,
     unusedScan,
     setUnusedScan,
+    trashRetentionDays,
+    setTrashRetentionDays,
     unusedTrashing,
     dragActive,
     jumpToLine,
@@ -169,10 +182,14 @@ export function App() {
     handleSetFolderSortOverride,
     handleSetManualSortOrder,
     refreshFolder,
+    refreshRecents,
+    refreshPinnedFiles,
+    refreshSidebarSortPrefs,
     persistPanelWidth,
     saveAsSession,
     exportMarkdownCopy,
     openPath,
+    openFolderPath,
     handleNewUntitled,
     handleOpenFileDialog,
     handleOpenFolderDialog,
@@ -204,7 +221,13 @@ export function App() {
     handleCopyTabPath,
     handleRemoveRecent,
     activeLocationLabel,
-  } = useNotevaApp({ onCommentsPathChangedRef: commentsPathChangeRef });
+  } = useNotevaApp({
+    onCommentsPathChangedRef: commentsPathChangeRef,
+    onOpenTrash: openTrashPanel,
+    onTrashChanged: handleTrashChanged,
+  });
+
+  useTrashCleanup(handleTrashChanged);
 
   const comments = useComments({
     activeSession,
@@ -276,6 +299,28 @@ export function App() {
         : commentCreateDisabledReason
           ? "不可用"
           : undefined;
+
+  const handleTrashRestored = async (
+    payload: RestoreTrashPayload,
+    targetDir: string | null,
+  ) => {
+    showToast(`已还原「${payload.displayName}」到「${payload.restoredPath}」`, null, {
+      type: "success",
+      detail: payload.renamedTo
+        ? `同名已存在，已重命名为「${payload.renamedTo}」`
+        : undefined,
+    });
+    if (
+      folder &&
+      (pathIsUnder(payload.restoredPath, folder.path) ||
+        (targetDir !== null && pathIsUnder(targetDir, folder.path)))
+    ) {
+      await refreshFolder(folder.path);
+    }
+    void refreshRecents();
+    void refreshPinnedFiles();
+    void refreshSidebarSortPrefs();
+  };
 
   // Source view has no ProseMirror decorations: a pending locate request that
   // targets the active Markdown source editor is explained and consumed here.
@@ -781,6 +826,12 @@ export function App() {
       run: () => void handleOpenFolderDialog(),
     },
     {
+      id: "palette.trash.open",
+      title: "打开回收站",
+      keywords: ["回收站", "trash", "删除", "还原", "清理"],
+      run: openTrashPanel,
+    },
+    {
       id: "palette.quick-open",
       title: "文件速开 / 最近文件…",
       keywords: ["quick open", "ctrl+p", "wenjian", "recent", "zuijin"],
@@ -1086,7 +1137,9 @@ export function App() {
             onRenamePath={(relPath, newName) =>
               void handleRenamePath(relPath, newName)
             }
-            onTrashPath={(relPath) => void handleTrashPath(relPath)}
+            onTrashPath={(relPath, isDir) =>
+              void handleTrashPath(relPath, isDir)
+            }
             onCreateEntry={(parentRel, name, kind) =>
               void handleCreateEntry(parentRel, name, kind)
             }
@@ -1444,6 +1497,7 @@ export function App() {
           onCheckUpdates={() => void checkUpdates(true)}
           onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
           onOpenUpdate={() => setUpdateOpen(true)}
+          onOpenTrash={openTrashPanel}
         />
         )}
       </main>
@@ -1545,6 +1599,18 @@ export function App() {
             if (!unusedTrashing) setUnusedScan(null);
           }}
           onConfirm={(relPaths) => void handleTrashUnusedAssets(relPaths)}
+        />
+      )}
+
+      {trashOpen && (
+        <TrashPanel
+          open={trashOpen}
+          onClose={closeTrashPanel}
+          retentionDays={trashRetentionDays}
+          onRetentionDaysChange={setTrashRetentionDays}
+          refreshKey={trashVersion}
+          onFolderOpened={(picked) => openFolderPath(picked)}
+          onRestored={handleTrashRestored}
         />
       )}
 

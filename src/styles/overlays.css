@@ -569,6 +569,11 @@
   cursor: pointer;
 }
 
+/* Confirm/choice dialogs must sit above portal modals (e.g. TrashPanel). */
+.modal-backdrop.confirm-backdrop {
+  z-index: 95;
+}
+
 .confirm-dialog {
   width: 420px;
   padding: 18px;

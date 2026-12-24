@@ -20,6 +20,26 @@ pub enum AppError {
     Db(#[from] rusqlite::Error),
     #[error("Trash error: {0}")]
     Trash(String),
+    #[error("回收站条目不存在或已被删除")]
+    TrashNotFound,
+    #[error("要删除的文件或文件夹不存在")]
+    TrashSourceMissing,
+    #[error("符号链接或目录联接不支持移入回收站")]
+    TrashLinkUnsupported,
+    #[error("尚未授权访问原位置，请先打开原文件夹或选择新位置")]
+    TrashNotAuthorized,
+    #[error("原位置文件夹不存在，请选择新位置")]
+    TrashParentMissing,
+    #[error("目标文件夹未授权或不存在")]
+    TrashTargetNotAuthorized,
+    #[error("回收站中的文件内容缺失，无法还原")]
+    TrashPayloadMissing,
+    #[error("目标位置同名项目过多，无法自动重命名")]
+    TrashConflict,
+    #[error("不支持的保留天数")]
+    TrashInvalidRetention,
+    #[error("回收站操作失败：{0}")]
+    TrashIoError(String),
     #[error("Symlink target does not exist: {0}")]
     BrokenSymlink(String),
     #[error("Clipboard error: {0}")]
@@ -61,6 +81,16 @@ impl Serialize for AppError {
             AppError::Io(_) => ("IO_ERROR", None),
             AppError::Db(_) => ("DB_ERROR", None),
             AppError::Trash(_) => ("TRASH_ERROR", None),
+            AppError::TrashNotFound => ("TRASH_NOT_FOUND", None),
+            AppError::TrashSourceMissing => ("TRASH_SOURCE_MISSING", None),
+            AppError::TrashLinkUnsupported => ("TRASH_LINK_UNSUPPORTED", None),
+            AppError::TrashNotAuthorized => ("TRASH_NOT_AUTHORIZED", None),
+            AppError::TrashParentMissing => ("TRASH_PARENT_MISSING", None),
+            AppError::TrashTargetNotAuthorized => ("TRASH_TARGET_NOT_AUTHORIZED", None),
+            AppError::TrashPayloadMissing => ("TRASH_PAYLOAD_MISSING", None),
+            AppError::TrashConflict => ("TRASH_CONFLICT", None),
+            AppError::TrashInvalidRetention => ("TRASH_INVALID_RETENTION", None),
+            AppError::TrashIoError(_) => ("TRASH_IO_ERROR", None),
             AppError::BrokenSymlink(_) => ("BROKEN_SYMLINK", None),
             AppError::Clipboard(_) => ("CLIPBOARD_ERROR", None),
             AppError::LockPoisoned => ("LOCK_POISONED", None),
@@ -111,5 +141,27 @@ mod tests {
         assert_eq!(missing["code"], "COMMENT_NOT_FOUND");
         assert_eq!(missing["message"], "Comment not found: id");
         assert!(missing["diskSha256"].is_null());
+    }
+
+    #[test]
+    fn trash_errors_serialize_with_stable_codes_and_messages() {
+        let cases: Vec<(AppError, &str, &str)> = vec![
+            (AppError::TrashNotFound, "TRASH_NOT_FOUND", "回收站条目不存在或已被删除"),
+            (AppError::TrashSourceMissing, "TRASH_SOURCE_MISSING", "要删除的文件或文件夹不存在"),
+            (AppError::TrashLinkUnsupported, "TRASH_LINK_UNSUPPORTED", "符号链接或目录联接不支持移入回收站"),
+            (AppError::TrashNotAuthorized, "TRASH_NOT_AUTHORIZED", "尚未授权访问原位置，请先打开原文件夹或选择新位置"),
+            (AppError::TrashParentMissing, "TRASH_PARENT_MISSING", "原位置文件夹不存在，请选择新位置"),
+            (AppError::TrashTargetNotAuthorized, "TRASH_TARGET_NOT_AUTHORIZED", "目标文件夹未授权或不存在"),
+            (AppError::TrashPayloadMissing, "TRASH_PAYLOAD_MISSING", "回收站中的文件内容缺失，无法还原"),
+            (AppError::TrashConflict, "TRASH_CONFLICT", "目标位置同名项目过多，无法自动重命名"),
+            (AppError::TrashInvalidRetention, "TRASH_INVALID_RETENTION", "不支持的保留天数"),
+            (AppError::TrashIoError("disk full".into()), "TRASH_IO_ERROR", "回收站操作失败：disk full"),
+        ];
+        for (error, code, message) in cases {
+            let value = serde_json::to_value(error).unwrap();
+            assert_eq!(value["code"], code);
+            assert_eq!(value["message"], message);
+            assert!(value["diskSha256"].is_null());
+        }
     }
 }

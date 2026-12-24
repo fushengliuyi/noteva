@@ -268,7 +268,7 @@ fn migrate_document_path(db: &AppDb, old_link_path: &Path, new_link_path: &Path)
     );
 }
 
-fn remove_document_records(db: &AppDb, link_path: &Path) {
+pub(crate) fn remove_document_records(db: &AppDb, link_path: &Path) {
     let display = display_root_path(link_path);
     let _ = db.remove_recent_file(&display);
     let _ = db.remove_pinned_under(&display);
@@ -1324,6 +1324,9 @@ fn asset_link_path(root: &Path, rel: &str, resolved: &Path) -> PathBuf {
     resolved.to_path_buf()
 }
 
+/// Deprecated: documents and folders now use the in-app recycle bin
+/// (`commands::trash::trash_entry`). Kept registered for compatibility; the
+/// behavior (OS recycle bin, remove document records) is unchanged.
 #[tauri::command]
 pub async fn trash_path(app: AppHandle, path: String) -> Result<(), AppError> {
     run_blocking(move || {

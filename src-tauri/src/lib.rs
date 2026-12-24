@@ -105,6 +105,23 @@ pub fn run() {
                 allowed: Mutex::new(allowed),
                 pending_open_paths: Mutex::new(pending),
             });
+            // Sweep expired entries, orphan payloads, and stale `.staging/`
+            // contents off the UI thread. Errors are logged, never fatal.
+            let cleanup_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let state = cleanup_handle.state::<AppState>();
+                match state.db.lock() {
+                    Ok(db) => {
+                        if let Err(err) = commands::trash::startup_cleanup_core(
+                            &db,
+                            storage::db::now_ms(),
+                        ) {
+                            eprintln!("[noteva-trash] startup cleanup failed: {err}");
+                        }
+                    }
+                    Err(_) => eprintln!("[noteva-trash] startup cleanup lock poisoned"),
+                };
+            });
             window_state::restore(app.handle());
             Ok(())
         })
@@ -132,6 +149,7 @@ pub fn run() {
             commands::picker::pick_open_file,
             commands::picker::pick_html_file,
             commands::picker::pick_open_folder,
+            commands::picker::pick_restore_folder,
             commands::picker::pick_save_location,
             commands::picker::pick_export_html_location,
             commands::picker::pick_export_markdown_location,
@@ -180,6 +198,14 @@ pub fn run() {
             commands::comments::delete_comment,
             commands::comments::relocate_comment,
             commands::comments::list_folder_comments,
+            commands::trash::trash_entry,
+            commands::trash::list_trash,
+            commands::trash::restore_trash,
+            commands::trash::purge_trash,
+            commands::trash::empty_trash,
+            commands::trash::cleanup_expired_trash,
+            commands::trash::get_trash_settings,
+            commands::trash::set_trash_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Noteva desktop application");

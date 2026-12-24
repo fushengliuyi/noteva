@@ -338,3 +338,248 @@ describe("browser mock comments", () => {
     void childComment;
   });
 });
+
+describe("browser mock recycle bin", () => {
+  const docAnchor = { version: 1 as const, quote: "", prefix: "", suffix: "", offset: 0 };
+
+  afterEach(async () => {
+    await ipc.setTrashSettings(30);
+    await ipc.emptyTrash();
+  });
+
+  it("trashes files and folders with entry metadata and sidecar cleanup", async () => {
+    let now = 1_700_100_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const root = "F:/Notes/mock-trash-sidecar";
+    const doc = `${root}/doc.md`;
+    const nested = `${root}/sub/nested.md`;
+    await save(doc, "hello");
+    now += 1_000;
+    await save(nested, "nested");
+    await ipc.saveComment({ docPath: doc, kind: "document", anchor: docAnchor, body: "note" });
+    await ipc.setFilePinned(nested, true);
+    await ipc.setFolderSortOverride(root, "modified");
+    await ipc.setManualSortOrder(root, ["doc.md", "sub"]);
+
+    now += 1_000;
+    const entry = await ipc.trashEntry(root);
+    expect(entry.kind).toBe("dir");
+    expect(entry.displayName).toBe("mock-trash-sidecar");
+    expect(entry.originalPath).toBe(root);
+    expect(entry.childCount).toBe(2);
+    expect(entry.sizeBytes).toBe("hello".length + "nested".length);
+    expect(entry.deletedAt).toBe(now);
+    expect(entry.expiresAt).toBe(now + 30 * 86_400_000);
+    expect(entry.payloadMissing).toBe(false);
+    expect(entry.rootPath).toBe("F:/Notes");
+
+    await expect(ipc.readDocument(doc)).rejects.toThrow();
+    await expect(ipc.readDocument(nested)).rejects.toThrow();
+    expect((await ipc.listRecentFiles()).map((item) => item.path)).not.toContain(doc);
+    expect(await ipc.listPinnedFiles()).toEqual([]);
+    expect(await ipc.listComments(doc)).toEqual([]);
+    const prefs = await ipc.getSidebarSortPrefs();
+    expect(Object.keys(prefs.folderOverrides)).not.toContain("f:/notes/mock-trash-sidecar");
+    expect(Object.keys(prefs.manualOrders)).not.toContain("f:/notes/mock-trash-sidecar");
+
+    const trash = await ipc.listTrash();
+    expect(trash).toContainEqual(expect.objectContaining({ id: entry.id, kind: "dir", childCount: 2 }));
+
+    const restored = await ipc.restoreTrash(entry.id, null);
+    expect(restored.restoredPath).toBe(root);
+    expect(restored.renamedTo).toBeUndefined();
+    expect((await ipc.readDocument(doc)).content).toBe("hello");
+    expect((await ipc.readDocument(nested)).content).toBe("nested");
+    // Restoring does not silently restore pins, recents, comments or sort state.
+    expect(await ipc.listPinnedFiles()).toEqual([]);
+    expect((await ipc.listRecentFiles()).map((item) => item.path)).not.toContain(doc);
+    expect(await ipc.listComments(doc)).toEqual([]);
+    expect(await ipc.listTrash()).toEqual([]);
+  });
+
+  it("names restore conflicts with (2) and (3) suffixes", async () => {
+    let now = 1_700_100_100_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const dir = "F:/Notes/mock-trash-conflict";
+    const file = `${dir}/Note.md`;
+    await save(file, "first");
+    const first = await ipc.trashEntry(file);
+    await save(file, "second");
+    const second = await ipc.trashEntry(file);
+    await save(file, "third");
+
+    now += 1_000;
+    const restoreFirst = await ipc.restoreTrash(first.id, null);
+    expect(restoreFirst.restoredPath).toBe(`${dir}/Note (2).md`);
+    expect(restoreFirst.renamedTo).toBe("Note (2).md");
+    expect((await ipc.readDocument(`${dir}/Note (2).md`)).content).toBe("first");
+    expect((await ipc.readDocument(file)).content).toBe("third");
+
+    const restoreSecond = await ipc.restoreTrash(second.id, null);
+    expect(restoreSecond.restoredPath).toBe(`${dir}/Note (3).md`);
+    expect(restoreSecond.renamedTo).toBe("Note (3).md");
+    expect((await ipc.readDocument(`${dir}/Note (3).md`)).content).toBe("second");
+  });
+
+  it("checks conflicts case-insensitively for folders and restores empty folders", async () => {
+    const dir = "F:/Notes/mock-trash-folder-case";
+    const folder = `${dir}/Folder`;
+    const nested = `${folder}/sub/a.md`;
+    await save(nested, "inside");
+    const entry = await ipc.trashEntry(folder);
+    expect(entry.kind).toBe("dir");
+    expect(entry.childCount).toBe(1);
+
+    // Recreate the original name under a different case.
+    await save(`${dir}/folder/new.md`, "other");
+    const restored = await ipc.restoreTrash(entry.id, null);
+    expect(restored.restoredPath).toBe(`${dir}/Folder (2)`);
+    expect(restored.renamedTo).toBe("Folder (2)");
+    expect((await ipc.readDocument(`${dir}/Folder (2)/sub/a.md`)).content).toBe("inside");
+    expect((await ipc.readDocument(`${dir}/folder/new.md`)).content).toBe("other");
+
+    const emptyRoot = "F:/Notes/mock-trash-empty-folder";
+    const emptyFolder = `${emptyRoot}/empty`;
+    await save(`${emptyFolder}/seed.md`, "x");
+    await ipc.trashEntry(`${emptyFolder}/seed.md`);
+    const emptyEntry = await ipc.trashEntry(emptyFolder);
+    expect(emptyEntry.kind).toBe("dir");
+    expect(emptyEntry.childCount).toBe(0);
+    expect(emptyEntry.sizeBytes).toBe(0);
+    const restoredEmpty = await ipc.restoreTrash(emptyEntry.id, null);
+    expect(restoredEmpty.restoredPath).toBe(emptyFolder);
+    // The restored directory exists even though it contains no files.
+    const retrashed = await ipc.trashEntry(emptyFolder);
+    expect(retrashed.kind).toBe("dir");
+    expect(retrashed.childCount).toBe(0);
+    await ipc.purgeTrash(retrashed.id);
+    // Avoid leaving the seed file dangling in the mock path tracking.
+    await ipc.trashEntry(emptyRoot).catch(() => undefined);
+  });
+
+  it("validates source authorization, missing sources and restore targets", async () => {
+    const dir = "F:/Notes/mock-trash-validate";
+    const file = `${dir}/a.md`;
+    await save(file, "content");
+
+    await expect(ipc.trashEntry("F:/Notes/mock-trash-validate-missing")).rejects.toMatchObject({
+      code: "TRASH_SOURCE_MISSING",
+    });
+    await expect(ipc.trashEntry("C:/Elsewhere/a.md")).rejects.toMatchObject({
+      code: "PATH_OUTSIDE_WORKSPACE",
+    });
+
+    const entry = await ipc.trashEntry(file);
+    await expect(ipc.restoreTrash(entry.id, "C:/Elsewhere")).rejects.toMatchObject({
+      code: "TRASH_TARGET_NOT_AUTHORIZED",
+    });
+    await expect(ipc.restoreTrash(entry.id, "F:/Notes/mock-no-such-dir")).rejects.toMatchObject({
+      code: "TRASH_TARGET_NOT_AUTHORIZED",
+    });
+    await expect(ipc.restoreTrash("missing-id", null)).rejects.toMatchObject({
+      code: "TRASH_NOT_FOUND",
+    });
+
+    // The entry survives failed restore attempts and can still be restored.
+    expect(await ipc.listTrash()).toHaveLength(1);
+    const dest = "F:/Notes/mock-trash-validate-dest";
+    await save(`${dest}/placeholder.md`, "p");
+    const restored = await ipc.restoreTrash(entry.id, dest);
+    expect(restored.restoredPath).toBe(`${dest}/a.md`);
+    expect((await ipc.readDocument(`${dest}/a.md`)).content).toBe("content");
+    await expect(ipc.purgeTrash(entry.id)).rejects.toMatchObject({ code: "TRASH_NOT_FOUND" });
+  });
+
+  it("reports a missing original folder when restoring in place", async () => {
+    const parent = "F:/Notes/mock-trash-parent-gone";
+    const file = `${parent}/a.md`;
+    await save(file, "orphan");
+    const entry = await ipc.trashEntry(file);
+    expect(entry.canRestoreInPlace).toBe(true);
+    await ipc.trashEntry(parent);
+
+    await expect(ipc.restoreTrash(entry.id, null)).rejects.toMatchObject({
+      code: "TRASH_PARENT_MISSING",
+    });
+    expect((await ipc.listTrash()).map((item) => item.id)).toContain(entry.id);
+    expect(await ipc.listTrash()).toHaveLength(2);
+    const restored = await ipc.restoreTrash(entry.id, "F:/Notes");
+    expect(restored.restoredPath).toBe("F:/Notes/a.md");
+    await ipc.trashEntry("F:/Notes/a.md").catch(() => undefined);
+  });
+
+  it("purges entries, empties the bin and sweeps expired entries", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const dir = "F:/Notes/mock-trash-purge";
+    const first = `${dir}/one.md`;
+    const second = `${dir}/two.md`;
+    const third = `${dir}/three.md`;
+    await save(first, "111");
+    await save(second, "22222");
+    await save(third, "3333333");
+
+    const e1 = await ipc.trashEntry(first);
+    const e2 = await ipc.trashEntry(second);
+    const e3 = await ipc.trashEntry(third);
+    expect((await ipc.listTrash()).map((item) => item.id)).toEqual([e3.id, e2.id, e1.id]);
+
+    await ipc.purgeTrash(e2.id);
+    expect((await ipc.listTrash()).map((item) => item.id)).toEqual([e3.id, e1.id]);
+
+    const emptied = await ipc.emptyTrash();
+    expect(emptied.purgedCount).toBe(2);
+    expect(emptied.freedBytes).toBe(3 + 7);
+    expect(emptied.failedCount).toBe(0);
+    expect(await ipc.listTrash()).toEqual([]);
+
+    const far = now + 365 * 86_400_000;
+    await save(second, "55555");
+    const old = await ipc.trashEntry(second);
+    now = far;
+    const swept = await ipc.cleanupExpiredTrash();
+    expect(swept.purgedCount).toBe(1);
+    expect(swept.freedBytes).toBe(5);
+    expect(await ipc.listTrash()).toEqual([]);
+    void old;
+  });
+
+  it("validates retention settings and recalculates expiry without purging immediately", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const dir = "F:/Notes/mock-trash-retention";
+    const file = `${dir}/r.md`;
+    await save(file, "retention");
+
+    expect((await ipc.getTrashSettings()).retentionDays).toBe(30);
+    await expect(ipc.setTrashSettings(14 as never)).rejects.toMatchObject({
+      code: "TRASH_INVALID_RETENTION",
+    });
+
+    await ipc.setTrashSettings(7);
+    const entry = await ipc.trashEntry(file);
+    expect(entry.expiresAt).toBe(entry.deletedAt + 7 * 86_400_000);
+
+    // Shortening retention below the current age does not delete immediately.
+    now = entry.deletedAt + 10 * 86_400_000;
+    await ipc.setTrashSettings(7);
+    expect((await ipc.listTrash())[0].expiresAt).toBe(entry.deletedAt + 7 * 86_400_000);
+    expect(await ipc.listTrash()).toHaveLength(1);
+
+    await ipc.setTrashSettings(90);
+    expect((await ipc.listTrash())[0].expiresAt).toBe(entry.deletedAt + 90 * 86_400_000);
+
+    await ipc.setTrashSettings(null);
+    expect((await ipc.getTrashSettings()).retentionDays).toBeNull();
+    expect((await ipc.listTrash())[0].expiresAt).toBeNull();
+    now += 1_000 * 86_400_000;
+    expect((await ipc.cleanupExpiredTrash()).purgedCount).toBe(0);
+    expect(await ipc.listTrash()).toHaveLength(1);
+
+    await ipc.setTrashSettings(7);
+    expect((await ipc.listTrash())[0].expiresAt).toBe(entry.deletedAt + 7 * 86_400_000);
+    const purged = await ipc.cleanupExpiredTrash();
+    expect(purged.purgedCount).toBe(1);
+    expect(await ipc.listTrash()).toEqual([]);
+  });
+});

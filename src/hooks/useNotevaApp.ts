@@ -120,7 +120,11 @@ import type {
   UnusedAsset,
   WorkspaceNote,
 } from "../types/workspace";
-import type { MarkdownExportLocation } from "../ipc/commands";
+import type {
+  MarkdownExportLocation,
+  TrashRetentionDays,
+} from "../ipc/commands";
+import { trashErrorMessage } from "../core/trashUtils";
 import {
   CLOSED_TAB_STACK_LIMIT,
   DROPPABLE_IMAGE_EXTS,
@@ -269,10 +273,37 @@ export interface UseNotevaAppOptions {
   onCommentsPathChangedRef?: MutableRefObject<
     ((change: CommentsPathChange) => void) | null
   >;
+  /** Open the recycle-bin modal from the delete toast action. */
+  onOpenTrash?: () => void;
+  /** Let an open recycle-bin modal refresh after a sidebar deletion. */
+  onTrashChanged?: () => void;
+}
+
+function findTreeNodeByRelPath(
+  nodes: FileNode[],
+  relPath: string,
+): FileNode | null {
+  for (const node of nodes) {
+    if (node.relPath.replace(/\\/g, "/") === relPath) return node;
+    if (node.children) {
+      const found = findTreeNodeByRelPath(node.children, relPath);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function countTreeFiles(node: FileNode): number {
+  if (!node.isDir) return 1;
+  let total = 0;
+  for (const child of node.children ?? []) total += countTreeFiles(child);
+  return total;
 }
 
 export function useNotevaApp(options?: UseNotevaAppOptions) {
   const onCommentsPathChangedRef = options?.onCommentsPathChangedRef;
+  const onOpenTrash = options?.onOpenTrash;
+  const onTrashChanged = options?.onTrashChanged;
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
     loadPanelWidth("sidebar"),
@@ -325,6 +356,8 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     defaultSidebarSortPrefs,
   );
   const sidebarSortPrefsRef = useRef<SidebarSortPrefs>(sidebarSortPrefs);
+  const [trashRetentionDays, setTrashRetentionDays] =
+    useState<TrashRetentionDays>(30);
   const [unusedScan, setUnusedScan] = useState<{
     folderPath: string;
     folderName: string;
@@ -2060,7 +2093,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   useEffect(() => {
     let active = true;
     (async () => {
-      const [recent, drafts, pending, savedSession, pins, sortPrefs] =
+      const [recent, drafts, pending, savedSession, pins, sortPrefs, trashSettings] =
         await Promise.all([
           ipc.listRecentFiles().catch(() => [] as RecentFile[]),
           ipc.listCrashDrafts().catch(() => [] as CrashDraftRecord[]),
@@ -2068,11 +2101,15 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
           ipc.loadSession().catch(() => null as SessionSnapshot | null),
           ipc.listPinnedFiles().catch(() => [] as string[]),
           ipc.getSidebarSortPrefs().catch(() => defaultSidebarSortPrefs()),
+          ipc
+            .getTrashSettings()
+            .catch(() => ({ retentionDays: 30 as TrashRetentionDays })),
         ]);
       if (!active) return;
       setRecentFiles(recent);
       setCrashDrafts(drafts);
       setPinnedPaths(pins);
+      setTrashRetentionDays(trashSettings.retentionDays);
       sortPrefsStoreRef.current?.initialize(sortPrefs);
 
       const restored = savedSession
@@ -2932,20 +2969,41 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     }
   };
 
-  const handleTrashPath = async (relPath: string) => {
+  const handleTrashPath = async (relPath: string, isDirHint?: boolean) => {
     const currentFolder = folderRef.current;
     if (!currentFolder) return;
     const abs = joinFolderPath(currentFolder.path, relPath);
+    const normalizedRel = relPath.replace(/\\/g, "/");
+    const node = findTreeNodeByRelPath(tree, normalizedRel);
+    const isFolder = isDirHint ?? node?.isDir ?? false;
+    const childFileCount = isFolder && node ? countTreeFiles(node) : 0;
+    const openTabCount = tabsRef.current.filter(
+      (t) => t.path && pathIsUnder(t.path, abs),
+    ).length;
+    const name = baseNameOf(abs);
+    const baseMessage =
+      trashRetentionDays === null
+        ? `将「${name}」移入回收站（不自动清理），可随时还原；其评论会一并移除，且还原后不会恢复。`
+        : `将「${name}」移入回收站，保留 ${trashRetentionDays} 天，可随时还原；其评论会一并移除，且还原后不会恢复。`;
+    const message = isFolder
+      ? `${baseMessage}该文件夹及其中 ${childFileCount} 个文件将整体移入；其中 ${openTabCount} 个已打开的文档会一并关闭。`
+      : baseMessage;
     const ok = await confirmAction({
       title: "移入回收站？",
-      message: `将「${baseNameOf(abs)}」移入系统回收站，之后可从回收站还原；其评论会一并移除，且还原文件时不会恢复。`,
+      message,
       confirmLabel: "移入回收站",
       destructive: true,
     });
     if (!ok) return;
-    await flushActiveSave();
+    const outcome = await flushActiveSave();
+    if (outcome.status === "conflict" || outcome.status === "error") {
+      showToast(`保存当前文档失败，未删除：${outcome.message || "保存失败"}`, null, {
+        type: "error",
+      });
+      return;
+    }
     try {
-      await ipc.trashPath(abs);
+      const entry = await ipc.trashEntry(abs);
       for (const key of Array.from(diskFingerprintsRef.current.keys())) {
         if (pathIsUnder(key, abs)) diskFingerprintsRef.current.delete(key);
       }
@@ -2971,9 +3029,16 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       void refreshRecents();
       void refreshPinnedFiles();
       void refreshSidebarSortPrefs();
-      showToast("已移入系统回收站，评论已一并移除，文件可从回收站还原");
+      showToast(
+        "已移入回收站",
+        onOpenTrash ? { label: "打开回收站…", onClick: onOpenTrash } : null,
+        entry.kind === "dir"
+          ? { type: "success", detail: `${entry.childCount} 个文件` }
+          : { type: "success" },
+      );
+      onTrashChanged?.();
     } catch (err) {
-      showToast(`删除失败：${(err as Error)?.message ?? err}`);
+      showToast(trashErrorMessage(err, "删除失败"), null, { type: "error" });
     }
   };
 
@@ -3339,6 +3404,8 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     setSidebarSortPrefs,
     unusedScan,
     setUnusedScan,
+    trashRetentionDays,
+    setTrashRetentionDays,
     unusedTrashing,
     setUnusedTrashing,
     dragActive,
