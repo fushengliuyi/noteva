@@ -1032,6 +1032,9 @@ fn scan_dropped_entries_internal(
             .skipped
             .push(entry.rel_path, entry.reason, entry.is_dir);
     }
+    // Honor a cancellation requested before scanning even when there are only
+    // pre_skipped entries and the source loop never runs.
+    let _ = is_cancelled(&mut scanner);
 
     let existing_top = read_existing_top(dest);
     let mut top_namer = ImportNamer::new(limits.max_conflict_index);
@@ -1686,6 +1689,9 @@ struct ExecCtx<'a> {
     dir_targets: HashMap<String, PathBuf>,
     prefailed: HashSet<String>,
     failed: FailureCollector,
+    /// PM ruling for #48: directory-level failures are recorded in dropped
+    /// (multi-source) mode only; #58 single-source imports stay byte-identical.
+    record_dir_failures: bool,
     processed: usize,
     imported: usize,
     renamed: usize,
@@ -1842,6 +1848,33 @@ impl<'a> ExecCtx<'a> {
         self.emit_maybe(Some(current_rel));
     }
 
+    /// Dropped-folder imports record a failed directory itself in addition to its
+    /// pre-failed file subtree. Single-source legacy imports keep their original
+    /// file-only failure semantics.
+    fn record_dir_failure(
+        &mut self,
+        dir_rel: &str,
+        code: ImportFailureCode,
+        detail: Option<&str>,
+    ) {
+        if !self.record_dir_failures {
+            return;
+        }
+        let message = failure_message(code, detail);
+        self.failed.push(dir_rel.to_string(), code, message);
+    }
+
+    fn prefail_dir_failure(
+        &mut self,
+        dir_rel: &str,
+        code: ImportFailureCode,
+        detail: Option<&str>,
+        current_rel: &str,
+    ) {
+        self.record_dir_failure(dir_rel, code, detail);
+        self.prefail_subtree(dir_rel, code, detail, current_rel);
+    }
+
     fn process_dirs(&mut self) {
         for index in 0..self.plan.dirs.len() {
             if self.halted() {
@@ -1852,15 +1885,21 @@ impl<'a> ExecCtx<'a> {
                 break;
             }
             let dir = self.plan.dirs[index].clone();
+            let parent_rel = parent_rel_of(&dir.rel_path).to_string();
             if !dir.safe {
+                // Only record the unsafe directory itself when its parent target exists:
+                // descendants of an already-failed ancestor are skipped without duplicate
+                // directory-level failures. Subtree files keep the existing file-level path.
+                if self.dir_targets.contains_key(&parent_rel) {
+                    self.record_dir_failure(&dir.rel_path, ImportFailureCode::InvalidName, None);
+                }
                 continue;
             }
-            let parent_rel = parent_rel_of(&dir.rel_path).to_string();
             let Some(actual_parent) = self.dir_targets.get(&parent_rel).cloned() else {
                 continue;
             };
             if !self.parent_within_root(&actual_parent, &self.target_key) {
-                self.prefail_subtree(
+                self.prefail_dir_failure(
                     &dir.rel_path,
                     ImportFailureCode::TargetUnsafe,
                     None,
@@ -1869,7 +1908,7 @@ impl<'a> ExecCtx<'a> {
                 continue;
             }
             if self.namer.ensure_loaded(&actual_parent).is_err() {
-                self.prefail_subtree(
+                self.prefail_dir_failure(
                     &dir.rel_path,
                     ImportFailureCode::IoError,
                     Some("无法读取目标文件夹"),
@@ -1885,7 +1924,7 @@ impl<'a> ExecCtx<'a> {
                 .to_string();
             let target_path = actual_parent.join(&dir_name);
             if path_too_long(&target_path) {
-                self.prefail_subtree(
+                self.prefail_dir_failure(
                     &dir.rel_path,
                     ImportFailureCode::PathTooLong,
                     None,
@@ -1938,7 +1977,7 @@ impl<'a> ExecCtx<'a> {
                     let mut chosen = match self.namer.next_name(&actual_parent, &dir_name, "dir") {
                         Ok(name) => name,
                         Err(_) => {
-                            self.prefail_subtree(
+                            self.prefail_dir_failure(
                                 &dir.rel_path,
                                 ImportFailureCode::NameConflict,
                                 None,
@@ -1950,7 +1989,7 @@ impl<'a> ExecCtx<'a> {
                     loop {
                         self.ops.before_renamed_dir(&dir.rel_path, &actual_parent);
                         if !self.parent_within_root(&actual_parent, &self.target_key) {
-                            self.prefail_subtree(
+                            self.prefail_dir_failure(
                                 &dir.rel_path,
                                 ImportFailureCode::TargetUnsafe,
                                 None,
@@ -1960,7 +1999,7 @@ impl<'a> ExecCtx<'a> {
                         }
                         let candidate_path = actual_parent.join(&chosen);
                         if path_too_long(&candidate_path) {
-                            self.prefail_subtree(
+                            self.prefail_dir_failure(
                                 &dir.rel_path,
                                 ImportFailureCode::PathTooLong,
                                 None,
@@ -1992,7 +2031,7 @@ impl<'a> ExecCtx<'a> {
                                 match self.namer.next_name(&actual_parent, &dir_name, "dir") {
                                     Ok(next) => chosen = next,
                                     Err(_) => {
-                                        self.prefail_subtree(
+                                        self.prefail_dir_failure(
                                             &dir.rel_path,
                                             ImportFailureCode::NameConflict,
                                             None,
@@ -2009,7 +2048,7 @@ impl<'a> ExecCtx<'a> {
                             }
                             Err(rename_err) => {
                                 let code = classify_write_error(&rename_err, &chosen);
-                                self.prefail_subtree(
+                                self.prefail_dir_failure(
                                     &dir.rel_path,
                                     code,
                                     Some(&rename_err.to_string()),
@@ -2027,7 +2066,7 @@ impl<'a> ExecCtx<'a> {
                 }
                 Err(err) => {
                     let code = classify_write_error(&err, &dir_name);
-                    self.prefail_subtree(
+                    self.prefail_dir_failure(
                         &dir.rel_path,
                         code,
                         Some(&err.to_string()),
@@ -2775,6 +2814,7 @@ fn execute_prepared_with_ops<'a>(
         dir_targets,
         prefailed: HashSet::new(),
         failed: FailureCollector::new(limits.max_list_entries),
+        record_dir_failures: false,
         processed: 0,
         imported: 0,
         renamed: 0,
@@ -3051,6 +3091,7 @@ fn import_dropped_paths_impl(
         dir_targets,
         prefailed: HashSet::new(),
         failed,
+        record_dir_failures: true,
         processed: 0,
         imported: 0,
         renamed: 0,
@@ -4733,6 +4774,7 @@ mod tests {
             dir_targets,
             prefailed: HashSet::new(),
             failed: FailureCollector::new(max_failed),
+            record_dir_failures: false,
             processed: 0,
             imported: 0,
             renamed: 0,
@@ -4967,6 +5009,74 @@ mod tests {
             cancel,
             &LinkPublishOps,
         )
+    }
+
+    fn run_dropped_plan_with_ops(
+        target: &Path,
+        plan: ImportPlan,
+        max_failed: usize,
+        ops: &dyn ImportOps,
+    ) -> FolderImportSummary {
+        let target_canon = fs::canonicalize(target).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut progress = |_: ImportProgress| {};
+        let tracker = ProgressTracker::new("job-dropped-plan", Duration::ZERO, &mut progress);
+        let mut dir_targets = HashMap::new();
+        dir_targets.insert(String::new(), target_canon.clone());
+        let mut ctx = ExecCtx {
+            plan,
+            resolver: SourceResolver::Dropped {
+                roots: HashMap::new(),
+                file_bindings: Vec::new(),
+            },
+            target: &target_canon,
+            target_key: path_key(&target_canon),
+            job_id: "job-dropped-plan",
+            skip_existing: false,
+            cancel: &cancel,
+            ops,
+            tracker,
+            namer: ImportNamer::new(20),
+            dir_targets,
+            prefailed: HashSet::new(),
+            failed: FailureCollector::new(max_failed),
+            record_dir_failures: true,
+            processed: 0,
+            imported: 0,
+            renamed: 0,
+            renamed_dir: 0,
+            created_dir: 0,
+            merged_dir: 0,
+            skipped_existing: 0,
+            bytes_copied: 0,
+            cancelled: false,
+            aborted_reason: None,
+            stop: false,
+            buffer: vec![0u8; COPY_CHUNK_BYTES],
+            entries_total: 1,
+            planned_top_dir_renames: HashMap::new(),
+            rename_entries: Vec::new(),
+            rename_limit: max_failed,
+        };
+        ctx.process_dirs();
+        if !ctx.halted() {
+            ctx.process_files();
+        }
+        ctx.into_folder_summary()
+    }
+
+    fn exec_plan(dirs: Vec<PlanDir>, files: Vec<PlanFile>) -> ImportPlan {
+        ImportPlan {
+            kind: ImportKind::Markdown,
+            dirs,
+            files,
+            skipped: Vec::new(),
+            skipped_total: 0,
+            skipped_truncated: false,
+            scan_truncated: false,
+            cancelled: false,
+            items_visited: 0,
+        }
     }
 
     fn drop_import_err(result: Result<FolderImportSummary, AppError>) -> String {
@@ -5589,6 +5699,37 @@ mod tests {
         assert_eq!(summary.skipped_count, 1);
         assert_eq!(summary.skipped, pre_skipped);
         assert_eq!(summary.skipped[0].reason, ImportSkipReason::Symlink);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_pre_skipped_only_honors_preset_cancel() {
+        let dir = TestDir::new();
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(true);
+        let pre_skipped = vec![ImportSkippedEntry {
+            rel_path: "link.md".to_string(),
+            reason: ImportSkipReason::Symlink,
+            is_dir: false,
+        }];
+        let (summary, _) = run_dropped(
+            &dest,
+            &[],
+            pre_skipped.clone(),
+            &limits(),
+            &cancel,
+        );
+        assert!(summary.cancelled);
+        assert!(summary.aborted_reason.is_none());
+        assert_eq!(summary.entries_total, 1);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.skipped_count, 1);
+        assert_eq!(summary.skipped, pre_skipped);
         assert_eq!(summary.failed_count, 0);
         assert_eq!(summary.not_processed_count, 0);
         assert!(fs::read_dir(&dest).unwrap().next().is_none());
@@ -6278,6 +6419,288 @@ mod tests {
     }
 
     #[test]
+    fn dropped_empty_dir_invalid_name_records_single_directory_failure() {
+        let dir = TestDir::new();
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let plan = exec_plan(
+            vec![
+                PlanDir {
+                    rel_path: "bad:name".into(),
+                    depth: 0,
+                    safe: false,
+                },
+                PlanDir {
+                    rel_path: "bad:name/inner".into(),
+                    depth: 1,
+                    safe: false,
+                },
+            ],
+            Vec::new(),
+        );
+        let summary =
+            run_dropped_plan_with_ops(&target, plan, MAX_FAILED_LIST, &LinkPublishOps);
+
+        assert_eq!(summary.entries_total, 1);
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].rel_path, "bad:name");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::InvalidName);
+        assert_eq!(summary.failed[0].message, "文件名不合法");
+        assert!(!summary.failed_truncated);
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn dropped_invalid_name_dir_keeps_existing_file_invalid_name_path() {
+        let dir = TestDir::new();
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let plan = exec_plan(
+            vec![PlanDir {
+                rel_path: "bad:name".into(),
+                depth: 0,
+                safe: false,
+            }],
+            vec![PlanFile {
+                rel_path: "bad:name/note.md".into(),
+                size: 4,
+                safe: false,
+            }],
+        );
+        let summary =
+            run_dropped_plan_with_ops(&target, plan, MAX_FAILED_LIST, &LinkPublishOps);
+
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 2);
+        assert_eq!(summary.failed.len(), 2);
+        assert_eq!(summary.failed[0].rel_path, "bad:name");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::InvalidName);
+        assert_eq!(summary.failed[1].rel_path, "bad:name/note.md");
+        assert_eq!(summary.failed[1].code, ImportFailureCode::InvalidName);
+        assert_eq!(summary.failed[1].message, "文件名不合法");
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn dropped_empty_dir_failures_respect_failed_list_cap() {
+        let dir = TestDir::new();
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let plan = exec_plan(
+            vec![
+                PlanDir {
+                    rel_path: "bad:1".into(),
+                    depth: 0,
+                    safe: false,
+                },
+                PlanDir {
+                    rel_path: "bad:2".into(),
+                    depth: 0,
+                    safe: false,
+                },
+                PlanDir {
+                    rel_path: "bad:3".into(),
+                    depth: 0,
+                    safe: false,
+                },
+            ],
+            Vec::new(),
+        );
+        let summary = run_dropped_plan_with_ops(&target, plan, 2, &LinkPublishOps);
+
+        assert_eq!(summary.failed_count, 3);
+        assert_eq!(summary.failed.len(), 2);
+        assert!(summary.failed_truncated);
+        assert_eq!(summary.failed[0].rel_path, "bad:1");
+        assert_eq!(summary.failed[1].rel_path, "bad:2");
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropped_empty_dir_path_too_long_records_directory_failure() {
+        let dir = TestDir::new();
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let long_dir = "d".repeat(200);
+        let plan = exec_plan(
+            vec![PlanDir {
+                rel_path: long_dir.clone(),
+                depth: 1,
+                safe: true,
+            }],
+            Vec::new(),
+        );
+        let summary =
+            run_dropped_plan_with_ops(&target, plan, MAX_FAILED_LIST, &LinkPublishOps);
+
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].rel_path, long_dir);
+        assert_eq!(summary.failed[0].code, ImportFailureCode::PathTooLong);
+        assert_eq!(summary.failed[0].message, "目标路径过长");
+        assert!(!summary.failed_truncated);
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn dropped_empty_dir_rename_exhaustion_records_directory_failure() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.mkdir("merge/emptybad/deeper");
+        src.write("merge/keep.md", b"keep");
+        let dest = dir.join("dest");
+        fs::create_dir_all(dest.join("merge")).unwrap();
+        fs::write(dest.join("merge/emptybad"), b"occupied").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut small = limits();
+        small.max_conflict_index = 1;
+
+        let (summary, _) = run_dropped(
+            &dest,
+            &[src.join("merge")],
+            vec![],
+            &small,
+            &cancel,
+        );
+
+        assert_eq!(summary.entries_total, 1);
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.merged_dir_count, 1);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].rel_path, "merge/emptybad");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::NameConflict);
+        assert_eq!(
+            summary.failed[0].message,
+            "目标位置同名项目过多，无法自动重命名"
+        );
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read(dest.join("merge/emptybad")).unwrap(), b"occupied");
+        assert!(!dest.join("merge/emptybad (2)").exists());
+        assert!(!dest.join("merge/emptybad/deeper").exists());
+        assert_eq!(fs::read(dest.join("merge/keep.md")).unwrap(), b"keep");
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_nested_dir_failure_records_directory_and_subtree_files() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("merge/fullbad/note.md", b"note");
+        let dest = dir.join("dest");
+        fs::create_dir_all(dest.join("merge")).unwrap();
+        fs::write(dest.join("merge/fullbad"), b"occupied").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut small = limits();
+        small.max_conflict_index = 1;
+
+        let (summary, _) = run_dropped(
+            &dest,
+            &[src.join("merge")],
+            vec![],
+            &small,
+            &cancel,
+        );
+
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.merged_dir_count, 1);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 2);
+        assert_eq!(summary.failed.len(), 2);
+        assert_eq!(summary.failed[0].rel_path, "merge/fullbad");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::NameConflict);
+        assert_eq!(summary.failed[1].rel_path, "merge/fullbad/note.md");
+        assert_eq!(summary.failed[1].code, ImportFailureCode::NameConflict);
+        assert_eq!(
+            summary.failed[1].message,
+            "目标位置同名项目过多，无法自动重命名"
+        );
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read(dest.join("merge/fullbad")).unwrap(), b"occupied");
+        assert!(!dest.join("merge/fullbad/note.md").exists());
+        assert!(!dest.join("merge/fullbad (2)").exists());
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_renamed_dir_parent_unsafe_records_directory_failure() {
+        let dir = TestDir::new();
+        let target = dir.join("target");
+        let outside = dir.join("outside");
+        fs::create_dir_all(target.join("parent")).unwrap();
+        fs::write(target.join("parent/sub"), b"occupies").unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let ops = ReplaceParentBeforeRenamedDirOps {
+            outside: outside.clone(),
+            linked: std::cell::Cell::new(false),
+        };
+        let plan = exec_plan(
+            vec![
+                PlanDir {
+                    rel_path: "parent".into(),
+                    depth: 0,
+                    safe: true,
+                },
+                PlanDir {
+                    rel_path: "parent/sub".into(),
+                    depth: 1,
+                    safe: true,
+                },
+                PlanDir {
+                    rel_path: "parent/sub/deeper".into(),
+                    depth: 2,
+                    safe: true,
+                },
+            ],
+            vec![PlanFile {
+                rel_path: "parent/sub/x.md".into(),
+                size: 1,
+                safe: true,
+            }],
+        );
+        let summary = run_dropped_plan_with_ops(&target, plan, MAX_FAILED_LIST, &ops);
+        if !ops.linked.get() {
+            eprintln!(
+                "skipping dropped renamed-dir parent replacement assertions: directory link unavailable"
+            );
+            return;
+        }
+
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.merged_dir_count, 1);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 2);
+        assert_eq!(summary.failed.len(), 2);
+        assert_eq!(summary.failed[0].rel_path, "parent/sub");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::TargetUnsafe);
+        assert_eq!(summary.failed[1].rel_path, "parent/sub/x.md");
+        assert_eq!(summary.failed[1].code, ImportFailureCode::TargetUnsafe);
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
     fn dropped_single_source_matches_legacy_import_for_nested_tree() {
         let dir = TestDir::new();
         let src = TestDir {
@@ -6367,6 +6790,237 @@ mod tests {
         assert_eq!(drop.renamed[0].original_name, "note.md");
         assert_eq!(drop.renamed[0].final_name, "note (2).md");
         assert_eq!(drop.renamed[0].kind, FolderImportRenameKind::File);
+        assert!(leftover_temps(&drop_dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_single_source_matches_legacy_import_for_file_failure() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("source"),
+        };
+        src.write("good.md", b"good");
+        src.write("sub/bad.md", b"bad");
+        let legacy_target = dir.join("legacy");
+        fs::create_dir_all(&legacy_target).unwrap();
+        let drop_dest = dir.join("drop");
+        fs::create_dir_all(&drop_dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = FailOpenPrefixOps {
+            prefix: "bad".to_string(),
+        };
+
+        let legacy = {
+            let mut progress = |_: ImportProgress| {};
+            execute_import_with_ops(
+                &src.path,
+                &legacy_target,
+                "job-legacy-failure",
+                false,
+                &limits(),
+                &cancel,
+                &mut progress,
+                &ops,
+            )
+            .unwrap()
+        };
+        let (drop, _) = run_dropped_with_ops(
+            &drop_dest,
+            std::slice::from_ref(&src.path),
+            vec![],
+            "job-drop-failure",
+            &limits(),
+            &cancel,
+            &ops,
+        );
+
+        assert_eq!(legacy.failed_count, 1);
+        assert_eq!(drop.failed_count, legacy.failed_count);
+        assert_eq!(drop.imported_count, legacy.imported_count);
+        assert_eq!(drop.renamed_count, legacy.renamed_count);
+        assert_eq!(drop.renamed_dir_count, legacy.renamed_dir_count);
+        assert_eq!(drop.created_dir_count, legacy.created_dir_count + 1);
+        assert_eq!(drop.merged_dir_count, legacy.merged_dir_count);
+        assert_eq!(drop.skipped_count, legacy.skipped_count);
+        assert_eq!(drop.bytes_copied, legacy.bytes_copied);
+        assert_eq!(drop.not_processed_count, legacy.not_processed_count);
+        assert_eq!(drop.cancelled, legacy.cancelled);
+        assert_eq!(drop.aborted_reason, legacy.aborted_reason);
+        assert_eq!(legacy.imported_count, 1);
+        assert_eq!(legacy.bytes_copied, 4);
+        assert_eq!(legacy.failed[0].rel_path, "sub/bad.md");
+        assert_eq!(legacy.failed[0].code, ImportFailureCode::IoError);
+        assert_eq!(
+            drop.failed[0]
+                .rel_path
+                .strip_prefix("source/")
+                .unwrap_or(&drop.failed[0].rel_path),
+            legacy.failed[0].rel_path
+        );
+        assert_eq!(drop.failed[0].code, legacy.failed[0].code);
+        assert_eq!(drop.failed[0].message, legacy.failed[0].message);
+        assert_eq!(fs::read(legacy_target.join("good.md")).unwrap(), b"good");
+        assert_eq!(
+            fs::read(drop_dest.join("source/good.md")).unwrap(),
+            b"good"
+        );
+        assert!(!legacy_target.join("sub/bad.md").exists());
+        assert!(!drop_dest.join("source/sub/bad.md").exists());
+        assert!(leftover_temps(&legacy_target).is_empty());
+        assert!(leftover_temps(&drop_dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_single_source_matches_legacy_import_for_mid_copy_cancel() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("source"),
+        };
+        src.write("a.md", b"a");
+        src.write("b.md", b"b");
+        let legacy_target = dir.join("legacy");
+        fs::create_dir_all(&legacy_target).unwrap();
+        let drop_dest = dir.join("drop");
+        fs::create_dir_all(&drop_dest).unwrap();
+
+        let legacy_cancel = AtomicBool::new(false);
+        let legacy = {
+            let mut progress = |payload: ImportProgress| {
+                if payload.phase == ImportProgressPhase::Copying
+                    && payload.processed == 1
+                    && payload
+                        .current_rel_path
+                        .as_deref()
+                        .map(|rel| rel.ends_with("a.md"))
+                        .unwrap_or(false)
+                {
+                    legacy_cancel.store(true, Ordering::SeqCst);
+                }
+            };
+            execute_import_with_ops(
+                &src.path,
+                &legacy_target,
+                "job-legacy-cancel",
+                false,
+                &limits(),
+                &legacy_cancel,
+                &mut progress,
+                &LinkPublishOps,
+            )
+            .unwrap()
+        };
+        let drop_cancel = AtomicBool::new(false);
+        let drop = {
+            let mut progress = |payload: ImportProgress| {
+                if payload.phase == ImportProgressPhase::Copying
+                    && payload.processed == 1
+                    && payload
+                        .current_rel_path
+                        .as_deref()
+                        .map(|rel| rel.ends_with("a.md"))
+                        .unwrap_or(false)
+                {
+                    drop_cancel.store(true, Ordering::SeqCst);
+                }
+            };
+            import_dropped_paths_with_ops(
+                &drop_dest,
+                std::slice::from_ref(&src.path),
+                vec![],
+                "job-drop-cancel",
+                &limits(),
+                &drop_cancel,
+                &mut progress,
+                &LinkPublishOps,
+            )
+            .unwrap()
+        };
+
+        assert!(legacy.cancelled);
+        assert!(drop.cancelled);
+        assert_eq!(drop.cancelled, legacy.cancelled);
+        assert_eq!(drop.aborted_reason, legacy.aborted_reason);
+        assert_eq!(drop.imported_count, legacy.imported_count);
+        assert_eq!(drop.renamed_count, legacy.renamed_count);
+        assert_eq!(drop.renamed_dir_count, legacy.renamed_dir_count);
+        assert_eq!(drop.created_dir_count, legacy.created_dir_count + 1);
+        assert_eq!(drop.merged_dir_count, legacy.merged_dir_count);
+        assert_eq!(drop.skipped_count, legacy.skipped_count);
+        assert_eq!(drop.failed_count, legacy.failed_count);
+        assert_eq!(drop.bytes_copied, legacy.bytes_copied);
+        assert_eq!(drop.not_processed_count, legacy.not_processed_count);
+        assert_eq!(legacy.imported_count, 1);
+        assert_eq!(legacy.bytes_copied, 1);
+        assert_eq!(legacy.not_processed_count, 1);
+        assert!(drop.failed.is_empty());
+        assert_eq!(fs::read(legacy_target.join("a.md")).unwrap(), b"a");
+        assert!(!legacy_target.join("b.md").exists());
+        assert_eq!(fs::read(drop_dest.join("source/a.md")).unwrap(), b"a");
+        assert!(!drop_dest.join("source/b.md").exists());
+        assert!(leftover_temps(&legacy_target).is_empty());
+        assert!(leftover_temps(&drop_dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_single_source_matches_legacy_import_for_disk_full_abort() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("source"),
+        };
+        src.write("a.md", b"aaaa");
+        src.write("b.md", b"bbbb");
+        let legacy_target = dir.join("legacy");
+        fs::create_dir_all(&legacy_target).unwrap();
+        let drop_dest = dir.join("drop");
+        fs::create_dir_all(&drop_dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let legacy_ops = DiskFullSecondWriteOps {
+            writes: std::cell::Cell::new(0),
+        };
+        let legacy = run_with_ops(
+            &src.path,
+            &legacy_target,
+            false,
+            &limits(),
+            &cancel,
+            &legacy_ops,
+        );
+        let drop_ops = DiskFullSecondWriteOps {
+            writes: std::cell::Cell::new(0),
+        };
+        let (drop, _) = run_dropped_with_ops(
+            &drop_dest,
+            std::slice::from_ref(&src.path),
+            vec![],
+            "job-drop-disk-full-compare",
+            &limits(),
+            &cancel,
+            &drop_ops,
+        );
+
+        assert_eq!(legacy.aborted_reason, Some(ImportAbortReason::DiskFull));
+        assert_eq!(drop.aborted_reason, legacy.aborted_reason);
+        assert_eq!(drop.cancelled, legacy.cancelled);
+        assert_eq!(drop.imported_count, legacy.imported_count);
+        assert_eq!(drop.renamed_count, legacy.renamed_count);
+        assert_eq!(drop.renamed_dir_count, legacy.renamed_dir_count);
+        assert_eq!(drop.created_dir_count, legacy.created_dir_count + 1);
+        assert_eq!(drop.merged_dir_count, legacy.merged_dir_count);
+        assert_eq!(drop.skipped_count, legacy.skipped_count);
+        assert_eq!(drop.failed_count, legacy.failed_count);
+        assert_eq!(drop.bytes_copied, legacy.bytes_copied);
+        assert_eq!(drop.not_processed_count, legacy.not_processed_count);
+        assert_eq!(legacy.imported_count, 1);
+        assert_eq!(legacy.bytes_copied, 4);
+        assert_eq!(legacy.not_processed_count, 1);
+        assert_eq!(fs::read(legacy_target.join("a.md")).unwrap(), b"aaaa");
+        assert!(!legacy_target.join("b.md").exists());
+        assert_eq!(
+            fs::read(drop_dest.join("source/a.md")).unwrap(),
+            b"aaaa"
+        );
+        assert!(!drop_dest.join("source/b.md").exists());
+        assert!(leftover_temps(&legacy_target).is_empty());
         assert!(leftover_temps(&drop_dest).is_empty());
     }
 
