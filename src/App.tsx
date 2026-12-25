@@ -15,6 +15,7 @@ import {
 import { ConfirmHost } from "./components/ConfirmDialog";
 import { CommentsPanel } from "./components/CommentsPanel";
 import { ExportMarkdownModal } from "./components/ExportMarkdownModal";
+import { ExternalDropLayer } from "./components/ExternalDropLayer";
 import { FolderCommentsDialog } from "./components/FolderCommentsDialog";
 import { ImportWizardModal } from "./components/ImportWizardModal";
 import { LogoMark } from "./components/LogoMark";
@@ -41,6 +42,12 @@ import {
 import { toOpenPathIntent } from "./core/linkOpenAction";
 import { isJumpRequestForTarget } from "./core/jumpRequest";
 import { docPathKey, joinFolderPath } from "./core/paths";
+import { baseNameOf } from "./core/fileKind";
+import {
+  DRAG_IMPORT_COPY,
+  formatDragImportChip,
+  prefersReducedMotion,
+} from "./core/dragImport";
 import {
   buildCommentThreads,
   countUnresolvedThreads,
@@ -163,7 +170,11 @@ export function App() {
     trashRetentionDays,
     setTrashRetentionDays,
     unusedTrashing,
-    dragActive,
+    externalDrag,
+    dropRipple,
+    dragImportJob,
+    cancelDragImport,
+    expandDirRequest,
     jumpToLine,
     jumpToHeadingText,
     jumpToAnchor,
@@ -389,6 +400,30 @@ export function App() {
   ]);
 
   const [exportMarkdownOpen, setExportMarkdownOpen] = useState(false);
+
+  // Keep the full-page drop frame mounted briefly after a drop so it can
+  // fade/collapse (160 ms, §9.1); reduced motion unmounts immediately.
+  const [overlayReleasing, setOverlayReleasing] = useState(false);
+  const prevExternalDragActiveRef = useRef(false);
+  const prevDropRippleIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    const wasActive = prevExternalDragActiveRef.current;
+    prevExternalDragActiveRef.current = externalDrag.active;
+    const rippleIsNew =
+      dropRipple !== null && dropRipple.id !== prevDropRippleIdRef.current;
+    prevDropRippleIdRef.current = dropRipple?.id ?? null;
+    if (
+      wasActive &&
+      !externalDrag.active &&
+      rippleIsNew &&
+      !prefersReducedMotion()
+    ) {
+      setOverlayReleasing(true);
+      const timer = window.setTimeout(() => setOverlayReleasing(false), 160);
+      return () => window.clearTimeout(timer);
+    }
+    if (externalDrag.active) setOverlayReleasing(false);
+  }, [externalDrag.active, dropRipple]);
 
   // Editors stay mounted while their tab is inactive so undo history, caret
   // and ProseMirror state survive tab switching. Only visited documents enter
@@ -1147,6 +1182,22 @@ export function App() {
     },
   ];
 
+  const externalDropTargetName =
+    externalDrag.target && folder
+      ? externalDrag.target.kind === "root"
+        ? folder.name
+        : externalDrag.target.kind === "dir"
+          ? baseNameOf(externalDrag.target.relPath)
+          : externalDrag.target.destRelDir === ""
+            ? folder.name
+            : baseNameOf(externalDrag.target.destRelDir)
+      : "";
+  const externalDropChip =
+    externalDrag.active && externalDrag.target !== null
+      ? formatDragImportChip(externalDropTargetName)
+      : null;
+  const reducedMotion = prefersReducedMotion();
+
   return (
     <div
       className={`app-shell ${focusMode ? "focus-mode" : ""}${
@@ -1207,6 +1258,11 @@ export function App() {
             onShowFolderComments={(folderPath) =>
               void openFolderComments(folderPath)
             }
+            externalDropTarget={externalDrag.target}
+            externalDropActive={externalDrag.active}
+            dragImportJob={dragImportJob}
+            onCancelDragImport={cancelDragImport}
+            expandDirRequest={expandDirRequest}
           />
           <PanelResizer
             edge="right"
@@ -1550,11 +1606,20 @@ export function App() {
         )}
       </main>
 
-      {dragActive && (
-        <div className="drop-overlay">
-          <div className="drop-overlay-box">松开以打开文件或文件夹</div>
-        </div>
-      )}
+      <ExternalDropLayer
+        active={externalDrag.active || overlayReleasing}
+        target={externalDrag.active ? externalDrag.target : null}
+        chip={externalDropChip}
+        pointer={externalDrag.pointer}
+        pill={
+          externalDrag.active && externalDrag.target === null
+            ? DRAG_IMPORT_COPY.pillMainArea
+            : null
+        }
+        releasing={overlayReleasing}
+        ripple={dropRipple}
+        reducedMotion={reducedMotion}
+      />
 
       {searchModal !== "closed" && (
         <SearchModal

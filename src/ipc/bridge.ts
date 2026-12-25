@@ -35,6 +35,7 @@ import type {
   EmptyTrashPayload,
   FolderCommentGroup,
   FolderCommentsResult,
+  FolderImportSummary,
   ImportAnalysis,
   ImportConflictPreview,
   ImportExecuteRequest,
@@ -208,6 +209,14 @@ const tauriClient: NotevaIpcClient = {
 
   executeImport(request) {
     return invoke<ImportSummary>("execute_import", { request });
+  },
+
+  importPathsIntoFolder(params) {
+    return invoke<FolderImportSummary>("import_paths_into_folder", {
+      jobId: params.jobId,
+      destDir: params.destDir,
+      sourcePaths: params.sourcePaths,
+    });
   },
 
   cancelImport(jobId) {
@@ -2334,6 +2343,10 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async executeImport(request) {
       return runMockImport(request);
+    },
+
+    async importPathsIntoFolder() {
+      throw new Error("仅在桌面版可用");
     },
 
     async cancelImport(jobId) {

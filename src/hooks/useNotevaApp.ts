@@ -59,6 +59,19 @@ import {
 } from "../core/paneLayout";
 import { joinFolderPath, parentDirOf, resolveDocumentLink } from "../core/paths";
 import {
+  DRAG_IMPORT_COPY,
+  buildDragImportConfirm,
+  buildDragImportToast,
+  dedupeDropPaths,
+  dragImportErrorMessage,
+  prefersReducedMotion,
+  resolveExternalDropTarget,
+  type DragImportJobState,
+  type ExternalDragState,
+  type ExternalDropTarget,
+} from "../core/dragImport";
+import { isPathInsideFolder } from "../core/importWizard";
+import {
   isSameDocumentAnchorLink,
   normalizeAnchorTarget,
 } from "../core/headingAnchor";
@@ -298,6 +311,44 @@ function findTreeNodeByRelPath(
   return null;
 }
 
+function relativePathUnderFolder(
+  rootPath: string,
+  targetPath: string,
+): string | null {
+  const root = rootPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const target = targetPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const rootLower = root.toLowerCase();
+  const targetLower = target.toLowerCase();
+  if (targetLower === rootLower) return "";
+  if (!targetLower.startsWith(`${rootLower}/`)) return null;
+  return target.slice(root.length + 1);
+}
+
+const IDLE_EXTERNAL_DRAG: ExternalDragState = {
+  active: false,
+  target: null,
+  pointer: null,
+};
+
+function sameExternalDropTarget(
+  a: ExternalDropTarget | null,
+  b: ExternalDropTarget | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "root" || b.kind === "root") return true;
+  if (a.kind === "dir" && b.kind === "dir") return a.relPath === b.relPath;
+  if (a.kind === "gap" && b.kind === "gap") {
+    return (
+      a.relPath === b.relPath &&
+      a.position === b.position &&
+      a.destRelDir === b.destRelDir
+    );
+  }
+  return false;
+}
+
 function countTreeFiles(node: FileNode): number {
   if (!node.isDir) return 1;
   let total = 0;
@@ -369,7 +420,23 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     assets: UnusedAsset[];
   } | null>(null);
   const [unusedTrashing, setUnusedTrashing] = useState(false);
-  const [dragActive, setDragActive] = useState(false);
+  const [externalDrag, setExternalDrag] = useState<ExternalDragState>({
+    active: false,
+    target: null,
+    pointer: null,
+  });
+  const dragActive = externalDrag.active;
+  const [dropRipple, setDropRipple] = useState<{
+    id: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [dragImportJob, setDragImportJob] =
+    useState<DragImportJobState | null>(null);
+  const [expandDirRequest, setExpandDirRequest] = useState<{
+    relPath: string;
+    seq: number;
+  } | null>(null);
 
 
   const [jumpToLine, setJumpToLine] = useState<{
@@ -557,6 +624,12 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   const savingPathsRef = useRef<Set<string>>(new Set());
   const sidebarOpenRef = useRef(sidebarOpen);
   sidebarOpenRef.current = sidebarOpen;
+  const focusModeRef = useRef(focusMode);
+  focusModeRef.current = focusMode;
+  const dragImportJobRef = useRef<DragImportJobState | null>(null);
+  const dragImportBusyRef = useRef(false);
+  const dropRippleIdRef = useRef(0);
+  const dropRippleTimerRef = useRef<number | null>(null);
   // Hot Exit: the session snapshot must not be written before the previous
   // one has been read and restored, or startup would erase it.
   const sessionReadyRef = useRef(false);
@@ -905,14 +978,156 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     [showToast],
   );
 
+  const lastFolderScanRef = useRef<{
+    rootPath: string;
+    nodes: FileNode[];
+  } | null>(null);
+
   const refreshFolder = useCallback(async (rootPath: string) => {
     try {
       const nodes = await ipc.scanFolder(rootPath);
+      lastFolderScanRef.current = { rootPath, nodes };
       setTree(nodes);
     } catch {
       // Folder may have disappeared; keep the last tree.
+      lastFolderScanRef.current = null;
     }
   }, []);
+
+  const setDragJobState = useCallback((next: DragImportJobState | null) => {
+    dragImportJobRef.current = next;
+    setDragImportJob(next);
+  }, []);
+
+  const cancelDragImport = useCallback(() => {
+    const job = dragImportJobRef.current;
+    if (!job || job.cancelRequested) return;
+    setDragJobState({ ...job, cancelRequested: true });
+    try {
+      void ipc.cancelImport(job.jobId).catch(() => {});
+    } catch {
+      // Cancellation is best-effort; the job result still drives the UI.
+    }
+  }, [setDragJobState]);
+
+  const handleExternalImportDrop = useCallback(
+    (target: ExternalDropTarget, paths: readonly string[]): void => {
+      void (async () => {
+        const folderNow = folderRef.current;
+        if (!folderNow) return;
+        if (dragImportBusyRef.current) {
+          showToast(DRAG_IMPORT_COPY.busy, null, { type: "warning" });
+          return;
+        }
+        if (document.querySelector(".confirm-backdrop, .modal-backdrop")) {
+          showToast(DRAG_IMPORT_COPY.dialogOpen, null, { type: "warning" });
+          return;
+        }
+        const entries = dedupeDropPaths(paths);
+        if (entries.length === 0) return;
+
+        let destRelDir = "";
+        if (target.kind === "dir") destRelDir = target.relPath;
+        else if (target.kind === "gap") destRelDir = target.destRelDir;
+        const destAbs = joinFolderPath(folderNow.path, destRelDir);
+        const destName =
+          destRelDir === "" ? folderNow.name : baseNameOf(destRelDir);
+
+        const prevFocus = document.activeElement as HTMLElement | null;
+        let ok = false;
+        try {
+          ok = await confirmAction(buildDragImportConfirm(entries, destName));
+        } finally {
+          window.setTimeout(() => {
+            const active = document.activeElement as HTMLElement | null;
+            if (
+              (active === document.body || active === null) &&
+              prevFocus?.isConnected &&
+              typeof prevFocus.focus === "function"
+            ) {
+              prevFocus.focus({ preventScroll: true });
+            }
+          }, 0);
+        }
+        if (!ok) return;
+
+        dragImportBusyRef.current = true;
+        let unlisten: (() => void) | null = null;
+        try {
+          const jobId = `drag-${crypto.randomUUID()}`;
+          const sourcePaths = [...paths];
+          unlisten = await ipc.onImportProgress((incoming) => {
+            if (incoming.jobId !== jobId) return;
+            const prev = dragImportJobRef.current;
+            if (!prev || prev.jobId !== jobId) return;
+            setDragJobState({
+              ...prev,
+              phase: incoming.phase,
+              processed: incoming.processed,
+              total: incoming.total,
+              currentRelPath: incoming.currentRelPath,
+            });
+          });
+          setDragJobState({
+            jobId,
+            destRelDir,
+            destName,
+            phase: "scanning",
+            processed: 0,
+            total: 0,
+            currentRelPath: null,
+            cancelRequested: false,
+          });
+          const summary = await ipc.importPathsIntoFolder({
+            jobId,
+            destDir: destAbs,
+            sourcePaths,
+          });
+          const toast = buildDragImportToast(summary, destName);
+          showToast(toast.message, null, {
+            type: toast.type,
+            detail: toast.detail,
+          });
+        } catch (err) {
+          showToast(dragImportErrorMessage(err), null, { type: "error" });
+        } finally {
+          try {
+            unlisten?.();
+          } catch {
+            // Listener teardown must not mask the command result.
+          }
+          setDragJobState(null);
+          dragImportBusyRef.current = false;
+
+          const currentFolder = folderRef.current;
+          if (
+            currentFolder &&
+            isPathInsideFolder(currentFolder.path, destAbs)
+          ) {
+            await refreshFolder(currentFolder.path);
+            setUnusedScan(null);
+            const scan = lastFolderScanRef.current;
+            if (scan && scan.rootPath === currentFolder.path) {
+              const expandRel = relativePathUnderFolder(
+                currentFolder.path,
+                destAbs,
+              );
+              if (expandRel) {
+                const node = findTreeNodeByRelPath(scan.nodes, expandRel);
+                if (node?.isDir) {
+                  setExpandDirRequest((prev) => ({
+                    relPath: expandRel,
+                    seq: (prev?.seq ?? 0) + 1,
+                  }));
+                }
+              }
+            }
+          }
+        }
+      })();
+    },
+    [refreshFolder, setDragJobState, showToast],
+  );
 
   const { recordDiskFingerprint } = useExternalSync({
     folderRef,
@@ -2223,20 +2438,120 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   }, [applyPaneLayout, restoreSession]);
 
 
-  // Drag & drop from Explorer / Finder: open dropped files or folders.
+  // Drag & drop from Explorer / Finder: sidebar targets import copies (#48);
+  // anywhere else keeps the existing open-file / image / HTML-block flow.
   useEffect(() => {
     if (!ipc.isDesktopRuntime) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    let rafId: number | null = null;
+    let pendingPointer: { x: number; y: number } | null = null;
+
+    const cancelScheduledOver = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      pendingPointer = null;
+    };
+
+    const resolveTargetAt = (pointer: { x: number; y: number }) => {
+      const hit =
+        typeof document.elementFromPoint === "function"
+          ? document.elementFromPoint(pointer.x, pointer.y)
+          : null;
+      return resolveExternalDropTarget(hit, pointer, {
+        hasFolder: folderRef.current !== null,
+        sidebarVisible: sidebarOpenRef.current && !focusModeRef.current,
+      });
+    };
+
+    const handleWindowBlur = () => {
+      cancelScheduledOver();
+      setExternalDrag(IDLE_EXTERNAL_DRAG);
+    };
+    window.addEventListener("blur", handleWindowBlur);
+
     void getCurrentWebview()
       .onDragDropEvent((event) => {
         const payload = event.payload;
-        if (payload.type === "enter" || payload.type === "over") {
-          setDragActive(true);
+        if (
+          (payload.type === "enter" ||
+            payload.type === "over" ||
+            payload.type === "drop") &&
+          document.querySelector('.sidebar[data-internal-drag="true"]')
+        ) {
+          // Internal HTML5 row dragging takes precedence (I-5).
+          return;
+        }
+        if (payload.type === "enter") {
+          const dpr = window.devicePixelRatio || 1;
+          const pointer = {
+            x: payload.position.x / dpr,
+            y: payload.position.y / dpr,
+          };
+          cancelScheduledOver();
+          const target = resolveTargetAt(pointer);
+          setExternalDrag((prev) => ({
+            active: true,
+            target: sameExternalDropTarget(prev.target, target)
+              ? prev.target
+              : target,
+            pointer,
+          }));
+        } else if (payload.type === "over") {
+          const dpr = window.devicePixelRatio || 1;
+          pendingPointer = {
+            x: payload.position.x / dpr,
+            y: payload.position.y / dpr,
+          };
+          if (rafId === null) {
+            rafId = window.requestAnimationFrame(() => {
+              rafId = null;
+              const pointer = pendingPointer;
+              pendingPointer = null;
+              if (disposed || !pointer) return;
+              const target = resolveTargetAt(pointer);
+              setExternalDrag((prev) => ({
+                active: true,
+                target: sameExternalDropTarget(prev.target, target)
+                  ? prev.target
+                  : target,
+                pointer,
+              }));
+            });
+          }
         } else if (payload.type === "leave") {
-          setDragActive(false);
+          cancelScheduledOver();
+          setExternalDrag(IDLE_EXTERNAL_DRAG);
         } else if (payload.type === "drop") {
-          setDragActive(false);
+          cancelScheduledOver();
+          const dpr = window.devicePixelRatio || 1;
+          const pointer = {
+            x: payload.position.x / dpr,
+            y: payload.position.y / dpr,
+          };
+          setExternalDrag(IDLE_EXTERNAL_DRAG);
+          if (!prefersReducedMotion()) {
+            const id = dropRippleIdRef.current + 1;
+            dropRippleIdRef.current = id;
+            setDropRipple({ id, x: pointer.x, y: pointer.y });
+            if (dropRippleTimerRef.current !== null) {
+              window.clearTimeout(dropRippleTimerRef.current);
+            }
+            dropRippleTimerRef.current = window.setTimeout(() => {
+              dropRippleTimerRef.current = null;
+              setDropRipple((current) => (current?.id === id ? null : current));
+            }, 450);
+          }
+          const dropTarget = resolveTargetAt(pointer);
+          const dialogOpen =
+            document.querySelector(".confirm-backdrop, .modal-backdrop") !==
+            null;
+          if (dropTarget !== null && !dialogOpen) {
+            handleExternalImportDrop(dropTarget, payload.paths);
+            return;
+          }
           void (async () => {
             const session = activeSessionRef.current;
             const canInsertImages =
@@ -2254,7 +2569,6 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
                   payload as { position?: { x: number; y: number } }
                 ).position;
                 if (position) {
-                  const dpr = window.devicePixelRatio || 1;
                   const hit = document.elementFromPoint(
                     position.x / dpr,
                     position.y / dpr,
@@ -2335,9 +2649,15 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       .catch(() => {});
     return () => {
       disposed = true;
+      cancelScheduledOver();
+      if (dropRippleTimerRef.current !== null) {
+        window.clearTimeout(dropRippleTimerRef.current);
+        dropRippleTimerRef.current = null;
+      }
+      window.removeEventListener("blur", handleWindowBlur);
       unlisten?.();
     };
-  }, [showToast]);
+  }, [handleExternalImportDrop, showToast]);
 
   /**
    * Ctrl+click on a relative `.md` link: resolve it against the current
@@ -3490,7 +3810,12 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     unusedTrashing,
     setUnusedTrashing,
     dragActive,
-    setDragActive,
+    externalDrag,
+    dropRipple,
+    dragImportJob,
+    cancelDragImport,
+    handleExternalImportDrop,
+    expandDirRequest,
     jumpToLine,
     setJumpToLine,
     selectedText,

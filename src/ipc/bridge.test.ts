@@ -921,6 +921,16 @@ describe("browser mock import wizard", () => {
     expect(calls).toBe(0);
   });
 
+  it("rejects sidebar drop imports as desktop-only in browser preview", async () => {
+    await expect(
+      ipc.importPathsIntoFolder({
+        jobId: "drag-browser-mock",
+        destDir: "F:/Notes",
+        sourcePaths: ["F:/Notes/a.md"],
+      }),
+    ).rejects.toThrow("仅在桌面版可用");
+  });
+
   it("cancels a running mock import and reports unprocessed files", async () => {
     const source = await ipc.pickImportSourceFolder();
     const target = await ipc.pickImportTargetFolder();

@@ -231,6 +231,42 @@ export interface ImportProgress {
   failedCount: number;
 }
 
+/** #48 external drop-import: per-entry rename report. */
+export type FolderImportRenameKind = "file" | "dir";
+
+export interface FolderImportRename {
+  /** Final target relative path (relative to the destination folder, / separated). */
+  relPath: string;
+  /** Expected name (last segment). */
+  originalName: string;
+  /** Actual name (last segment). */
+  finalName: string;
+  kind: FolderImportRenameKind;
+}
+
+export interface FolderImportSummary {
+  jobId: string;
+  targetDir: string;
+  entriesTotal: number;
+  importedCount: number;
+  renamedCount: number;
+  renamedDirCount: number;
+  createdDirCount: number;
+  mergedDirCount: number;
+  skippedCount: number;
+  skipped: ImportSkippedEntry[];
+  skippedTruncated: boolean;
+  failed: ImportFailure[];
+  failedCount: number;
+  failedTruncated: boolean;
+  renamed: FolderImportRename[];
+  renamedTruncated: boolean;
+  bytesCopied: number;
+  cancelled: boolean;
+  abortedReason: "DISK_FULL" | null;
+  notProcessedCount: number;
+}
+
 export interface CopiedImagePayload {
   width: number;
   height: number;
@@ -366,6 +402,15 @@ export interface NotevaIpcClient {
   ): Promise<ImportAnalysis>;
   /** Run the import job; progress is delivered via `onImportProgress`. */
   executeImport(request: ImportExecuteRequest): Promise<ImportSummary>;
+  /**
+   * Copy dropped OS paths into an authorized folder inside the open folder
+   * (#48); progress arrives through `onImportProgress` keyed by `jobId`.
+   */
+  importPathsIntoFolder(params: {
+    jobId: string;
+    destDir: string;
+    sourcePaths: string[];
+  }): Promise<FolderImportSummary>;
   /** Request cancellation of a running job; false when the job is unknown. */
   cancelImport(jobId: string): Promise<boolean>;
   /** Subscribe to `app:import-progress`; call the returned function to stop. */

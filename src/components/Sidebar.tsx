@@ -55,6 +55,11 @@ import {
 } from "../core/fileTreeSort";
 import { compactPath, joinFolderPath, parentDirOf } from "../core/paths";
 import {
+  DRAG_IMPORT_COPY,
+  type DragImportJobState,
+  type ExternalDropTarget,
+} from "../core/dragImport";
+import {
   decideFileRowClick,
   fileLinkBadge,
   fileLinkState,
@@ -105,6 +110,15 @@ interface SidebarProps {
   onCleanupUnusedAssets: () => void;
   /** Open the aggregated comments dialog for a folder (absolute path). */
   onShowFolderComments?: (folderPath: string) => void;
+  /** External OS drag target (render-only highlight classes, #48). */
+  externalDropTarget?: ExternalDropTarget | null;
+  /** External OS drag is hovering the window (hides row actions). */
+  externalDropActive?: boolean;
+  /** Running sidebar drop-import job; renders the temporary progress strip. */
+  dragImportJob?: DragImportJobState | null;
+  onCancelDragImport?: () => void;
+  /** Auto-expand a collapsed target directory after a drop import finishes. */
+  expandDirRequest?: { relPath: string; seq: number } | null;
 }
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]);
@@ -243,6 +257,11 @@ function SidebarComponent({
   onMovePath,
   onCleanupUnusedAssets,
   onShowFolderComments,
+  externalDropTarget = null,
+  externalDropActive = false,
+  dragImportJob = null,
+  onCancelDragImport,
+  expandDirRequest = null,
 }: SidebarProps) {
   const [filter, setFilter] = useState("");
   /**
@@ -269,6 +288,7 @@ function SidebarComponent({
   const [sortMenu, setSortMenu] = useState<SortMenuState | null>(null);
   const sortMenuRef = useRef<HTMLDivElement>(null);
   const dragEndedAtRef = useRef(0);
+  const handledExpandSeqRef = useRef<number | null>(null);
 
   const trimmedFilter = filter.trim();
   const folderPath = folder?.path ?? null;
@@ -287,6 +307,35 @@ function SidebarComponent({
         : visibleTree,
     [visibleTree, folderPath, normalizedPrefs],
   );
+
+  useEffect(() => {
+    if (!expandDirRequest || expandDirRequest.seq === handledExpandSeqRef.current) {
+      return;
+    }
+    const relPath = expandDirRequest.relPath.replace(/\\/g, "/");
+    if (!relPath) {
+      handledExpandSeqRef.current = expandDirRequest.seq;
+      return;
+    }
+    // Wait for the refreshed tree if it has not rendered yet.
+    const target = findNodeByRelPath(tree, relPath);
+    if (!target || !target.isDir) return;
+    handledExpandSeqRef.current = expandDirRequest.seq;
+    // Do not expand when the active filter hides the target directory.
+    const visibleTarget = findNodeByRelPath(visibleTree, relPath);
+    if (!visibleTarget || !visibleTarget.isDir) return;
+    setExpandedDirs((prev) => {
+      const next = { ...prev };
+      let current = relPath;
+      while (current) {
+        next[current] = true;
+        const parent = parentDirOf(current);
+        if (!parent || parent === current) break;
+        current = parent;
+      }
+      return next;
+    });
+  }, [expandDirRequest, tree, visibleTree]);
 
   const normalizedActive = (activePath ?? "").replace(/\\/g, "/").toLowerCase();
   const isActive = (relPath: string) => {
@@ -695,12 +744,22 @@ function SidebarComponent({
           sortMenu?.kind === "folder" && sortMenu.relPath === node.relPath
             ? " sort-menu-anchor"
             : "";
+        const externalInto =
+          externalDropTarget?.kind === "dir" &&
+          externalDropTarget.relPath === node.relPath
+            ? " external-drop-into"
+            : "";
+        const externalGap =
+          externalDropTarget?.kind === "gap" &&
+          externalDropTarget.relPath === node.relPath
+            ? ` external-drop-${externalDropTarget.position}`
+            : "";
         return (
           <div key={`d:${node.relPath}`} className="tree-branch">
             <div
               className={`tree-row-wrap dir-row${
                 dropDirRel === node.relPath ? " drag-over" : ""
-              }${dragRelPath === node.relPath ? " dragging" : ""}${gapClass}${menuAnchor}`}
+              }${dragRelPath === node.relPath ? " dragging" : ""}${gapClass}${menuAnchor}${externalInto}${externalGap}`}
               data-rel-path={node.relPath}
               data-row-kind="dir"
               style={{ paddingLeft: `${8 + depth * 14}px` }}
@@ -920,6 +979,11 @@ function SidebarComponent({
 
       const active = isActive(node.relPath);
       const linkState = fileLinkState(node);
+      const externalGap =
+        externalDropTarget?.kind === "gap" &&
+        externalDropTarget.relPath === node.relPath
+          ? ` external-drop-${externalDropTarget.position}`
+          : "";
       return (
         <div
           key={`f:${node.relPath}`}
@@ -931,7 +995,7 @@ function SidebarComponent({
             dropGap?.relPath === node.relPath
               ? ` drop-${dropGap.position}`
               : ""
-          }`}
+          }${externalGap}`}
           data-rel-path={node.relPath}
           data-row-kind="file"
           style={{ paddingLeft: `${22 + depth * 14}px` }}
@@ -1055,7 +1119,10 @@ function SidebarComponent({
 
   return (
     <aside
-      className="sidebar"
+      className={`sidebar${externalDropActive ? " external-drop-active" : ""}${
+        externalDropTarget?.kind === "root" ? " external-drop-root" : ""
+      }${dragRelPath !== null ? " internal-drag-active" : ""}`}
+      data-internal-drag={dragRelPath !== null ? "true" : undefined}
       style={width ? { width, minWidth: width, flex: "0 0 auto" } : undefined}
     >
       <div className="sidebar-head">
@@ -1185,6 +1252,68 @@ function SidebarComponent({
       )}
 
       <div className="tree-scroll">
+        {dragImportJob && (
+          <div
+            className="drag-import-strip"
+            role="progressbar"
+            aria-label={DRAG_IMPORT_COPY.progress.ariaLabel}
+            aria-valuemin={dragImportJob.phase === "copying" ? 0 : undefined}
+            aria-valuemax={
+              dragImportJob.phase === "copying" ? dragImportJob.total : undefined
+            }
+            aria-valuenow={
+              dragImportJob.phase === "copying"
+                ? dragImportJob.processed
+                : undefined
+            }
+            aria-valuetext={
+              dragImportJob.phase === "scanning"
+                ? DRAG_IMPORT_COPY.progress.scanning
+                : undefined
+            }
+            title={dragImportJob.currentRelPath ?? undefined}
+          >
+            {dragImportJob.phase === "scanning" ? (
+              <span className="spinner drag-import-spinner" aria-hidden="true" />
+            ) : (
+              <span className="drag-import-bar" aria-hidden="true">
+                <span
+                  style={{
+                    width: `${
+                      dragImportJob.total > 0
+                        ? Math.min(
+                            100,
+                            Math.max(
+                              0,
+                              (dragImportJob.processed / dragImportJob.total) * 100,
+                            ),
+                          )
+                        : 0
+                    }%`,
+                  }}
+                />
+              </span>
+            )}
+            <span className="drag-import-text">
+              {dragImportJob.phase === "scanning"
+                ? DRAG_IMPORT_COPY.progress.scanning
+                : `${DRAG_IMPORT_COPY.progress.copying(dragImportJob.destName)} ${DRAG_IMPORT_COPY.progress.counter(
+                    dragImportJob.processed,
+                    dragImportJob.total,
+                  )}`}
+            </span>
+            <button
+              type="button"
+              className="drag-import-cancel"
+              disabled={dragImportJob.cancelRequested}
+              onClick={() => onCancelDragImport?.()}
+            >
+              {dragImportJob.cancelRequested
+                ? DRAG_IMPORT_COPY.progress.cancelling
+                : DRAG_IMPORT_COPY.progress.cancel}
+            </button>
+          </div>
+        )}
         {folder ? (
           loading && tree.length === 0 ? (
             <div className="tree-empty">
@@ -1493,7 +1622,11 @@ function areSidebarPropsEqual(prev: SidebarProps, next: SidebarProps): boolean {
     prev.loading === next.loading &&
     prev.width === next.width &&
     prev.pinnedPaths === next.pinnedPaths &&
-    prev.sortPrefs === next.sortPrefs
+    prev.sortPrefs === next.sortPrefs &&
+    prev.externalDropTarget === next.externalDropTarget &&
+    prev.externalDropActive === next.externalDropActive &&
+    prev.dragImportJob === next.dragImportJob &&
+    prev.expandDirRequest === next.expandDirRequest
   );
 }
 

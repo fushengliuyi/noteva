@@ -1,0 +1,261 @@
+/* ---- Issue #48: external drag-drop import into the sidebar ---- */
+
+/* Full-page dashed frame: stronger fill + glow than the legacy overlay. */
+.drop-overlay {
+  box-sizing: border-box;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  border: 2px dashed var(--accent);
+  border-radius: 10px;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent),
+    0 0 24px color-mix(in srgb, var(--accent) 22%, transparent);
+  animation: external-drop-overlay-in 120ms ease-out;
+  transition: opacity 160ms ease, transform 160ms ease;
+  transform-origin: center;
+}
+
+.drop-overlay.is-releasing {
+  animation: none;
+  opacity: 0;
+  transform: scale(0.995);
+}
+
+.drop-overlay-box {
+  max-width: 70vw;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@keyframes external-drop-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Pointer-following destination chip. */
+.external-drop-chip {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 91;
+  pointer-events: none;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-pop);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  max-width: 60vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: none;
+  will-change: transform;
+}
+
+/* Hide row actions while an external drag passes over the window. */
+.sidebar.external-drop-active .tree-row-actions {
+  display: none !important;
+}
+
+.sidebar.external-drop-active .tree-row-wrap {
+  transition: background-color 90ms, box-shadow 90ms;
+}
+
+/* Drop into a directory row. */
+.tree-row-wrap.dir-row.external-drop-into {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--accent);
+}
+
+.tree-row-wrap.dir-row.external-drop-into .tree-row {
+  color: var(--accent);
+}
+
+/* Drop into the current folder root (tree blank area / pinned / header). */
+.sidebar.external-drop-root .tree-scroll {
+  box-shadow: inset 0 0 0 1px var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 60%, transparent);
+  transition: background-color 90ms, box-shadow 90ms;
+}
+
+/* Neutral gap lines for file/directory rows (distinct from #24 accent lines). */
+.tree-row-wrap.external-drop-before,
+.tree-row-wrap.external-drop-after {
+  position: relative;
+}
+
+.tree-row-wrap.external-drop-before::before,
+.tree-row-wrap.external-drop-after::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--text-secondary);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.tree-row-wrap.external-drop-before::before {
+  top: 0;
+}
+
+.tree-row-wrap.external-drop-after::after {
+  bottom: 0;
+}
+
+[data-theme="night"] .tree-row-wrap.external-drop-before::before,
+[data-theme="night"] .tree-row-wrap.external-drop-after::after {
+  background: color-mix(in srgb, var(--text-secondary) 80%, var(--text-primary));
+}
+
+/* Release ripple at the drop point. */
+.external-drop-ripple {
+  position: fixed;
+  z-index: 92;
+  pointer-events: none;
+  width: 72px;
+  height: 72px;
+  margin: -36px 0 0 -36px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+  animation: external-drop-ripple 380ms ease-out forwards;
+}
+
+@keyframes external-drop-ripple {
+  from {
+    transform: scale(0.25);
+    opacity: 0.5;
+  }
+  to {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+/* Temporary import progress strip at the top of the tree area. */
+.drag-import-strip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  min-width: 0;
+  margin: -4px -7px 4px;
+  padding: 0 8px 0 10px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow: hidden;
+  container-type: inline-size;
+}
+
+.drag-import-strip .spinner {
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  border-top-color: var(--accent);
+  animation: external-drop-spin 900ms linear infinite;
+}
+
+@keyframes external-drop-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.drag-import-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  pointer-events: none;
+}
+
+.drag-import-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 120ms linear;
+}
+
+.drag-import-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.drag-import-cancel {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 4px 4px;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+
+.drag-import-cancel:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.drag-import-cancel:disabled {
+  color: var(--text-muted);
+  cursor: default;
+  text-decoration: none;
+}
+
+@container (max-width: 180px) {
+  .drag-import-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drop-overlay,
+  .drop-overlay-box,
+  .external-drop-chip,
+  .dir-row.external-drop-into,
+  .tree-scroll {
+    transition: none !important;
+    animation: none !important;
+  }
+
+  .external-drop-ripple {
+    display: none;
+  }
+
+  .drag-import-strip .spinner {
+    animation: none !important;
+  }
+
+  .drag-import-bar > span {
+    transition: none !important;
+  }
+}
