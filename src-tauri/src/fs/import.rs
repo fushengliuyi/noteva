@@ -31,6 +31,11 @@ pub const IMPORT_ERR_SAME_DIR: &str = "来源文件夹与目标文件夹不能�
 pub const IMPORT_ERR_TARGET_INSIDE_SOURCE: &str = "目标文件夹不能位于来源文件夹之内";
 pub const IMPORT_ERR_SOURCE_INSIDE_TARGET: &str = "来源文件夹不能位于目标文件夹之内";
 
+/// Relationship errors for the side-bar drag-drop import entry.
+pub const DROP_IMPORT_ERR_SELF_DIR: &str = "不能把文件夹导入到它自己里面";
+pub const DROP_IMPORT_ERR_TARGET_INSIDE_SOURCE: &str = "目标文件夹不能位于被拖入的文件夹之内";
+pub const DROP_IMPORT_ERR_NO_SOURCES: &str = "没有可导入的项目";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImportKind {
@@ -147,6 +152,47 @@ pub struct ImportSummary {
     pub failed_count: usize,
     pub failed_truncated: bool,
     pub bytes_copied: u64,
+    pub not_processed_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderImportRenameKind {
+    File,
+    Dir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderImportRename {
+    pub rel_path: String,
+    pub original_name: String,
+    pub final_name: String,
+    pub kind: FolderImportRenameKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderImportSummary {
+    pub job_id: String,
+    pub target_dir: String,
+    pub entries_total: usize,
+    pub imported_count: usize,
+    pub renamed_count: usize,
+    pub renamed_dir_count: usize,
+    pub created_dir_count: usize,
+    pub merged_dir_count: usize,
+    pub skipped_count: usize,
+    pub skipped: Vec<ImportSkippedEntry>,
+    pub skipped_truncated: bool,
+    pub failed: Vec<ImportFailure>,
+    pub failed_count: usize,
+    pub failed_truncated: bool,
+    pub renamed: Vec<FolderImportRename>,
+    pub renamed_truncated: bool,
+    pub bytes_copied: u64,
+    pub cancelled: bool,
+    pub aborted_reason: Option<ImportAbortReason>,
     pub not_processed_count: usize,
 }
 
@@ -405,7 +451,7 @@ pub fn relation_error(source: &Path, target: &Path) -> Option<&'static str> {
     }
 }
 
-fn link_metadata_is_directory(meta: &fs::Metadata) -> bool {
+pub(crate) fn link_metadata_is_directory(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileTypeExt;
@@ -594,6 +640,10 @@ struct ScanState<'a> {
     visited: usize,
     scan_truncated: bool,
     cancelled: bool,
+    /// Dropped-folder mode only: source binding per planned file (aligned with `files`).
+    file_bindings: Option<Vec<SourceBinding>>,
+    /// Dropped-folder mode only: source root key for files discovered by the active `scan_dir`.
+    dropped_root_key: Option<String>,
 }
 
 fn is_cancelled(state: &mut ScanState<'_>) -> bool {
@@ -799,11 +849,21 @@ fn scan_dir(
                 continue;
             }
             let safe = validate_rel_segments(&rel_path);
+            let binding = match (&state.file_bindings, &state.dropped_root_key) {
+                (Some(_), Some(root_key)) => Some(SourceBinding {
+                    source_path: path.clone(),
+                    root_key: root_key.clone(),
+                }),
+                _ => None,
+            };
             state.files.push(PlanFile {
                 rel_path,
                 size,
                 safe,
             });
+            if let (Some(bindings), Some(binding)) = (state.file_bindings.as_mut(), binding) {
+                bindings.push(binding);
+            }
         }
     }
     Ok(())
@@ -831,6 +891,8 @@ pub fn scan_import_plan(
         visited: 0,
         scan_truncated: false,
         cancelled: false,
+        file_bindings: None,
+        dropped_root_key: None,
     };
     let stack = IgnoreStack::for_root(&root_canon);
     scan_dir(&mut state, &stack, "", 0, entries)?;
@@ -846,6 +908,302 @@ pub fn scan_import_plan(
         cancelled: state.cancelled,
         items_visited: state.visited,
     })
+}
+
+#[derive(Debug, Clone)]
+struct SourceRoot {
+    source_path: PathBuf,
+    root_key: String,
+}
+
+#[derive(Debug, Clone)]
+struct SourceBinding {
+    source_path: PathBuf,
+    root_key: String,
+}
+
+/// Planned state for importing one or more explicitly dropped top-level paths.
+#[derive(Debug, Clone)]
+pub struct DroppedPlan {
+    pub kind: ImportKind,
+    pub dirs: Vec<PlanDir>,
+    pub files: Vec<PlanFile>,
+    pub skipped: Vec<ImportSkippedEntry>,
+    pub skipped_total: usize,
+    pub skipped_truncated: bool,
+    pub cancelled: bool,
+    pub items_visited: usize,
+    pub entries_total: usize,
+    initial_failures: Vec<ImportFailure>,
+    source_roots: HashMap<String, SourceRoot>,
+    file_bindings: Vec<SourceBinding>,
+    planned_top_dir_renames: HashMap<String, String>,
+    scan_truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ExistingTopEntry {
+    actual_name: String,
+    path: PathBuf,
+    is_real_dir: bool,
+}
+
+fn read_existing_top(dest: &Path) -> HashMap<String, ExistingTopEntry> {
+    let mut map = HashMap::new();
+    if let Ok(entries) = fs::read_dir(dest) {
+        for entry in entries.flatten() {
+            let actual_name = entry.file_name().to_string_lossy().into_owned();
+            let lower = actual_name.to_lowercase();
+            let path = entry.path();
+            let is_real_dir = fs::symlink_metadata(&path)
+                .map(|meta| meta.file_type().is_dir() && !metadata_is_link(&meta))
+                .unwrap_or(false);
+            map.entry(lower).or_insert(ExistingTopEntry {
+                actual_name,
+                path,
+                is_real_dir,
+            });
+        }
+    }
+    map
+}
+
+fn canonical_path_key(path: &Path) -> String {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    path_key(&canon)
+}
+
+fn dropped_source_dedupe_key(source: &Path) -> String {
+    match fs::symlink_metadata(source) {
+        Ok(meta) if metadata_is_link(&meta) => path_key(source),
+        _ => canonical_path_key(source),
+    }
+}
+
+/// Scan dropped top-level sources and build a plan for `import_dropped_paths`.
+///
+/// Top-level explicit entries are not filtered by hidden/ignored rules; their nested
+/// contents use the same Markdown rules as `scan_import_plan` (via `scan_dir`).
+pub fn scan_dropped_entries(
+    dest: &Path,
+    sources: &[PathBuf],
+    limits: &ImportLimits,
+    cancel: &AtomicBool,
+    on_visit: &mut dyn FnMut(usize, Option<&str>),
+) -> DroppedPlan {
+    scan_dropped_entries_internal(dest, sources, Vec::new(), limits, cancel, on_visit)
+}
+
+fn scan_dropped_entries_internal(
+    dest: &Path,
+    sources: &[PathBuf],
+    pre_skipped: Vec<ImportSkippedEntry>,
+    limits: &ImportLimits,
+    cancel: &AtomicBool,
+    on_visit: &mut dyn FnMut(usize, Option<&str>),
+) -> DroppedPlan {
+    let mut unique_sources: Vec<&PathBuf> = Vec::new();
+    let mut seen_sources: HashSet<String> = HashSet::new();
+    for source in sources {
+        let key = dropped_source_dedupe_key(source);
+        if seen_sources.insert(key) {
+            unique_sources.push(source);
+        }
+    }
+    let entries_total = unique_sources.len() + pre_skipped.len();
+
+    let cancel_fn = || cancel.load(Ordering::SeqCst);
+    let mut scanner = ScanState {
+        kind: ImportKind::Markdown,
+        limits,
+        cancel: Some(&cancel_fn),
+        on_visit,
+        dirs: Vec::new(),
+        files: Vec::new(),
+        skipped: BoundedSortedSkipped::new(limits.max_list_entries),
+        visited: 0,
+        scan_truncated: false,
+        cancelled: false,
+        file_bindings: Some(Vec::new()),
+        dropped_root_key: None,
+    };
+    for entry in pre_skipped {
+        scanner
+            .skipped
+            .push(entry.rel_path, entry.reason, entry.is_dir);
+    }
+
+    let existing_top = read_existing_top(dest);
+    let mut top_namer = ImportNamer::new(limits.max_conflict_index);
+    let _ = top_namer.ensure_loaded(dest);
+    let mut batch_claimed: HashSet<String> = HashSet::new();
+    let mut source_roots: HashMap<String, SourceRoot> = HashMap::new();
+    let mut planned_top_dir_renames: HashMap<String, String> = HashMap::new();
+    let mut initial_failures: Vec<ImportFailure> = Vec::new();
+
+    for source in unique_sources {
+        if is_cancelled(&mut scanner) {
+            break;
+        }
+        if scanner.scan_truncated {
+            break;
+        }
+        let raw_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_root_path(source));
+        scanner.visited += 1;
+        let visited = scanner.visited;
+        (scanner.on_visit)(visited, Some(&raw_name));
+        if let Some(limit) = scanner.limits.max_scan_items {
+            if visited >= limit {
+                scanner.scan_truncated = true;
+            }
+        }
+
+        let meta = match fs::symlink_metadata(source) {
+            Ok(meta) => meta,
+            Err(_) => {
+                scanner
+                    .skipped
+                    .push(raw_name, ImportSkipReason::Unreadable, false);
+                continue;
+            }
+        };
+        if metadata_is_link(&meta) {
+            let is_dir = meta.file_type().is_dir() || link_metadata_is_directory(&meta);
+            scanner
+                .skipped
+                .push(raw_name, ImportSkipReason::Symlink, is_dir);
+            continue;
+        }
+        let scan_root = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+
+        if meta.file_type().is_dir() {
+            let entries = match fs::read_dir(&scan_root) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    scanner
+                        .skipped
+                        .push(raw_name, ImportSkipReason::Unreadable, true);
+                    continue;
+                }
+            };
+            let lower_name = raw_name.to_lowercase();
+            let mut chosen = raw_name.clone();
+            let mut renamed = false;
+            let mut naming_failed = false;
+            if batch_claimed.contains(&lower_name) {
+                match top_namer.next_name(dest, &raw_name, "dir") {
+                    Ok(name) => {
+                        chosen = name;
+                        renamed = true;
+                    }
+                    Err(_) => naming_failed = true,
+                }
+            } else if let Some(existing) = existing_top.get(&lower_name) {
+                let self_target = existing.is_real_dir
+                    && canonical_path_key(&existing.path) == canonical_path_key(&scan_root);
+                if existing.is_real_dir && !self_target {
+                    chosen = existing.actual_name.clone();
+                } else {
+                    match top_namer.next_name(dest, &raw_name, "dir") {
+                        Ok(name) => {
+                            chosen = name;
+                            renamed = true;
+                        }
+                        Err(_) => naming_failed = true,
+                    }
+                }
+            }
+            if naming_failed {
+                initial_failures.push(ImportFailure {
+                    rel_path: raw_name,
+                    code: ImportFailureCode::NameConflict,
+                    message: failure_message(ImportFailureCode::NameConflict, None),
+                });
+                continue;
+            }
+            top_namer.insert_known(dest, &chosen);
+            batch_claimed.insert(lower_name);
+            batch_claimed.insert(chosen.to_lowercase());
+            if renamed {
+                planned_top_dir_renames.insert(chosen.clone(), raw_name.clone());
+            }
+            let root_key = path_key(&scan_root);
+            source_roots.insert(
+                chosen.clone(),
+                SourceRoot {
+                    source_path: scan_root.clone(),
+                    root_key: root_key.clone(),
+                },
+            );
+            let safe = validate_rel_segments(&chosen);
+            scanner.dirs.push(PlanDir {
+                rel_path: chosen.clone(),
+                depth: 0,
+                safe,
+            });
+            if !scanner.scan_truncated && !scanner.cancelled {
+                let stack = IgnoreStack::for_root(&scan_root);
+                scanner.dropped_root_key = Some(root_key);
+                let _ = scan_dir(&mut scanner, &stack, &chosen, 0, entries);
+                scanner.dropped_root_key = None;
+            }
+            continue;
+        }
+
+        if !meta.file_type().is_file() {
+            scanner
+                .skipped
+                .push(raw_name, ImportSkipReason::Unreadable, false);
+            continue;
+        }
+        let size = meta.len();
+        if size > limits.max_file_bytes {
+            scanner
+                .skipped
+                .push(raw_name, ImportSkipReason::TooLarge, false);
+            continue;
+        }
+        let safe = validate_rel_segments(&raw_name);
+        let parent = scan_root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| scan_root.clone());
+        let root_key = canonical_path_key(&parent);
+        scanner.files.push(PlanFile {
+            rel_path: raw_name,
+            size,
+            safe,
+        });
+        scanner
+            .file_bindings
+            .as_mut()
+            .expect("dropped scan always records file bindings")
+            .push(SourceBinding {
+                source_path: scan_root,
+                root_key,
+            });
+    }
+
+    let skipped_truncated = scanner.skipped.truncated();
+    DroppedPlan {
+        kind: scanner.kind,
+        dirs: scanner.dirs,
+        files: scanner.files,
+        skipped_total: scanner.skipped.total,
+        skipped: scanner.skipped.entries,
+        skipped_truncated,
+        cancelled: scanner.cancelled,
+        items_visited: scanner.visited,
+        entries_total,
+        initial_failures,
+        source_roots,
+        file_bindings: scanner.file_bindings.unwrap_or_default(),
+        planned_top_dir_renames,
+        scan_truncated: scanner.scan_truncated,
+    }
 }
 
 fn file_extension_lower(rel_path: &str) -> Option<String> {
@@ -1274,11 +1632,50 @@ enum FallbackResult {
     DiskFull,
 }
 
+enum SourceResolver<'a> {
+    Single {
+        source: &'a Path,
+        source_key: String,
+    },
+    Dropped {
+        roots: HashMap<String, SourceRoot>,
+        file_bindings: Vec<SourceBinding>,
+    },
+}
+
+impl SourceResolver<'_> {
+    fn resolve(&self, file_index: usize, rel: &str) -> Option<(PathBuf, String)> {
+        match self {
+            SourceResolver::Single { source, source_key } => {
+                Some((source.join(rel), source_key.clone()))
+            }
+            SourceResolver::Dropped {
+                roots,
+                file_bindings,
+            } => {
+                if let Some((top, rest)) = rel.split_once('/') {
+                    let root = roots.get(top)?;
+                    Some((root.source_path.join(rest), root.root_key.clone()))
+                } else {
+                    let binding = file_bindings.get(file_index)?;
+                    Some((binding.source_path.clone(), binding.root_key.clone()))
+                }
+            }
+        }
+    }
+
+    fn single_source(&self) -> Option<&Path> {
+        match self {
+            SourceResolver::Single { source, .. } => Some(source),
+            SourceResolver::Dropped { .. } => None,
+        }
+    }
+}
+
 struct ExecCtx<'a> {
     plan: ImportPlan,
-    source: &'a Path,
+    resolver: SourceResolver<'a>,
     target: &'a Path,
-    source_key: String,
     target_key: String,
     job_id: &'a str,
     skip_existing: bool,
@@ -1301,6 +1698,10 @@ struct ExecCtx<'a> {
     aborted_reason: Option<ImportAbortReason>,
     stop: bool,
     buffer: Vec<u8>,
+    entries_total: usize,
+    planned_top_dir_renames: HashMap<String, String>,
+    rename_entries: Vec<FolderImportRename>,
+    rename_limit: usize,
 }
 
 impl<'a> ExecCtx<'a> {
@@ -1360,10 +1761,56 @@ impl<'a> ExecCtx<'a> {
         self.emit_maybe(Some(rel));
     }
 
-    fn record_success(&mut self, rel: &str, original_name: &str, chosen: &str, bytes: u64) {
+    fn target_rel_path(&self, path: &Path) -> String {
+        let rel = path.strip_prefix(self.target).unwrap_or(path);
+        let parts: Vec<String> = rel
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => {
+                    Some(part.to_string_lossy().into_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        parts.join("/")
+    }
+
+    fn note_rename(
+        &mut self,
+        kind: FolderImportRenameKind,
+        rel_path: String,
+        original_name: &str,
+        final_name: &str,
+    ) {
+        if self.rename_entries.len() < self.rename_limit {
+            self.rename_entries.push(FolderImportRename {
+                rel_path,
+                original_name: original_name.to_string(),
+                final_name: final_name.to_string(),
+                kind,
+            });
+        }
+    }
+
+    fn record_success(
+        &mut self,
+        rel: &str,
+        actual_parent: &Path,
+        original_name: &str,
+        chosen: &str,
+        bytes: u64,
+    ) {
         self.imported += 1;
         if chosen != original_name {
             self.renamed += 1;
+            let parent_rel = self.target_rel_path(actual_parent);
+            let final_rel = join_rel(&parent_rel, chosen);
+            self.note_rename(
+                FolderImportRenameKind::File,
+                final_rel,
+                original_name,
+                chosen,
+            );
         }
         self.bytes_copied = self.bytes_copied.saturating_add(bytes);
         self.finish_file(rel);
@@ -1449,6 +1896,18 @@ impl<'a> ExecCtx<'a> {
             match fs::create_dir(&target_path) {
                 Ok(()) => {
                     self.created_dir += 1;
+                    if let Some(original_name) =
+                        self.planned_top_dir_renames.remove(&dir.rel_path)
+                    {
+                        self.renamed_dir += 1;
+                        let final_rel = self.target_rel_path(&target_path);
+                        self.note_rename(
+                            FolderImportRenameKind::Dir,
+                            final_rel,
+                            &original_name,
+                            &dir_name,
+                        );
+                    }
                     self.namer.insert_known(&actual_parent, &dir_name);
                     self.dir_targets
                         .insert(dir.rel_path.clone(), target_path);
@@ -1459,6 +1918,18 @@ impl<'a> ExecCtx<'a> {
                         .unwrap_or(false);
                     if existing_is_real_dir {
                         self.merged_dir += 1;
+                        if let Some(original_name) =
+                            self.planned_top_dir_renames.remove(&dir.rel_path)
+                        {
+                            self.renamed_dir += 1;
+                            let final_rel = self.target_rel_path(&target_path);
+                            self.note_rename(
+                                FolderImportRenameKind::Dir,
+                                final_rel,
+                                &original_name,
+                                &dir_name,
+                            );
+                        }
                         self.dir_targets
                             .insert(dir.rel_path.clone(), target_path);
                         continue;
@@ -1501,6 +1972,16 @@ impl<'a> ExecCtx<'a> {
                             Ok(()) => {
                                 self.created_dir += 1;
                                 self.renamed_dir += 1;
+                                let planned_original =
+                                    self.planned_top_dir_renames.remove(&dir.rel_path);
+                                let original_name = planned_original.unwrap_or_else(|| dir_name.clone());
+                                let final_rel = self.target_rel_path(&candidate_path);
+                                self.note_rename(
+                                    FolderImportRenameKind::Dir,
+                                    final_rel,
+                                    &original_name,
+                                    &chosen,
+                                );
                                 self.namer.insert_known(&actual_parent, &chosen);
                                 self.dir_targets
                                     .insert(dir.rel_path.clone(), candidate_path);
@@ -1566,11 +2047,11 @@ impl<'a> ExecCtx<'a> {
             if self.prefailed.contains(&file.rel_path) {
                 continue;
             }
-            self.process_file(&file);
+            self.process_file(index, &file);
         }
     }
 
-    fn process_file(&mut self, file: &PlanFile) {
+    fn process_file(&mut self, file_index: usize, file: &PlanFile) {
         if self.halted() {
             return;
         }
@@ -1600,11 +2081,16 @@ impl<'a> ExecCtx<'a> {
             self.finish_file(&rel);
             return;
         };
-        self.ops.before_file(
-            &rel,
-            &self.source.join(&rel),
-            &actual_parent,
-        );
+        let Some((source_path, source_key)) = self.resolver.resolve(file_index, &rel) else {
+            self.record_failure(
+                &rel,
+                ImportFailureCode::SourceChanged,
+                failure_message(ImportFailureCode::SourceChanged, None),
+            );
+            self.finish_file(&rel);
+            return;
+        };
+        self.ops.before_file(&rel, &source_path, &actual_parent);
         if !self.parent_within_root(&actual_parent, &self.target_key) {
             self.record_failure(
                 &rel,
@@ -1625,7 +2111,6 @@ impl<'a> ExecCtx<'a> {
         }
 
         // Step 1: source validation (regular non-link file, parent still inside source).
-        let source_path = self.source.join(&rel);
         let source_meta = match fs::symlink_metadata(&source_path) {
             Ok(meta) => meta,
             Err(_) => {
@@ -1647,9 +2132,9 @@ impl<'a> ExecCtx<'a> {
             self.finish_file(&rel);
             return;
         }
-        let source_parent = source_path.parent().unwrap_or(self.source);
+        let source_parent = source_path.parent().unwrap_or(&source_path);
         let source_parent_ok = fs::canonicalize(source_parent)
-            .map(|canon| self.parent_within_root(&canon, &self.source_key))
+            .map(|canon| self.parent_within_root(&canon, &source_key))
             .unwrap_or(false);
         if !source_parent_ok {
             self.record_failure(
@@ -1836,7 +2321,13 @@ impl<'a> ExecCtx<'a> {
                         temp_guard.disarm();
                     }
                     self.namer.insert_known(&actual_parent, &chosen);
-                    self.record_success(&rel, &original_name, &chosen, written);
+                    self.record_success(
+                        &rel,
+                        &actual_parent,
+                        &original_name,
+                        &chosen,
+                        written,
+                    );
                     return;
                 }
                 Ok(CreateOutcome::AlreadyExists) => {
@@ -2039,7 +2530,13 @@ impl<'a> ExecCtx<'a> {
 
         match result {
             FallbackResult::Success(outcome) => {
-                self.record_success(rel, original_name, &outcome.chosen, outcome.bytes);
+                self.record_success(
+                    rel,
+                    actual_parent,
+                    original_name,
+                    &outcome.chosen,
+                    outcome.bytes,
+                );
             }
             FallbackResult::Failed { code, detail } => {
                 self.record_failure(rel, code, failure_message(code, detail.as_deref()));
@@ -2094,6 +2591,11 @@ impl<'a> ExecCtx<'a> {
         let total_files = self.plan.files.len();
         let not_processed = total_files.saturating_sub(self.processed);
         let failed_truncated = self.failed.truncated();
+        let source_dir = self
+            .resolver
+            .single_source()
+            .map(display_root_path)
+            .unwrap_or_default();
         let ImportPlan {
             kind,
             dirs: _,
@@ -2107,7 +2609,7 @@ impl<'a> ExecCtx<'a> {
         } = self.plan;
         ImportSummary {
             job_id: self.job_id.to_string(),
-            source_dir: display_root_path(self.source),
+            source_dir,
             target_dir: display_root_path(self.target),
             kind,
             cancelled: self.cancelled,
@@ -2125,6 +2627,58 @@ impl<'a> ExecCtx<'a> {
             failed_count: self.failed.count,
             failed_truncated,
             bytes_copied: self.bytes_copied,
+            not_processed_count: not_processed,
+        }
+    }
+
+    fn into_folder_summary(mut self) -> FolderImportSummary {
+        self.tracker.emit(
+            Instant::now(),
+            true,
+            None,
+            self.bytes_copied,
+            self.processed,
+            self.renamed,
+            self.failed.count,
+        );
+        let total_files = self.plan.files.len();
+        let not_processed = total_files.saturating_sub(self.processed);
+        let failed_truncated = self.failed.truncated();
+        let renamed_truncated = self
+            .renamed
+            .saturating_add(self.renamed_dir)
+            > self.rename_entries.len();
+        let ImportPlan {
+            kind: _,
+            dirs: _,
+            files: _,
+            skipped,
+            skipped_total,
+            skipped_truncated,
+            scan_truncated: _,
+            cancelled: _,
+            items_visited: _,
+        } = self.plan;
+        FolderImportSummary {
+            job_id: self.job_id.to_string(),
+            target_dir: display_root_path(self.target),
+            entries_total: self.entries_total,
+            imported_count: self.imported,
+            renamed_count: self.renamed,
+            renamed_dir_count: self.renamed_dir,
+            created_dir_count: self.created_dir,
+            merged_dir_count: self.merged_dir,
+            skipped_count: skipped_total,
+            skipped,
+            skipped_truncated,
+            failed: self.failed.entries,
+            failed_count: self.failed.count,
+            failed_truncated,
+            renamed: self.rename_entries,
+            renamed_truncated,
+            bytes_copied: self.bytes_copied,
+            cancelled: self.cancelled,
+            aborted_reason: self.aborted_reason,
             not_processed_count: not_processed,
         }
     }
@@ -2206,9 +2760,11 @@ fn execute_prepared_with_ops<'a>(
     dir_targets.insert(String::new(), target.to_path_buf());
     let ctx = ExecCtx {
         plan,
-        source,
+        resolver: SourceResolver::Single {
+            source,
+            source_key,
+        },
         target,
-        source_key,
         target_key,
         job_id,
         skip_existing,
@@ -2231,6 +2787,10 @@ fn execute_prepared_with_ops<'a>(
         aborted_reason: None,
         stop: false,
         buffer: vec![0u8; COPY_CHUNK_BYTES],
+        entries_total: 0,
+        planned_top_dir_renames: HashMap::new(),
+        rename_entries: Vec::new(),
+        rename_limit: limits.max_list_entries,
     };
     let mut ctx = ctx;
     ctx.process_dirs();
@@ -2283,6 +2843,280 @@ pub fn execute_import_scan(
         target,
         job_id,
         skip_existing,
+        limits,
+        cancel,
+        progress,
+        &ops,
+    )
+}
+
+fn source_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display_root_path(path))
+}
+
+fn missing_drop_source_error(path: &Path) -> AppError {
+    AppError::Import(format!("来源不存在或已被移动：{}", source_display_name(path)))
+}
+
+fn drop_target_not_dir_error(path: &Path) -> AppError {
+    AppError::Import(format!(
+        "目标文件夹不存在或不是文件夹：{}",
+        display_root_path(path)
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_dropped_paths_impl(
+    dest: &Path,
+    sources: &[PathBuf],
+    pre_skipped: Vec<ImportSkippedEntry>,
+    job_id: &str,
+    limits: &ImportLimits,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ImportProgress),
+    ops: &dyn ImportOps,
+) -> Result<FolderImportSummary, AppError> {
+    if sources.is_empty() && pre_skipped.is_empty() {
+        return Err(AppError::Import(DROP_IMPORT_ERR_NO_SOURCES.to_string()));
+    }
+    let dest_canon = fs::canonicalize(dest).map_err(|_| drop_target_not_dir_error(dest))?;
+    let dest_meta = fs::metadata(&dest_canon).map_err(|_| drop_target_not_dir_error(dest))?;
+    if !dest_meta.is_dir() {
+        return Err(drop_target_not_dir_error(dest));
+    }
+
+    let mut canonical_sources: Vec<(PathBuf, bool)> = Vec::new();
+    let mut seen_sources: HashSet<String> = HashSet::new();
+    for source in sources {
+        let canon = fs::canonicalize(source).map_err(|_| missing_drop_source_error(source))?;
+        let meta = fs::metadata(&canon).map_err(|_| missing_drop_source_error(source))?;
+        let key = path_key(&canon);
+        if seen_sources.insert(key) {
+            canonical_sources.push((canon, meta.is_dir()));
+        }
+    }
+
+    let dest_key = path_key(&dest_canon);
+    for (source, is_dir) in &canonical_sources {
+        if !*is_dir {
+            continue;
+        }
+        let source_key = path_key(source);
+        if source_key == dest_key {
+            return Err(AppError::Import(DROP_IMPORT_ERR_SELF_DIR.to_string()));
+        }
+        if is_key_under(&dest_key, &source_key) {
+            return Err(AppError::Import(
+                DROP_IMPORT_ERR_TARGET_INSIDE_SOURCE.to_string(),
+            ));
+        }
+    }
+
+    precheck_target_writable(&dest_canon)?;
+
+    let source_paths: Vec<PathBuf> = canonical_sources
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    let mut tracker = ProgressTracker::new(job_id, limits.progress_interval, progress);
+    tracker.start_phase(ImportProgressPhase::Scanning, 0, 0, 0, 0, 0);
+    let plan = {
+        let mut on_visit = |visited: usize, rel: Option<&str>| {
+            tracker.emit(Instant::now(), false, rel, 0, visited, 0, 0);
+        };
+        if pre_skipped.is_empty() {
+            scan_dropped_entries(
+                &dest_canon,
+                &source_paths,
+                limits,
+                cancel,
+                &mut on_visit,
+            )
+        } else {
+            scan_dropped_entries_internal(
+                &dest_canon,
+                &source_paths,
+                pre_skipped,
+                limits,
+                cancel,
+                &mut on_visit,
+            )
+        }
+    };
+    tracker.emit(
+        Instant::now(),
+        true,
+        None,
+        0,
+        plan.items_visited,
+        0,
+        0,
+    );
+    if plan.cancelled {
+        let not_processed = plan.files.len();
+        let mut failed = FailureCollector::new(limits.max_list_entries);
+        for failure in &plan.initial_failures {
+            failed.push(failure.rel_path.clone(), failure.code, failure.message.clone());
+        }
+        let failed_count = failed.count;
+        let failed_truncated = failed.truncated();
+        return Ok(FolderImportSummary {
+            job_id: job_id.to_string(),
+            target_dir: display_root_path(&dest_canon),
+            entries_total: plan.entries_total,
+            imported_count: 0,
+            renamed_count: 0,
+            renamed_dir_count: 0,
+            created_dir_count: 0,
+            merged_dir_count: 0,
+            skipped_count: plan.skipped_total,
+            skipped: plan.skipped,
+            skipped_truncated: plan.skipped_truncated,
+            failed: failed.entries,
+            failed_count,
+            failed_truncated,
+            renamed: Vec::new(),
+            renamed_truncated: false,
+            bytes_copied: 0,
+            cancelled: true,
+            aborted_reason: None,
+            not_processed_count: not_processed,
+        });
+    }
+
+    let total_files = plan.files.len();
+    let bytes_total = plan
+        .files
+        .iter()
+        .fold(0u64, |acc, file| acc.saturating_add(file.size));
+    tracker.start_phase(
+        ImportProgressPhase::Copying,
+        total_files,
+        bytes_total,
+        0,
+        0,
+        0,
+    );
+
+    let DroppedPlan {
+        kind,
+        dirs,
+        files,
+        skipped,
+        skipped_total,
+        skipped_truncated,
+        cancelled: _,
+        items_visited: _,
+        entries_total,
+        initial_failures,
+        source_roots,
+        file_bindings,
+        planned_top_dir_renames,
+        scan_truncated,
+    } = plan;
+    let plan_for_ctx = ImportPlan {
+        kind,
+        dirs,
+        files,
+        skipped,
+        skipped_total,
+        skipped_truncated,
+        scan_truncated,
+        cancelled: false,
+        items_visited: 0,
+    };
+    let mut failed = FailureCollector::new(limits.max_list_entries);
+    for failure in initial_failures {
+        failed.push(failure.rel_path, failure.code, failure.message);
+    }
+    let target_key = path_key(&dest_canon);
+    let mut dir_targets = HashMap::new();
+    dir_targets.insert(String::new(), dest_canon.clone());
+    let ctx = ExecCtx {
+        plan: plan_for_ctx,
+        resolver: SourceResolver::Dropped {
+            roots: source_roots,
+            file_bindings,
+        },
+        target: &dest_canon,
+        target_key,
+        job_id,
+        skip_existing: false,
+        cancel,
+        ops,
+        tracker,
+        namer: ImportNamer::new(limits.max_conflict_index),
+        dir_targets,
+        prefailed: HashSet::new(),
+        failed,
+        processed: 0,
+        imported: 0,
+        renamed: 0,
+        renamed_dir: 0,
+        created_dir: 0,
+        merged_dir: 0,
+        skipped_existing: 0,
+        bytes_copied: 0,
+        cancelled: false,
+        aborted_reason: None,
+        stop: false,
+        buffer: vec![0u8; COPY_CHUNK_BYTES],
+        entries_total,
+        planned_top_dir_renames,
+        rename_entries: Vec::new(),
+        rename_limit: limits.max_list_entries,
+    };
+    let mut ctx = ctx;
+    ctx.process_dirs();
+    if !ctx.halted() {
+        ctx.process_files();
+    }
+    Ok(ctx.into_folder_summary())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_dropped_paths_with_ops(
+    dest: &Path,
+    sources: &[PathBuf],
+    pre_skipped: Vec<ImportSkippedEntry>,
+    job_id: &str,
+    limits: &ImportLimits,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ImportProgress),
+    ops: &dyn ImportOps,
+) -> Result<FolderImportSummary, AppError> {
+    import_dropped_paths_impl(
+        dest,
+        sources,
+        pre_skipped,
+        job_id,
+        limits,
+        cancel,
+        progress,
+        ops,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn import_dropped_paths(
+    dest: &Path,
+    sources: &[PathBuf],
+    pre_skipped: Vec<ImportSkippedEntry>,
+    job_id: &str,
+    limits: &ImportLimits,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ImportProgress),
+    link: &dyn Fn(&Path, &Path) -> Result<CreateOutcome, LinkError>,
+) -> Result<FolderImportSummary, AppError> {
+    let ops = LinkOps { link };
+    import_dropped_paths_impl(
+        dest,
+        sources,
+        pre_skipped,
+        job_id,
         limits,
         cancel,
         progress,
@@ -3884,9 +4718,11 @@ mod tests {
         dir_targets.insert(String::new(), target_canon.clone());
         let mut ctx = ExecCtx {
             plan,
-            source: &source_canon,
+            resolver: SourceResolver::Single {
+                source: &source_canon,
+                source_key: path_key(&source_canon),
+            },
             target: &target_canon,
-            source_key: path_key(&source_canon),
             target_key: path_key(&target_canon),
             job_id: "job-plan",
             skip_existing: false,
@@ -3909,6 +4745,10 @@ mod tests {
             aborted_reason: None,
             stop: false,
             buffer: vec![0u8; COPY_CHUNK_BYTES],
+            entries_total: 0,
+            planned_top_dir_renames: HashMap::new(),
+            rename_entries: Vec::new(),
+            rename_limit: max_failed,
         };
         ctx.process_dirs();
         ctx.process_files();
@@ -4052,5 +4892,1481 @@ mod tests {
         assert_eq!(summary.not_processed_count, 0);
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
         assert!(leftover_temps(&target).is_empty());
+    }
+
+    struct LinkPublishOps;
+
+    impl ImportOps for LinkPublishOps {
+        fn link(&self, temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+            publish_new_file_link(temp, target)
+        }
+    }
+
+    struct FailOpenPrefixOps {
+        prefix: String,
+    }
+
+    impl ImportOps for FailOpenPrefixOps {
+        fn link(&self, temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+            publish_new_file_link(temp, target)
+        }
+
+        fn open_source(&self, path: &Path) -> io::Result<File> {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if name.starts_with(&self.prefix) {
+                Err(io::Error::other("simulated open failure"))
+            } else {
+                File::open(path)
+            }
+        }
+    }
+
+    fn run_dropped_with_ops(
+        dest: &Path,
+        sources: &[PathBuf],
+        pre_skipped: Vec<ImportSkippedEntry>,
+        job_id: &str,
+        limits: &ImportLimits,
+        cancel: &AtomicBool,
+        ops: &dyn ImportOps,
+    ) -> (FolderImportSummary, Vec<ImportProgress>) {
+        let mut events = Vec::new();
+        let summary = {
+            let mut progress = |payload: ImportProgress| events.push(payload);
+            import_dropped_paths_with_ops(
+                dest,
+                sources,
+                pre_skipped,
+                job_id,
+                limits,
+                cancel,
+                &mut progress,
+                ops,
+            )
+            .unwrap()
+        };
+        (summary, events)
+    }
+
+    fn run_dropped(
+        dest: &Path,
+        sources: &[PathBuf],
+        pre_skipped: Vec<ImportSkippedEntry>,
+        limits: &ImportLimits,
+        cancel: &AtomicBool,
+    ) -> (FolderImportSummary, Vec<ImportProgress>) {
+        run_dropped_with_ops(
+            dest,
+            sources,
+            pre_skipped,
+            "job-drop",
+            limits,
+            cancel,
+            &LinkPublishOps,
+        )
+    }
+
+    fn drop_import_err(result: Result<FolderImportSummary, AppError>) -> String {
+        match result.unwrap_err() {
+            AppError::Import(message) => message,
+            other => panic!("expected Import error, got {other:?}"),
+        }
+    }
+
+    fn skipped_tuples(summary: &FolderImportSummary) -> Vec<(String, ImportSkipReason, bool)> {
+        summary
+            .skipped
+            .iter()
+            .map(|entry| (entry.rel_path.clone(), entry.reason, entry.is_dir))
+            .collect()
+    }
+
+    #[test]
+    fn folder_import_summary_serde_contract() {
+        let summary = FolderImportSummary {
+            job_id: "job-serde".to_string(),
+            target_dir: "C:/Notes".to_string(),
+            entries_total: 3,
+            imported_count: 2,
+            renamed_count: 1,
+            renamed_dir_count: 1,
+            created_dir_count: 1,
+            merged_dir_count: 1,
+            skipped_count: 1,
+            skipped: vec![ImportSkippedEntry {
+                rel_path: ".hidden".to_string(),
+                reason: ImportSkipReason::Hidden,
+                is_dir: true,
+            }],
+            skipped_truncated: true,
+            failed: vec![ImportFailure {
+                rel_path: "bad.md".to_string(),
+                code: ImportFailureCode::IoError,
+                message: "读写失败".to_string(),
+            }],
+            failed_count: 1,
+            failed_truncated: true,
+            renamed: vec![
+                FolderImportRename {
+                    rel_path: "notes/a (2).md".to_string(),
+                    original_name: "a.md".to_string(),
+                    final_name: "a (2).md".to_string(),
+                    kind: FolderImportRenameKind::File,
+                },
+                FolderImportRename {
+                    rel_path: "notes (2)".to_string(),
+                    original_name: "notes".to_string(),
+                    final_name: "notes (2)".to_string(),
+                    kind: FolderImportRenameKind::Dir,
+                },
+            ],
+            renamed_truncated: true,
+            bytes_copied: 42,
+            cancelled: false,
+            aborted_reason: Some(ImportAbortReason::DiskFull),
+            not_processed_count: 1,
+        };
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["jobId"], "job-serde");
+        assert_eq!(json["targetDir"], "C:/Notes");
+        assert_eq!(json["entriesTotal"], 3);
+        assert_eq!(json["importedCount"], 2);
+        assert_eq!(json["renamedCount"], 1);
+        assert_eq!(json["renamedDirCount"], 1);
+        assert_eq!(json["createdDirCount"], 1);
+        assert_eq!(json["mergedDirCount"], 1);
+        assert_eq!(json["skippedCount"], 1);
+        assert_eq!(json["skipped"][0]["relPath"], ".hidden");
+        assert_eq!(json["skipped"][0]["reason"], "hidden");
+        assert_eq!(json["skipped"][0]["isDir"], true);
+        assert_eq!(json["skippedTruncated"], true);
+        assert_eq!(json["failed"][0]["relPath"], "bad.md");
+        assert_eq!(json["failed"][0]["code"], "IO_ERROR");
+        assert_eq!(json["failedCount"], 1);
+        assert_eq!(json["failedTruncated"], true);
+        assert_eq!(json["renamed"][0]["relPath"], "notes/a (2).md");
+        assert_eq!(json["renamed"][0]["originalName"], "a.md");
+        assert_eq!(json["renamed"][0]["finalName"], "a (2).md");
+        assert_eq!(json["renamed"][0]["kind"], "file");
+        assert_eq!(json["renamed"][1]["kind"], "dir");
+        assert_eq!(json["renamedTruncated"], true);
+        assert_eq!(json["bytesCopied"], 42);
+        assert_eq!(json["cancelled"], false);
+        assert_eq!(json["abortedReason"], "DISK_FULL");
+        assert_eq!(json["notProcessedCount"], 1);
+    }
+
+    #[test]
+    fn dropped_multi_source_copy_and_duplicate_source_dedupe() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("sources"),
+        };
+        src.write("alpha/note.md", b"note");
+        src.write("alpha/sub/pic.png", &[1, 2, 3]);
+        src.mkdir("alpha/empty");
+        src.write("beta.md", b"beta");
+        src.write("bundle/nested/doc.md", b"doc");
+        src.mkdir("bundle/top-empty");
+        let alpha = src.join("alpha");
+        let beta = src.join("beta.md");
+        let bundle = src.join("bundle");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let sources = vec![alpha.clone(), beta.clone(), bundle.clone(), alpha.clone()];
+        let (summary, events) =
+            run_dropped_with_ops(&dest, &sources, vec![], "job-multi", &limits(), &cancel, &LinkPublishOps);
+
+        assert_eq!(summary.job_id, "job-multi");
+        assert!(summary.target_dir.ends_with("dest"));
+        assert_eq!(summary.entries_total, 3);
+        assert_eq!(summary.imported_count, 4);
+        assert_eq!(summary.renamed_count, 0);
+        assert_eq!(summary.renamed_dir_count, 0);
+        assert_eq!(summary.created_dir_count, 6);
+        assert_eq!(summary.merged_dir_count, 0);
+        assert_eq!(summary.skipped_count, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.bytes_copied, 14);
+        assert!(!summary.cancelled);
+        assert!(summary.aborted_reason.is_none());
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(summary.renamed.is_empty());
+        assert!(!summary.renamed_truncated);
+
+        assert_eq!(fs::read(dest.join("alpha/note.md")).unwrap(), b"note");
+        assert_eq!(fs::read(dest.join("alpha/sub/pic.png")).unwrap(), [1, 2, 3]);
+        assert!(dest.join("alpha/empty").is_dir());
+        assert_eq!(fs::read(dest.join("beta.md")).unwrap(), b"beta");
+        assert_eq!(fs::read(dest.join("bundle/nested/doc.md")).unwrap(), b"doc");
+        assert!(dest.join("bundle/top-empty").is_dir());
+        assert!(leftover_temps(&dest).is_empty());
+
+        assert_eq!(events.first().unwrap().phase, ImportProgressPhase::Scanning);
+        assert!(events.iter().all(|event| event.job_id == "job-multi"));
+        let last = events.last().unwrap();
+        assert_eq!(last.phase, ImportProgressPhase::Copying);
+        assert_eq!(last.processed, 4);
+        assert_eq!(last.total, 4);
+        assert_eq!(last.bytes_done, 14);
+        assert!(last.current_rel_path.is_none());
+    }
+
+    #[test]
+    fn dropped_top_files_name_duplicates_with_correct_source_binding() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("p1/same.md", b"one");
+        src.write("p2/same.md", b"two");
+        let p1 = src.join("p1/same.md");
+        let p2 = src.join("p2/same.md");
+        let cancel = AtomicBool::new(false);
+
+        let dest_empty = dir.join("dest_empty");
+        fs::create_dir_all(&dest_empty).unwrap();
+        let (summary, _) = run_dropped(
+            &dest_empty,
+            &[p1.clone(), p2.clone()],
+            vec![],
+            &limits(),
+            &cancel,
+        );
+        assert_eq!(summary.entries_total, 2);
+        assert_eq!(summary.imported_count, 2);
+        assert_eq!(summary.renamed_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(fs::read(dest_empty.join("same.md")).unwrap(), b"one");
+        assert_eq!(fs::read(dest_empty.join("same (2).md")).unwrap(), b"two");
+        assert_eq!(
+            summary.renamed,
+            vec![FolderImportRename {
+                rel_path: "same (2).md".to_string(),
+                original_name: "same.md".to_string(),
+                final_name: "same (2).md".to_string(),
+                kind: FolderImportRenameKind::File,
+            }]
+        );
+        assert!(!summary.renamed_truncated);
+
+        let dest_existing = dir.join("dest_existing");
+        fs::create_dir_all(&dest_existing).unwrap();
+        fs::write(dest_existing.join("same.md"), b"existing").unwrap();
+        let (summary, _) = run_dropped(
+            &dest_existing,
+            &[p1.clone(), p2.clone()],
+            vec![],
+            &limits(),
+            &cancel,
+        );
+        assert_eq!(summary.imported_count, 2);
+        assert_eq!(summary.renamed_count, 2);
+        assert_eq!(fs::read(dest_existing.join("same.md")).unwrap(), b"existing");
+        assert_eq!(fs::read(dest_existing.join("same (2).md")).unwrap(), b"one");
+        assert_eq!(fs::read(dest_existing.join("same (3).md")).unwrap(), b"two");
+        let renamed: Vec<(&str, &str, &str, FolderImportRenameKind)> = summary
+            .renamed
+            .iter()
+            .map(|entry| {
+                (
+                    entry.rel_path.as_str(),
+                    entry.original_name.as_str(),
+                    entry.final_name.as_str(),
+                    entry.kind,
+                )
+            })
+            .collect();
+        assert_eq!(
+            renamed,
+            vec![
+                ("same (2).md", "same.md", "same (2).md", FolderImportRenameKind::File),
+                ("same (3).md", "same.md", "same (3).md", FolderImportRenameKind::File),
+            ]
+        );
+        assert!(leftover_temps(&dest_existing).is_empty());
+    }
+
+    #[test]
+    fn dropped_top_dir_merges_case_and_renames_file_or_self_conflicts() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("notes/new.md", b"new");
+        src.write("docs/x.md", b"x");
+        let cancel = AtomicBool::new(false);
+
+        let dest_merge = dir.join("dest_merge");
+        fs::create_dir_all(dest_merge.join("NOTES")).unwrap();
+        fs::write(dest_merge.join("NOTES/old.md"), b"old").unwrap();
+        let (summary, _) = run_dropped(
+            &dest_merge,
+            &[src.join("notes")],
+            vec![],
+            &limits(),
+            &cancel,
+        );
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.merged_dir_count, 1);
+        assert_eq!(summary.renamed_dir_count, 0);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.entries_total, 1);
+        assert_eq!(fs::read(dest_merge.join("NOTES/new.md")).unwrap(), b"new");
+        assert_eq!(fs::read(dest_merge.join("NOTES/old.md")).unwrap(), b"old");
+        assert!(summary.renamed.is_empty());
+
+        let dest_file_conflict = dir.join("dest_file_conflict");
+        fs::create_dir_all(&dest_file_conflict).unwrap();
+        fs::write(dest_file_conflict.join("docs"), b"occupied").unwrap();
+        let (summary, _) = run_dropped(
+            &dest_file_conflict,
+            &[src.join("docs")],
+            vec![],
+            &limits(),
+            &cancel,
+        );
+        assert_eq!(summary.created_dir_count, 1);
+        assert_eq!(summary.merged_dir_count, 0);
+        assert_eq!(summary.renamed_dir_count, 1);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(
+            fs::read(dest_file_conflict.join("docs")).unwrap(),
+            b"occupied"
+        );
+        assert_eq!(
+            fs::read(dest_file_conflict.join("docs (2)/x.md")).unwrap(),
+            b"x"
+        );
+        assert_eq!(
+            summary.renamed,
+            vec![FolderImportRename {
+                rel_path: "docs (2)".to_string(),
+                original_name: "docs".to_string(),
+                final_name: "docs (2)".to_string(),
+                kind: FolderImportRenameKind::Dir,
+            }]
+        );
+
+        let dest_self = dir.join("dest_self");
+        fs::create_dir_all(dest_self.join("proj")).unwrap();
+        fs::write(dest_self.join("proj/existing.md"), b"existing").unwrap();
+        let (summary, _) = run_dropped(
+            &dest_self,
+            &[dest_self.join("proj")],
+            vec![],
+            &limits(),
+            &cancel,
+        );
+        assert_eq!(summary.created_dir_count, 1);
+        assert_eq!(summary.merged_dir_count, 0);
+        assert_eq!(summary.renamed_dir_count, 1);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.entries_total, 1);
+        assert_eq!(
+            fs::read(dest_self.join("proj/existing.md")).unwrap(),
+            b"existing"
+        );
+        assert_eq!(
+            fs::read(dest_self.join("proj (2)/existing.md")).unwrap(),
+            b"existing"
+        );
+        assert_eq!(
+            summary.renamed,
+            vec![FolderImportRename {
+                rel_path: "proj (2)".to_string(),
+                original_name: "proj".to_string(),
+                final_name: "proj (2)".to_string(),
+                kind: FolderImportRenameKind::Dir,
+            }]
+        );
+        assert!(leftover_temps(&dest_self).is_empty());
+    }
+
+    #[test]
+    fn dropped_duplicate_top_dirs_are_batched_and_never_merged_together() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("d1/dup/a.md", b"A");
+        src.write("d2/dup/b.md", b"B");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (summary, _) = run_dropped(
+            &dest,
+            &[src.join("d1/dup"), src.join("d2/dup")],
+            vec![],
+            &limits(),
+            &cancel,
+        );
+        assert_eq!(summary.entries_total, 2);
+        assert_eq!(summary.created_dir_count, 2);
+        assert_eq!(summary.merged_dir_count, 0);
+        assert_eq!(summary.renamed_dir_count, 1);
+        assert_eq!(summary.imported_count, 2);
+        assert_eq!(summary.renamed_count, 0);
+        assert_eq!(fs::read(dest.join("dup/a.md")).unwrap(), b"A");
+        assert_eq!(fs::read(dest.join("dup (2)/b.md")).unwrap(), b"B");
+        assert_eq!(
+            summary.renamed,
+            vec![FolderImportRename {
+                rel_path: "dup (2)".to_string(),
+                original_name: "dup".to_string(),
+                final_name: "dup (2)".to_string(),
+                kind: FolderImportRenameKind::Dir,
+            }]
+        );
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_top_dir_wins_over_same_name_top_file_source() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("d1/shared/d.md", b"dir");
+        src.write("files/shared", b"file");
+        let shared_dir = src.join("d1/shared");
+        let shared_file = src.join("files/shared");
+        let cancel = AtomicBool::new(false);
+
+        for (name, order) in [
+            ("dir_first", vec![shared_dir.clone(), shared_file.clone()]),
+            ("file_first", vec![shared_file.clone(), shared_dir.clone()]),
+        ] {
+            let dest = dir.join(name);
+            fs::create_dir_all(&dest).unwrap();
+            let (summary, _) = run_dropped(&dest, &order, vec![], &limits(), &cancel);
+            assert_eq!(summary.created_dir_count, 1, "{name}");
+            assert_eq!(summary.imported_count, 2, "{name}");
+            assert_eq!(summary.renamed_count, 1, "{name}");
+            assert_eq!(summary.renamed_dir_count, 0, "{name}");
+            assert_eq!(summary.failed_count, 0, "{name}");
+            assert_eq!(fs::read(dest.join("shared/d.md")).unwrap(), b"dir");
+            assert_eq!(fs::read(dest.join("shared (2)")).unwrap(), b"file");
+            assert_eq!(
+                summary.renamed,
+                vec![FolderImportRename {
+                    rel_path: "shared (2)".to_string(),
+                    original_name: "shared".to_string(),
+                    final_name: "shared (2)".to_string(),
+                    kind: FolderImportRenameKind::File,
+                }],
+                "{name}"
+            );
+            assert!(leftover_temps(&dest).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn dropped_top_naming_exhaustion_records_failure_and_continues() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("dup/x.md", b"x");
+        src.write("ok/y.md", b"y");
+        src.write("p/a.md", b"new");
+        let cancel = AtomicBool::new(false);
+        let mut small = limits();
+        small.max_conflict_index = 1;
+
+        let dest_dir_fail = dir.join("dest_dir_fail");
+        fs::create_dir_all(&dest_dir_fail).unwrap();
+        fs::write(dest_dir_fail.join("dup"), b"occupied").unwrap();
+        let (summary, _) = run_dropped(
+            &dest_dir_fail,
+            &[src.join("dup"), src.join("ok")],
+            vec![],
+            &small,
+            &cancel,
+        );
+        assert_eq!(summary.entries_total, 2);
+        assert_eq!(summary.created_dir_count, 1);
+        assert_eq!(summary.renamed_dir_count, 0);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].rel_path, "dup");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::NameConflict);
+        assert_eq!(summary.failed[0].message, "目标位置同名项目过多，无法自动重命名");
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read(dest_dir_fail.join("dup")).unwrap(), b"occupied");
+        assert_eq!(fs::read(dest_dir_fail.join("ok/y.md")).unwrap(), b"y");
+        assert!(!dest_dir_fail.join("dup (2)").exists());
+
+        let dest_file_fail = dir.join("dest_file_fail");
+        fs::create_dir_all(&dest_file_fail).unwrap();
+        fs::write(dest_file_fail.join("a.md"), b"old").unwrap();
+        let (summary, _) = run_dropped(
+            &dest_file_fail,
+            &[src.join("p/a.md")],
+            vec![],
+            &small,
+            &cancel,
+        );
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed[0].rel_path, "a.md");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::NameConflict);
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read(dest_file_fail.join("a.md")).unwrap(), b"old");
+        assert!(!dest_file_fail.join("a (2).md").exists());
+        assert!(leftover_temps(&dest_file_fail).is_empty());
+    }
+
+    #[test]
+    fn dropped_top_explicit_hidden_and_ignored_entries_are_imported() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("explicit/keep.md", b"keep");
+        src.write("explicit/.secret.md", b"secret");
+        src.write("explicit/.hidden/inner.md", b"inner");
+        src.write("explicit/.gitignore", b"ignored.md\nignored_dir/\n");
+        src.write("explicit/ignored.md", b"ignored");
+        src.write("explicit/ignored_dir/x.md", b"ignored");
+        src.write("explicit/node_modules/pkg/index.js", b"js");
+        src.write("explicit/dist/bundle.js", b"bundle");
+        src.write("explicit/large.bin", b"12345678901");
+        src.mkdir("explicit/empty");
+        src.write(".obsidian/workspace.json", b"{}");
+        src.write(".dot.md", b"dot");
+        src.write("node_modules/pkg/index.js", b"topjs");
+        src.write("top_large.bin", b"12345678901");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut bounded = limits();
+        bounded.max_file_bytes = 10;
+        let sources = vec![
+            src.join("explicit"),
+            src.join(".obsidian"),
+            src.join(".dot.md"),
+            src.join("node_modules"),
+            src.join("top_large.bin"),
+        ];
+        let (summary, _) = run_dropped(&dest, &sources, vec![], &bounded, &cancel);
+
+        assert_eq!(summary.entries_total, 5);
+        assert_eq!(summary.imported_count, 4);
+        assert_eq!(summary.created_dir_count, 5);
+        assert_eq!(summary.merged_dir_count, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.skipped_count, 9);
+        assert_eq!(summary.bytes_copied, 14);
+        assert_eq!(summary.not_processed_count, 0);
+
+        assert_eq!(fs::read(dest.join("explicit/keep.md")).unwrap(), b"keep");
+        assert!(dest.join("explicit/empty").is_dir());
+        assert_eq!(fs::read(dest.join(".obsidian/workspace.json")).unwrap(), b"{}");
+        assert_eq!(fs::read(dest.join(".dot.md")).unwrap(), b"dot");
+        assert_eq!(
+            fs::read(dest.join("node_modules/pkg/index.js")).unwrap(),
+            b"topjs"
+        );
+        assert!(!dest.join("explicit/.secret.md").exists());
+        assert!(!dest.join("explicit/.hidden").exists());
+        assert!(!dest.join("explicit/ignored.md").exists());
+        assert!(!dest.join("explicit/node_modules").exists());
+        assert!(!dest.join("explicit/dist").exists());
+        assert!(!dest.join("top_large.bin").exists());
+
+        let skipped = skipped_tuples(&summary);
+        for expected in [
+            ("explicit/.gitignore".to_string(), ImportSkipReason::Hidden, false),
+            ("explicit/.secret.md".to_string(), ImportSkipReason::Hidden, false),
+            ("explicit/.hidden".to_string(), ImportSkipReason::Hidden, true),
+            ("explicit/ignored.md".to_string(), ImportSkipReason::Ignored, false),
+            ("explicit/ignored_dir".to_string(), ImportSkipReason::Ignored, true),
+            ("explicit/node_modules".to_string(), ImportSkipReason::Ignored, true),
+            ("explicit/dist".to_string(), ImportSkipReason::Ignored, true),
+            ("explicit/large.bin".to_string(), ImportSkipReason::TooLarge, false),
+            ("top_large.bin".to_string(), ImportSkipReason::TooLarge, false),
+        ] {
+            assert!(skipped.contains(&expected), "missing {expected:?} in {skipped:?}");
+        }
+        assert!(!summary.skipped_truncated);
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_nested_symlink_too_deep_and_unreadable_are_skipped() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("root/real.md", b"real");
+        src.write("root/deep1/deep2/deep3/note.md", b"deep");
+        let real = src.join("root/real.md");
+        let link = src.join("root/link.md");
+        let has_link = try_create_file_symlink(&link, &real);
+        let non_utf8 = non_utf8_entry_name();
+        let has_non_utf8 = if fs::write(src.join("root").join(&non_utf8), b"x").is_ok() {
+            true
+        } else {
+            eprintln!("skipping non-UTF-8 dropped entry assertion: filesystem rejected the name");
+            false
+        };
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut bounded = limits();
+        bounded.max_depth = 2;
+        let (summary, _) = run_dropped(
+            &dest,
+            &[src.join("root")],
+            vec![],
+            &bounded,
+            &cancel,
+        );
+
+        assert_eq!(summary.entries_total, 1);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.created_dir_count, 3);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read(dest.join("root/real.md")).unwrap(), b"real");
+        assert!(dest.join("root/deep1/deep2").is_dir());
+        assert!(!dest.join("root/link.md").exists());
+        assert!(!dest.join("root/deep1/deep2/deep3").exists());
+        let skipped = skipped_tuples(&summary);
+        assert!(skipped.contains(&(
+            "root/deep1/deep2/deep3".to_string(),
+            ImportSkipReason::TooDeep,
+            true
+        )));
+        if has_link {
+            assert!(skipped.contains(&(
+                "root/link.md".to_string(),
+                ImportSkipReason::Symlink,
+                false
+            )));
+        }
+        if has_non_utf8 {
+            assert!(
+                summary
+                    .skipped
+                    .iter()
+                    .any(|entry| entry.reason == ImportSkipReason::Unreadable && !entry.is_dir),
+                "expected an unreadable entry in {:?}",
+                summary.skipped
+            );
+        }
+        assert_eq!(summary.skipped_count, summary.skipped.len());
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_pre_skipped_entries_are_reported_without_sources() {
+        let dir = TestDir::new();
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let pre_skipped = vec![ImportSkippedEntry {
+            rel_path: "link.md".to_string(),
+            reason: ImportSkipReason::Symlink,
+            is_dir: false,
+        }];
+        let (summary, _) = run_dropped(
+            &dest,
+            &[],
+            pre_skipped.clone(),
+            &limits(),
+            &cancel,
+        );
+        assert_eq!(summary.entries_total, 1);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.skipped_count, 1);
+        assert_eq!(summary.skipped, pre_skipped);
+        assert_eq!(summary.skipped[0].reason, ImportSkipReason::Symlink);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_summary_lists_are_capped_and_flag_truncated() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("s/keep.md", b"keep");
+        src.write("s/.h1", b"1");
+        src.write("s/.h2", b"2");
+        src.write("s/.h3", b"3");
+        src.write("p1/same.md", b"one");
+        src.write("p2/same.md", b"two");
+        src.write("p3/same.md", b"three");
+        src.write("p4/same.md", b"four");
+        src.write("bad1.md", b"bad1");
+        src.write("bad2.md", b"bad2");
+        src.write("bad3.md", b"bad3");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut bounded = limits();
+        bounded.max_list_entries = 2;
+        let sources = vec![
+            src.join("s"),
+            src.join("p1/same.md"),
+            src.join("p2/same.md"),
+            src.join("p3/same.md"),
+            src.join("p4/same.md"),
+            src.join("bad1.md"),
+            src.join("bad2.md"),
+            src.join("bad3.md"),
+        ];
+        let ops = FailOpenPrefixOps {
+            prefix: "bad".to_string(),
+        };
+        let (summary, _) = run_dropped_with_ops(
+            &dest,
+            &sources,
+            vec![],
+            "job-cap",
+            &bounded,
+            &cancel,
+            &ops,
+        );
+
+        assert_eq!(summary.entries_total, 8);
+        assert_eq!(summary.imported_count, 5);
+        assert_eq!(summary.created_dir_count, 1);
+        assert_eq!(summary.bytes_copied, 19);
+        assert_eq!(summary.not_processed_count, 0);
+
+        assert_eq!(summary.skipped_count, 3);
+        assert_eq!(summary.skipped.len(), 2);
+        assert!(summary.skipped_truncated);
+        assert_eq!(
+            summary
+                .skipped
+                .iter()
+                .map(|entry| entry.rel_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s/.h1", "s/.h2"]
+        );
+
+        assert_eq!(summary.failed_count, 3);
+        assert_eq!(summary.failed.len(), 2);
+        assert!(summary.failed_truncated);
+        assert_eq!(summary.failed[0].rel_path, "bad1.md");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::IoError);
+        assert_eq!(summary.failed[1].rel_path, "bad2.md");
+
+        assert_eq!(summary.renamed_count, 3);
+        assert_eq!(summary.renamed.len(), 2);
+        assert!(summary.renamed_truncated);
+        assert_eq!(summary.renamed[0].final_name, "same (2).md");
+        assert_eq!(summary.renamed[0].rel_path, "same (2).md");
+        assert_eq!(summary.renamed[0].original_name, "same.md");
+        assert_eq!(summary.renamed[0].kind, FolderImportRenameKind::File);
+        assert_eq!(summary.renamed[1].final_name, "same (3).md");
+        assert_eq!(summary.renamed[1].rel_path, "same (3).md");
+
+        assert_eq!(fs::read(dest.join("s/keep.md")).unwrap(), b"keep");
+        assert_eq!(fs::read(dest.join("same.md")).unwrap(), b"one");
+        assert_eq!(fs::read(dest.join("same (2).md")).unwrap(), b"two");
+        assert_eq!(fs::read(dest.join("same (3).md")).unwrap(), b"three");
+        assert_eq!(fs::read(dest.join("same (4).md")).unwrap(), b"four");
+        assert!(!dest.join("bad1.md").exists());
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_nested_file_and_dir_rename_entries_use_final_rel_path() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("merge/note.md", b"new");
+        src.write("merge/sub/inner.md", b"inner");
+        let dest = dir.join("dest");
+        fs::create_dir_all(dest.join("merge")).unwrap();
+        fs::write(dest.join("merge/note.md"), b"old").unwrap();
+        fs::write(dest.join("merge/sub"), b"file occupies dir name").unwrap();
+        let cancel = AtomicBool::new(false);
+        let (summary, _) = run_dropped(
+            &dest,
+            &[src.join("merge")],
+            vec![],
+            &limits(),
+            &cancel,
+        );
+        assert_eq!(summary.entries_total, 1);
+        assert_eq!(summary.created_dir_count, 1);
+        assert_eq!(summary.merged_dir_count, 1);
+        assert_eq!(summary.renamed_dir_count, 1);
+        assert_eq!(summary.imported_count, 2);
+        assert_eq!(summary.renamed_count, 1);
+        assert_eq!(summary.bytes_copied, 8);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(
+            summary.renamed,
+            vec![
+                FolderImportRename {
+                    rel_path: "merge/sub (2)".to_string(),
+                    original_name: "sub".to_string(),
+                    final_name: "sub (2)".to_string(),
+                    kind: FolderImportRenameKind::Dir,
+                },
+                FolderImportRename {
+                    rel_path: "merge/note (2).md".to_string(),
+                    original_name: "note.md".to_string(),
+                    final_name: "note (2).md".to_string(),
+                    kind: FolderImportRenameKind::File,
+                },
+            ]
+        );
+        assert_eq!(fs::read(dest.join("merge/note.md")).unwrap(), b"old");
+        assert_eq!(fs::read(dest.join("merge/note (2).md")).unwrap(), b"new");
+        assert_eq!(fs::read(dest.join("merge/sub")).unwrap(), b"file occupies dir name");
+        assert_eq!(
+            fs::read(dest.join("merge/sub (2)/inner.md")).unwrap(),
+            b"inner"
+        );
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_relation_empty_missing_and_target_validation() {
+        let dir = TestDir::new();
+        let root = dir.join("root");
+        fs::create_dir_all(root.join("inner")).unwrap();
+        fs::write(root.join("a.md"), b"a").unwrap();
+        let good = dir.join("good");
+        fs::create_dir_all(&good).unwrap();
+        fs::write(good.join("g.md"), b"g").unwrap();
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let dest_file = dir.join("target_file.txt");
+        fs::write(&dest_file, b"not a dir").unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = LinkPublishOps;
+
+        let message = drop_import_err(import_dropped_paths_with_ops(
+            &dest,
+            &[],
+            vec![],
+            "job-empty",
+            &limits(),
+            &cancel,
+            &mut |_| {},
+            &ops,
+        ));
+        assert_eq!(message, DROP_IMPORT_ERR_NO_SOURCES);
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+
+        let missing_dest = dir.join("missing_dest");
+        let message = drop_import_err(import_dropped_paths_with_ops(
+            &missing_dest,
+            std::slice::from_ref(&good),
+            vec![],
+            "job-missing-dest",
+            &limits(),
+            &cancel,
+            &mut |_| {},
+            &ops,
+        ));
+        assert!(
+            message.starts_with("目标文件夹不存在或不是文件夹："),
+            "got {message}"
+        );
+
+        let message = drop_import_err(import_dropped_paths_with_ops(
+            &dest_file,
+            std::slice::from_ref(&good),
+            vec![],
+            "job-file-dest",
+            &limits(),
+            &cancel,
+            &mut |_| {},
+            &ops,
+        ));
+        assert!(
+            message.starts_with("目标文件夹不存在或不是文件夹："),
+            "got {message}"
+        );
+        assert_eq!(fs::read(&dest_file).unwrap(), b"not a dir");
+
+        let missing_source = dir.join("missing_source");
+        let message = drop_import_err(import_dropped_paths_with_ops(
+            &dest,
+            &[missing_source],
+            vec![],
+            "job-missing-source",
+            &limits(),
+            &cancel,
+            &mut |_| {},
+            &ops,
+        ));
+        assert_eq!(message, "来源不存在或已被移动：missing_source");
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+
+        let message = drop_import_err(import_dropped_paths_with_ops(
+            &root,
+            std::slice::from_ref(&root),
+            vec![],
+            "job-self",
+            &limits(),
+            &cancel,
+            &mut |_| {},
+            &ops,
+        ));
+        assert_eq!(message, DROP_IMPORT_ERR_SELF_DIR);
+
+        let message = drop_import_err(import_dropped_paths_with_ops(
+            &root.join("inner"),
+            std::slice::from_ref(&root),
+            vec![],
+            "job-inside",
+            &limits(),
+            &cancel,
+            &mut |_| {},
+            &ops,
+        ));
+        assert_eq!(message, DROP_IMPORT_ERR_TARGET_INSIDE_SOURCE);
+        assert!(fs::read_dir(root.join("inner")).unwrap().next().is_none());
+
+        let message = drop_import_err(import_dropped_paths_with_ops(
+            &root.join("inner"),
+            &[good.clone(), root.clone()],
+            vec![],
+            "job-mixed",
+            &limits(),
+            &cancel,
+            &mut |_| {},
+            &ops,
+        ));
+        assert_eq!(message, DROP_IMPORT_ERR_TARGET_INSIDE_SOURCE);
+        assert!(fs::read_dir(root.join("inner")).unwrap().next().is_none());
+        assert!(!root.join("inner/good").exists());
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_cancel_during_scan_returns_partial_summary_without_copying() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("a.md", b"a");
+        src.write("b.md", b"b");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let summary = {
+            let mut progress = |payload: ImportProgress| {
+                if payload.phase == ImportProgressPhase::Scanning
+                    && payload.current_rel_path.as_deref() == Some("a.md")
+                {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                events.push(payload);
+            };
+            import_dropped_paths_with_ops(
+                &dest,
+                &[src.join("a.md"), src.join("b.md")],
+                vec![],
+                "job-drop-scan-cancel",
+                &limits(),
+                &cancel,
+                &mut progress,
+                &LinkPublishOps,
+            )
+            .unwrap()
+        };
+        assert!(summary.cancelled);
+        assert!(summary.aborted_reason.is_none());
+        assert_eq!(summary.entries_total, 2);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.not_processed_count, 1);
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        assert!(events.iter().all(|event| event.phase == ImportProgressPhase::Scanning));
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_cancel_before_copying_halts_directory_loop() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("dir/sub/inner.md", b"inner");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let summary = {
+            let mut progress = |payload: ImportProgress| {
+                if payload.phase == ImportProgressPhase::Copying
+                    && payload.processed == 0
+                    && payload.current_rel_path.is_none()
+                {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                events.push(payload);
+            };
+            import_dropped_paths_with_ops(
+                &dest,
+                &[src.join("dir")],
+                vec![],
+                "job-drop-dir-cancel",
+                &limits(),
+                &cancel,
+                &mut progress,
+                &LinkPublishOps,
+            )
+            .unwrap()
+        };
+        assert!(summary.cancelled);
+        assert!(summary.aborted_reason.is_none());
+        assert_eq!(summary.entries_total, 1);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.not_processed_count, 1);
+        assert!(events
+            .iter()
+            .any(|event| event.phase == ImportProgressPhase::Copying));
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_cancel_mid_copy_cleans_temp_and_preserves_completed() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("a_small.md", b"small");
+        src.write("b_large.bin", &vec![7u8; 200 * 1024]);
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let summary = {
+            let mut progress = |payload: ImportProgress| {
+                if payload.phase == ImportProgressPhase::Copying
+                    && payload.current_rel_path.as_deref() == Some("b_large.bin")
+                    && payload.bytes_done > 0
+                {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                events.push(payload);
+            };
+            import_dropped_paths_with_ops(
+                &dest,
+                &[src.join("a_small.md"), src.join("b_large.bin")],
+                vec![],
+                "job-drop-copy-cancel",
+                &limits(),
+                &cancel,
+                &mut progress,
+                &LinkPublishOps,
+            )
+            .unwrap()
+        };
+        assert!(summary.cancelled);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.bytes_copied, 5);
+        assert_eq!(summary.not_processed_count, 1);
+        assert_eq!(fs::read(dest.join("a_small.md")).unwrap(), b"small");
+        assert!(!dest.join("b_large.bin").exists());
+        assert!(leftover_temps(&dest).is_empty());
+        let last = events.last().unwrap();
+        assert_eq!(last.phase, ImportProgressPhase::Copying);
+        assert_eq!(last.processed, 1);
+        assert_eq!(last.total, 2);
+        assert!(last.current_rel_path.is_none());
+    }
+
+    #[test]
+    fn dropped_disk_full_aborts_batch_in_link_and_fallback() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("a.md", b"aaaa");
+        src.write("b.md", b"bbbb");
+        src.write("single.md", b"single");
+        let cancel = AtomicBool::new(false);
+
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let ops = DiskFullSecondWriteOps {
+            writes: std::cell::Cell::new(0),
+        };
+        let (summary, _) = run_dropped_with_ops(
+            &dest,
+            &[src.join("a.md"), src.join("b.md")],
+            vec![],
+            "job-drop-disk-full",
+            &limits(),
+            &cancel,
+            &ops,
+        );
+        assert!(!summary.cancelled);
+        assert_eq!(summary.aborted_reason, Some(ImportAbortReason::DiskFull));
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.bytes_copied, 4);
+        assert_eq!(summary.not_processed_count, 1);
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"aaaa");
+        assert!(!dest.join("b.md").exists());
+        assert!(leftover_temps(&dest).is_empty());
+
+        let dest_fallback = dir.join("dest_fallback");
+        fs::create_dir_all(&dest_fallback).unwrap();
+        let fallback_ops = FallbackErrorOps {
+            raw: disk_full_raw_os_error(),
+        };
+        let (summary, _) = run_dropped_with_ops(
+            &dest_fallback,
+            &[src.join("single.md")],
+            vec![],
+            "job-drop-fallback-disk-full",
+            &limits(),
+            &cancel,
+            &fallback_ops,
+        );
+        assert!(!summary.cancelled);
+        assert_eq!(summary.aborted_reason, Some(ImportAbortReason::DiskFull));
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.bytes_copied, 0);
+        assert_eq!(summary.not_processed_count, 1);
+        assert!(fs::read_dir(&dest_fallback).unwrap().next().is_none());
+        assert!(leftover_temps(&dest_fallback).is_empty());
+    }
+
+    #[test]
+    fn dropped_fallback_publish_never_overwrites_and_records_rename() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("a.md", b"new");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("a.md"), b"existing").unwrap();
+        let cancel = AtomicBool::new(false);
+        let (summary, _) = run_dropped_with_ops(
+            &dest,
+            &[src.join("a.md")],
+            vec![],
+            "job-drop-fallback",
+            &limits(),
+            &cancel,
+            &UnsupportedOps,
+        );
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.renamed_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.bytes_copied, 3);
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"existing");
+        assert_eq!(fs::read(dest.join("a (2).md")).unwrap(), b"new");
+        assert_eq!(
+            summary.renamed,
+            vec![FolderImportRename {
+                rel_path: "a (2).md".to_string(),
+                original_name: "a.md".to_string(),
+                final_name: "a (2).md".to_string(),
+                kind: FolderImportRenameKind::File,
+            }]
+        );
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_publish_race_retries_without_overwriting() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("a.md", b"source");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = AlreadyExistsRaceOps {
+            raced: std::cell::Cell::new(false),
+        };
+        let (summary, _) = run_dropped_with_ops(
+            &dest,
+            &[src.join("a.md")],
+            vec![],
+            "job-drop-race",
+            &limits(),
+            &cancel,
+            &ops,
+        );
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.renamed_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"racer");
+        assert_eq!(fs::read(dest.join("a (2).md")).unwrap(), b"source");
+        assert_eq!(summary.renamed.len(), 1);
+        assert_eq!(summary.renamed[0].rel_path, "a (2).md");
+        assert_eq!(summary.renamed[0].final_name, "a (2).md");
+        assert_eq!(summary.renamed[0].kind, FolderImportRenameKind::File);
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_source_deleted_mid_run_fails_single_file() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("a.md", b"a");
+        src.write("b.md", b"b");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = DeleteOtherOps {
+            other: src.join("b.md"),
+            done: std::cell::Cell::new(false),
+        };
+        let (summary, _) = run_dropped_with_ops(
+            &dest,
+            &[src.join("a.md"), src.join("b.md")],
+            vec![],
+            "job-drop-source-changed",
+            &limits(),
+            &cancel,
+            &ops,
+        );
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].rel_path, "b.md");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::SourceChanged);
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"a");
+        assert!(!dest.join("b.md").exists());
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn dropped_parent_replaced_by_link_is_rejected_without_writing_outside() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("drop/sub/x.md", b"x");
+        let dest = dir.join("dest");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = ReplaceParentOnLinkOps {
+            outside: outside.clone(),
+            linked: std::cell::Cell::new(false),
+        };
+        let (summary, _) = run_dropped_with_ops(
+            &dest,
+            &[src.join("drop")],
+            vec![],
+            "job-drop-parent-swap",
+            &limits(),
+            &cancel,
+            &ops,
+        );
+        if !ops.linked.get() {
+            eprintln!("skipping dropped parent replacement assertions: directory link unavailable");
+            return;
+        }
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed[0].rel_path, "drop/sub/x.md");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::TargetUnsafe);
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(!outside.join("x.md").exists());
+    }
+
+    #[test]
+    fn scan_dropped_entries_public_on_visit_missing_and_symlink_top() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("a/note.md", b"n");
+        src.write("a/.hidden.md", b"h");
+        src.write("b.md", b"b");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let link = src.join("top-link.md");
+        let has_link = try_create_file_symlink(&link, &src.join("b.md"));
+        let mut sources = vec![
+            src.join("a"),
+            src.join("b.md"),
+            src.join("missing.md"),
+            src.join("a"),
+        ];
+        if has_link {
+            sources.push(link);
+        }
+        let cancel = AtomicBool::new(false);
+        let mut visits: Vec<(usize, Option<String>)> = Vec::new();
+        let mut on_visit = |visited: usize, rel: Option<&str>| {
+            visits.push((visited, rel.map(str::to_owned)));
+        };
+        let plan = scan_dropped_entries(&dest, &sources, &limits(), &cancel, &mut on_visit);
+
+        assert_eq!(plan.kind, ImportKind::Markdown);
+        assert!(!plan.cancelled);
+        assert!(!plan.skipped_truncated);
+        assert_eq!(plan.entries_total, if has_link { 4 } else { 3 });
+        assert_eq!(plan.items_visited, visits.len());
+        assert_eq!(plan.items_visited, visits.last().unwrap().0);
+        assert_eq!(plan.items_visited, if has_link { 6 } else { 5 });
+        assert_eq!(visits[0], (1, Some("a".to_string())));
+        assert_eq!(visits[1], (2, Some("a/.hidden.md".to_string())));
+        assert_eq!(visits[2], (3, Some("a/note.md".to_string())));
+        assert_eq!(visits[3], (4, Some("b.md".to_string())));
+        assert_eq!(visits[4], (5, Some("missing.md".to_string())));
+        if has_link {
+            assert_eq!(visits[5], (6, Some("top-link.md".to_string())));
+        }
+        let dir_paths: Vec<&str> = plan.dirs.iter().map(|d| d.rel_path.as_str()).collect();
+        assert_eq!(dir_paths, vec!["a"]);
+        let file_paths: Vec<&str> = plan.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(file_paths, vec!["a/note.md", "b.md"]);
+        let skipped: Vec<(String, ImportSkipReason, bool)> = plan
+            .skipped
+            .iter()
+            .map(|entry| (entry.rel_path.clone(), entry.reason, entry.is_dir))
+            .collect();
+        assert!(skipped.contains(&(
+            "missing.md".to_string(),
+            ImportSkipReason::Unreadable,
+            false
+        )));
+        assert!(skipped.contains(&(
+            "a/.hidden.md".to_string(),
+            ImportSkipReason::Hidden,
+            false
+        )));
+        if has_link {
+            assert!(skipped.contains(&(
+                "top-link.md".to_string(),
+                ImportSkipReason::Symlink,
+                false
+            )));
+        }
+        assert_eq!(
+            plan.skipped_total,
+            if has_link { 3 } else { 2 },
+            "skipped: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn dropped_single_source_matches_legacy_import_for_nested_tree() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("source"),
+        };
+        src.write("note.md", b"note");
+        src.write("sub/doc.md", b"doc");
+        src.mkdir("empty");
+        src.write(".secret.md", b"secret");
+        src.write("node_modules/pkg/index.js", b"js");
+        src.write("conflict/note.md", b"new");
+        src.write(".gitignore", b"ignored.md\n");
+        src.write("ignored.md", b"ignored");
+
+        let legacy_target = dir.join("legacy");
+        fs::create_dir_all(legacy_target.join("conflict")).unwrap();
+        fs::write(legacy_target.join("conflict/note.md"), b"old").unwrap();
+        let drop_dest = dir.join("drop");
+        fs::create_dir_all(drop_dest.join("source/conflict")).unwrap();
+        fs::write(drop_dest.join("source/conflict/note.md"), b"old").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let (legacy, _) = run_import(&src.path, &legacy_target, false, &limits(), &cancel);
+        let (drop, _) = run_dropped(
+            &drop_dest,
+            std::slice::from_ref(&src.path),
+            vec![],
+            &limits(),
+            &cancel,
+        );
+
+        assert_eq!(legacy.kind, ImportKind::Markdown);
+        assert_eq!(drop.imported_count, legacy.imported_count);
+        assert_eq!(drop.renamed_count, legacy.renamed_count);
+        assert_eq!(drop.renamed_dir_count, legacy.renamed_dir_count);
+        assert_eq!(drop.created_dir_count, legacy.created_dir_count);
+        assert_eq!(drop.merged_dir_count, legacy.merged_dir_count + 1);
+        assert_eq!(drop.skipped_count, legacy.skipped_count);
+        assert_eq!(drop.failed_count, legacy.failed_count);
+        assert_eq!(drop.bytes_copied, legacy.bytes_copied);
+        assert_eq!(drop.not_processed_count, legacy.not_processed_count);
+        assert_eq!(drop.imported_count, 3);
+        assert_eq!(drop.renamed_count, 1);
+        assert_eq!(drop.bytes_copied, 10);
+
+        let legacy_skipped: Vec<(String, ImportSkipReason, bool)> = legacy
+            .skipped
+            .iter()
+            .map(|entry| (entry.rel_path.clone(), entry.reason, entry.is_dir))
+            .collect();
+        let drop_skipped: Vec<(String, ImportSkipReason, bool)> = drop
+            .skipped
+            .iter()
+            .map(|entry| {
+                (
+                    entry
+                        .rel_path
+                        .strip_prefix("source/")
+                        .unwrap_or(&entry.rel_path)
+                        .to_string(),
+                    entry.reason,
+                    entry.is_dir,
+                )
+            })
+            .collect();
+        assert_eq!(drop_skipped, legacy_skipped);
+
+        let drop_root = drop_dest.join("source");
+        for rel in ["note.md", "sub/doc.md", "conflict/note.md"] {
+            assert_eq!(
+                fs::read(legacy_target.join(rel)).unwrap(),
+                fs::read(drop_root.join(rel)).unwrap(),
+                "{rel}"
+            );
+        }
+        assert_eq!(
+            fs::read(legacy_target.join("conflict/note (2).md")).unwrap(),
+            fs::read(drop_root.join("conflict/note (2).md")).unwrap()
+        );
+        assert!(legacy_target.join("empty").is_dir());
+        assert!(drop_root.join("empty").is_dir());
+        assert!(!drop_root.join(".secret.md").exists());
+        assert!(!drop_root.join("ignored.md").exists());
+        assert!(!drop_root.join("node_modules").exists());
+        assert_eq!(drop.renamed.len(), 1);
+        assert_eq!(drop.renamed[0].rel_path, "source/conflict/note (2).md");
+        assert_eq!(drop.renamed[0].original_name, "note.md");
+        assert_eq!(drop.renamed[0].final_name, "note (2).md");
+        assert_eq!(drop.renamed[0].kind, FolderImportRenameKind::File);
+        assert!(leftover_temps(&drop_dest).is_empty());
     }
 }

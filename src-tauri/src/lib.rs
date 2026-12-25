@@ -208,6 +208,7 @@ pub fn run() {
             commands::templates::create_template_document,
             commands::import::analyze_import_source,
             commands::import::execute_import,
+            commands::import::import_paths_into_folder,
             commands::import::cancel_import,
             commands::trash::trash_entry,
             commands::trash::list_trash,
