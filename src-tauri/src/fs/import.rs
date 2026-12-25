@@ -6369,4 +6369,124 @@ mod tests {
         assert_eq!(drop.renamed[0].kind, FolderImportRenameKind::File);
         assert!(leftover_temps(&drop_dest).is_empty());
     }
+
+    #[test]
+    fn dropped_cancel_between_files_stops_before_next_file() {
+        let dir = TestDir::new();
+        let src = TestDir {
+            path: dir.join("src"),
+        };
+        src.write("a.md", b"a");
+        src.write("b.md", b"b");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let summary = {
+            let mut progress = |payload: ImportProgress| {
+                if payload.phase == ImportProgressPhase::Copying
+                    && payload.processed == 1
+                    && payload.current_rel_path.as_deref() == Some("a.md")
+                {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                events.push(payload);
+            };
+            import_dropped_paths_with_ops(
+                &dest,
+                &[src.join("a.md"), src.join("b.md")],
+                vec![],
+                "job-drop-between-files",
+                &limits(),
+                &cancel,
+                &mut progress,
+                &LinkPublishOps,
+            )
+            .unwrap()
+        };
+        assert!(summary.cancelled);
+        assert!(summary.aborted_reason.is_none());
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.bytes_copied, 1);
+        assert_eq!(summary.not_processed_count, 1);
+        assert_eq!(fs::read(dest.join("a.md")).unwrap(), b"a");
+        assert!(!dest.join("b.md").exists());
+        assert!(!events.is_empty());
+        assert!(leftover_temps(&dest).is_empty());
+    }
+
+    #[test]
+    fn source_resolver_modes_resolve_paths_and_root_keys() {
+        let dir = TestDir::new();
+        let source = dir.join("src_root");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        let source_key = path_key(&source);
+        let single = SourceResolver::Single {
+            source: &source,
+            source_key: source_key.clone(),
+        };
+        for (index, rel) in ["note.md", "sub/a.md", "中文 笔记/x.md"].iter().enumerate() {
+            let (path, key) = single.resolve(index, rel).unwrap();
+            let expected = source.join(rel);
+            assert_eq!(
+                path.as_os_str().as_encoded_bytes(),
+                expected.as_os_str().as_encoded_bytes(),
+                "rel={rel}"
+            );
+            assert_eq!(key, source_key);
+        }
+        assert_eq!(single.single_source(), Some(source.as_path()));
+
+        let dir_a = dir.join("a_src");
+        let dir_b = dir.join("b_src");
+        fs::create_dir_all(dir_a.join("sub")).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let key_a = path_key(&dir_a);
+        let key_b = path_key(&dir_b);
+        let mut roots = HashMap::new();
+        roots.insert(
+            "a".to_string(),
+            SourceRoot {
+                source_path: dir_a.clone(),
+                root_key: key_a.clone(),
+            },
+        );
+        let bindings = vec![
+            SourceBinding {
+                source_path: dir_b.join("first.md"),
+                root_key: key_b.clone(),
+            },
+            SourceBinding {
+                source_path: dir_b.join("second.md"),
+                root_key: key_b.clone(),
+            },
+        ];
+        let dropped = SourceResolver::Dropped {
+            roots,
+            file_bindings: bindings,
+        };
+        assert_eq!(dropped.single_source(), None);
+        let (path, key) = dropped.resolve(99, "a/sub/x.md").unwrap();
+        assert_eq!(
+            path.as_os_str().as_encoded_bytes(),
+            dir_a.join("sub/x.md").as_os_str().as_encoded_bytes()
+        );
+        assert_eq!(path, dir_a.join("sub").join("x.md"));
+        assert_eq!(key, key_a);
+        let (path, key) = dropped.resolve(0, "first.md").unwrap();
+        assert_eq!(
+            path.as_os_str().as_encoded_bytes(),
+            dir_b.join("first.md").as_os_str().as_encoded_bytes()
+        );
+        assert_eq!(key, key_b);
+        let (path, key) = dropped.resolve(1, "second.md").unwrap();
+        assert_eq!(
+            path.as_os_str().as_encoded_bytes(),
+            dir_b.join("second.md").as_os_str().as_encoded_bytes()
+        );
+        assert_eq!(key, key_b);
+        assert!(dropped.resolve(2, "first.md").is_none());
+        assert!(dropped.resolve(0, "unknown/x.md").is_none());
+    }
 }
