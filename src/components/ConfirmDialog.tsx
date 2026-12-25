@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 export interface ConfirmOptions {
   title: string;
@@ -91,9 +91,13 @@ export function chooseAction<T extends string>(
   });
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
+
 export function ConfirmHost() {
   const [request, setRequest] = useState<PendingDialog | null>(null);
   const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     publish = setRequest;
@@ -107,6 +111,29 @@ export function ConfirmHost() {
     if (!request) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Tab") {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        const focusables = Array.from(
+          dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        const index = active ? focusables.indexOf(active) : -1;
+        const nextIndex = e.shiftKey
+          ? index <= 0
+            ? focusables.length - 1
+            : index - 1
+          : index === -1 || index >= focusables.length - 1
+            ? 0
+            : index + 1;
+        e.preventDefault();
+        focusables[nextIndex].focus();
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         settle(false);
@@ -133,6 +160,7 @@ export function ConfirmHost() {
     return (
       <div className="modal-backdrop confirm-backdrop" onClick={() => settle(false)}>
         <div
+          ref={dialogRef}
           className="modal-card confirm-dialog"
           role="dialog"
           aria-modal="true"
@@ -173,6 +201,7 @@ export function ConfirmHost() {
   return (
     <div className="modal-backdrop confirm-backdrop" onClick={() => settle(false)}>
       <div
+        ref={dialogRef}
         className="modal-card confirm-dialog"
         role="alertdialog"
         aria-modal="true"

@@ -8,7 +8,10 @@ import type {
 import type { AuthorizedPath, FileNode } from "../types/workspace";
 import {
   IMPORT_COPY,
+  IMPORT_PALETTE_COMMAND_ID,
+  IMPORT_PALETTE_COMMAND_KEYWORDS,
   buildFailedDetailText,
+  createImportPaletteCommand,
   formatGroupedNumber,
   formatImportBytes,
   generateImportJobId,
@@ -16,6 +19,7 @@ import {
   importConflictText,
   importErrorMessage,
   importFailureMessage,
+  importFolderCreateErrorText,
   importKindBadge,
   importKindBasis,
   importOtherAttachmentCount,
@@ -31,6 +35,7 @@ import {
   isPathInsideFolder,
   listImportTargets,
   normalizeImportPath,
+  planImportCompletion,
   shortenMiddle,
   validateImportFolderName,
 } from "./importWizard";
@@ -371,6 +376,113 @@ describe("import error message mapping", () => {
         }),
       ),
     ).toBe("目标文件夹不存在或不是文件夹");
+  });
+});
+
+describe("import subfolder create error mapping", () => {
+  const codeError = (code: string, message: string) =>
+    Object.assign(new Error(message), { code, message });
+
+  it("maps real duplicate INVALID_PATH to Chinese without leaking path or English", () => {
+    const duplicate = importFolderCreateErrorText(
+      codeError(
+        "INVALID_PATH",
+        "Invalid path: Target already exists: F:/Notes/附件",
+      ),
+    );
+    expect(duplicate).toBe("目标位置已存在同名文件夹，请换一个名称");
+    expect(duplicate).not.toContain("Invalid path");
+    expect(duplicate).not.toContain("Target already exists");
+    expect(duplicate).not.toContain("F:/Notes");
+    expect(duplicate).not.toMatch(/[A-Za-z]/);
+
+    // A detail without the Rust prefix still maps to the duplicate hint.
+    expect(
+      importFolderCreateErrorText(
+        codeError("INVALID_PATH", "Target already exists: F:/Notes/附件"),
+      ),
+    ).toBe(IMPORT_COPY.folderCreate.alreadyExists);
+  });
+
+  it("maps IO_ERROR and other create failures to fixed Chinese copy", () => {
+    const io = importFolderCreateErrorText(
+      codeError("IO_ERROR", "I/O error: 拒绝访问。 (os error 5)"),
+    );
+    expect(io).toBe("无法创建文件夹，请检查目标位置权限");
+    expect(io).not.toContain("I/O error");
+    expect(io).not.toMatch(/[A-Za-z]/);
+
+    expect(
+      importFolderCreateErrorText(
+        codeError("INVALID_PATH", "Invalid path: Not a folder: F:/Notes"),
+      ),
+    ).toBe("无法创建文件夹：名称或位置无效");
+    expect(
+      importFolderCreateErrorText(codeError("PATH_OUTSIDE_WORKSPACE", "x")),
+    ).toBe(IMPORT_COPY.folderCreate.outsideWorkspace);
+    expect(importFolderCreateErrorText(codeError("LOCK_POISONED", "x"))).toBe(
+      IMPORT_COPY.errors.lockPoisoned,
+    );
+    expect(importFolderCreateErrorText(new Error("boom"))).toBe(
+      IMPORT_COPY.folderCreate.fallback,
+    );
+  });
+});
+
+describe("import command palette entry (AC-33)", () => {
+  it("exposes the PRD title, exact keyword set and run order", () => {
+    const calls: string[] = [];
+    const command = createImportPaletteCommand({
+      closePalette: () => calls.push("closePalette"),
+      openWizard: () => calls.push("openWizard"),
+    });
+    expect(command.id).toBe("palette.import-other-app");
+    expect(command.id).toBe(IMPORT_PALETTE_COMMAND_ID);
+    expect(command.title).toBe("从其他应用导入…");
+    expect(command.keywords).toEqual([
+      "导入",
+      "迁移",
+      "从其他应用导入",
+      "import",
+      "obsidian",
+      "logseq",
+      "typora",
+      "ia writer",
+      "daoru",
+    ]);
+    expect(command.keywords).toEqual([...IMPORT_PALETTE_COMMAND_KEYWORDS]);
+
+    command.run();
+    expect(calls).toEqual(["closePalette", "openWizard"]);
+  });
+});
+
+describe("import completion plan (AC-32)", () => {
+  it("refreshes the open folder only for internal targets and always refreshes recents", () => {
+    expect(planImportCompletion("F:/Notes", "F:/Notes")).toEqual({
+      refreshFolder: true,
+      refreshRecents: true,
+    });
+    expect(planImportCompletion("F:/Notes", "F:/Notes/模板/子目录")).toEqual({
+      refreshFolder: true,
+      refreshRecents: true,
+    });
+    expect(planImportCompletion("F:/Notes", "F:\\Notes\\notes")).toEqual({
+      refreshFolder: true,
+      refreshRecents: true,
+    });
+    expect(planImportCompletion("F:/Notes", "D:/Archive")).toEqual({
+      refreshFolder: false,
+      refreshRecents: true,
+    });
+    expect(planImportCompletion("F:/Notes", "F:/NotesBackup/a")).toEqual({
+      refreshFolder: false,
+      refreshRecents: true,
+    });
+    expect(planImportCompletion(null, "D:/Archive")).toEqual({
+      refreshFolder: false,
+      refreshRecents: true,
+    });
   });
 });
 

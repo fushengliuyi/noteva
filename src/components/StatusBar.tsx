@@ -1,4 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import {
   AlignCenter,
   ArrowLeft,
@@ -91,6 +98,8 @@ interface StatusBarProps {
   onOpenTrash: () => void;
   onOpenTemplates: () => void;
   onOpenImportWizard: () => void;
+  /** Optional handle to the overflow-menu trigger (focus-return fallback). */
+  menuButtonRef?: RefObject<HTMLButtonElement>;
 }
 
 const THEME_LABELS: Record<ThemeMode, string> = {
@@ -192,6 +201,7 @@ export function StatusBar({
   onOpenTrash,
   onOpenTemplates,
   onOpenImportWizard,
+  menuButtonRef,
 }: StatusBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -331,6 +341,7 @@ export function StatusBar({
 
         <div className="status-menu-wrap" ref={menuRef}>
           <button
+            ref={menuButtonRef}
             type="button"
             className={`status-toggle-btn ${menuOpen ? "active" : ""}`}
             onClick={() => setMenuOpen((v) => !v)}

@@ -6,7 +6,10 @@
  * `ipc`, while this component owns focus, keyboard, IME and ARIA behavior.
  */
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   AlertCircle,
@@ -18,7 +21,6 @@ import {
 } from "lucide-react";
 import { confirmAction } from "./ConfirmDialog";
 import { pushToast } from "../core/toastStore";
-import { createEntryErrorText } from "../core/template";
 import { joinFolderPath } from "../core/paths";
 import {
   IMPORT_COPY,
@@ -31,6 +33,7 @@ import {
   importConflictText,
   importErrorMessage,
   importFailureMessage,
+  importFolderCreateErrorText,
   importKindBadge,
   importKindBasis,
   importOtherAttachmentCount,
@@ -70,6 +73,11 @@ export interface ImportWizardModalProps {
     targetDir: string,
   ) => void | Promise<void>;
   onClose: () => void;
+  /**
+   * Fallback entry button when the element focused before opening (e.g. a
+   * status-bar menu item or palette row) is unmounted before mount/close.
+   */
+  returnFocusRef?: RefObject<HTMLElement>;
 }
 
 const STEP_KEYS: Array<"source" | "preview" | "target"> = [
@@ -214,6 +222,7 @@ export function ImportWizardModal({
   openFolderPath,
   onImported,
   onClose,
+  returnFocusRef,
 }: ImportWizardModalProps) {
   const titleId = useId();
   const subfolderInputId = useId();
@@ -254,6 +263,7 @@ export function ImportWizardModal({
   const [jobId, setJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [cancelRequested, setCancelRequested] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
 
@@ -274,9 +284,12 @@ export function ImportWizardModal({
   // subscription left open when the modal closes mid-import.
   useEffect(() => {
     mountedRef.current = true;
+    const active = document.activeElement;
     previousFocusRef.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+        ? active
         : null;
     const timer = window.setTimeout(() => cardRef.current?.focus(), 0);
     return () => {
@@ -290,8 +303,16 @@ export function ImportWizardModal({
         // Ignore a listener that is already detached.
       }
       const previous = previousFocusRef.current;
-      if (previous && previous.isConnected) previous.focus();
+      if (previous && previous.isConnected) {
+        previous.focus();
+        return;
+      }
+      // The opener (e.g. a status-bar menu item or command-palette row) was
+      // unmounted before capture: fall back to the entry button.
+      const fallback = returnFocusRef?.current;
+      if (fallback && fallback.isConnected) fallback.focus();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Move focus and announce every step change (the initial card focus stays).
@@ -352,6 +373,7 @@ export function ImportWizardModal({
     if (confirmOpenRef.current) return;
     if (step !== "running") return;
     confirmOpenRef.current = true;
+    setConfirmOpen(true);
     const processed = progress?.processed ?? 0;
     const total = progress?.total ?? 0;
     let confirmed = false;
@@ -365,6 +387,7 @@ export function ImportWizardModal({
       });
     } finally {
       confirmOpenRef.current = false;
+      if (mountedRef.current) setConfirmOpen(false);
     }
     if (!confirmed || !mountedRef.current) return;
     const activeJob = jobId;
@@ -390,6 +413,10 @@ export function ImportWizardModal({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Tab") {
+        // While the cancel confirmation is open, ConfirmDialog owns Tab so the
+        // confirm dialog's two buttons loop instead of being pulled back into
+        // the wizard card underneath.
+        if (confirmOpenRef.current) return;
         const card = cardRef.current;
         if (!card) return;
         const focusables = Array.from(
@@ -522,7 +549,7 @@ export function ImportWizardModal({
       window.setTimeout(() => selectRef.current?.focus(), 0);
     } catch (err) {
       if (!mountedRef.current) return;
-      setFolderCreateError(createEntryErrorText(err));
+      setFolderCreateError(importFolderCreateErrorText(err));
     } finally {
       if (mountedRef.current) setCreatingFolder(false);
     }
@@ -1256,6 +1283,7 @@ export function ImportWizardModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-hidden={confirmOpen ? "true" : undefined}
         tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
@@ -1270,14 +1298,14 @@ export function ImportWizardModal({
             type="button"
             className="icon-btn"
             onClick={requestClose}
-            aria-label="关闭导入向导"
+            aria-label={IMPORT_COPY.aria.close}
           >
             <X size={15} aria-hidden="true" />
           </button>
         </div>
 
         {currentStepIndex >= 0 && (
-          <ol className="import-steps" aria-label="导入步骤">
+          <ol className="import-steps" aria-label={IMPORT_COPY.aria.steps}>
             {STEP_KEYS.map((key, index) => {
               const current = step === key;
               const done = currentStepIndex > index;

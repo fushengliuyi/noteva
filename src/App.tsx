@@ -52,7 +52,10 @@ import type {
   ImportSummary,
   RestoreTrashPayload,
 } from "./ipc/commands";
-import { isPathInsideFolder } from "./core/importWizard";
+import {
+  createImportPaletteCommand,
+  planImportCompletion,
+} from "./core/importWizard";
 import {
   IMAGE_PLACEMENT_LABELS,
   PANEL_MAX,
@@ -90,6 +93,7 @@ export function App() {
   const [importWizardOpen, setImportWizardOpen] = useState(false);
   const openImportWizard = useCallback(() => setImportWizardOpen(true), []);
   const closeImportWizard = useCallback(() => setImportWizardOpen(false), []);
+  const statusOverflowButtonRef = useRef<HTMLButtonElement | null>(null);
   const handleTrashChanged = useCallback(
     () => setTrashVersion((value) => value + 1),
     [],
@@ -341,10 +345,11 @@ export function App() {
 
   const handleImportCompleted = useCallback(
     async (_summary: ImportSummary, targetDir: string) => {
-      if (folder && isPathInsideFolder(folder.path, targetDir)) {
+      const plan = planImportCompletion(folder?.path ?? null, targetDir);
+      if (plan.refreshFolder && folder) {
         await refreshFolder(folder.path);
       }
-      void refreshRecents();
+      if (plan.refreshRecents) void refreshRecents();
     },
     [folder, refreshFolder, refreshRecents],
   );
@@ -847,25 +852,10 @@ export function App() {
         setTemplatePickerOpen(true);
       },
     },
-    {
-      id: "palette.import-other-app",
-      title: "从其他应用导入…",
-      keywords: [
-        "导入",
-        "迁移",
-        "从其他应用导入",
-        "import",
-        "obsidian",
-        "logseq",
-        "typora",
-        "ia writer",
-        "daoru",
-      ],
-      run: () => {
-        setCommandPaletteOpen(false);
-        setImportWizardOpen(true);
-      },
-    },
+    createImportPaletteCommand({
+      closePalette: () => setCommandPaletteOpen(false),
+      openWizard: openImportWizard,
+    }),
     {
       id: "palette.open-file",
       title: "打开文件…",
@@ -1555,6 +1545,7 @@ export function App() {
           onOpenTrash={openTrashPanel}
           onOpenTemplates={openTemplatePicker}
           onOpenImportWizard={openImportWizard}
+          menuButtonRef={statusOverflowButtonRef}
         />
         )}
       </main>
@@ -1678,6 +1669,7 @@ export function App() {
           openFolderPath={openFolderPath}
           onImported={handleImportCompleted}
           onClose={closeImportWizard}
+          returnFocusRef={statusOverflowButtonRef}
         />
       )}
 

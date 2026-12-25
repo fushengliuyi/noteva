@@ -192,6 +192,17 @@ export const IMPORT_COPY = {
     notAllowed: "文件夹名称不能为 . 或 ..，且不能以句点结尾",
     reserved: "该名称为 Windows 保留名，请换一个名称",
   },
+  folderCreate: {
+    alreadyExists: "目标位置已存在同名文件夹，请换一个名称",
+    invalidPath: "无法创建文件夹：名称或位置无效",
+    ioError: "无法创建文件夹，请检查目标位置权限",
+    outsideWorkspace: "目标位置不可用，请重新打开文件夹",
+    fallback: "无法创建文件夹，请稍后重试",
+  },
+  aria: {
+    close: "关闭导入向导",
+    steps: "导入步骤",
+  },
   errors: {
     pathOutsideWorkspace: "文件夹未授权，请重新选择文件夹",
     invalidPathTargetPrefix: "目标位置无效：",
@@ -348,6 +359,37 @@ export function importTargetErrorMessage(err: unknown): string {
     return `${IMPORT_COPY.errors.invalidTargetPrefix}${message}`;
   }
   return message;
+}
+
+/** Rust serializes `AppError::InvalidPath` as `Invalid path: <detail>`. */
+const RUST_INVALID_PATH_PREFIX = "Invalid path: ";
+/** `create_path_entry(kind="folder")` duplicate detail prefix. */
+const RUST_TARGET_EXISTS_PREFIX = "Target already exists:";
+
+/**
+ * IPC error -> Chinese inline alert for creating an import subfolder. Mirrors
+ * the real `create_path_entry` contract: duplicates arrive as `INVALID_PATH`
+ * with `Target already exists: <absolute path>` and must never leak the raw
+ * path or English text; `IO_ERROR` (permission/create failure) gets its own
+ * Chinese hint instead of the raw `I/O error: …` sentence.
+ */
+export function importFolderCreateErrorText(err: unknown): string {
+  const code = errorCodeOf(err);
+  if (code === "INVALID_PATH") {
+    const raw = rawErrorMessage(err);
+    const detail = raw.startsWith(RUST_INVALID_PATH_PREFIX)
+      ? raw.slice(RUST_INVALID_PATH_PREFIX.length).trim()
+      : raw;
+    return detail.startsWith(RUST_TARGET_EXISTS_PREFIX)
+      ? IMPORT_COPY.folderCreate.alreadyExists
+      : IMPORT_COPY.folderCreate.invalidPath;
+  }
+  if (code === "IO_ERROR") return IMPORT_COPY.folderCreate.ioError;
+  if (code === "PATH_OUTSIDE_WORKSPACE") {
+    return IMPORT_COPY.folderCreate.outsideWorkspace;
+  }
+  if (code === "LOCK_POISONED") return IMPORT_COPY.errors.lockPoisoned;
+  return IMPORT_COPY.folderCreate.fallback;
 }
 
 export interface ImportSkippedGroup {
@@ -602,6 +644,63 @@ export function isPathInsideFolder(
   const target = normalizeImportPath(targetPath);
   if (!root || !target) return false;
   return target === root || target.startsWith(`${root}/`);
+}
+
+/**
+ * App-level completion decision after `onImported(summary, targetDir)`: refresh
+ * the open folder only when the target is that folder or inside it; recents are
+ * always refreshed.
+ */
+export function planImportCompletion(
+  folderPath: string | null,
+  targetDir: string,
+): { refreshFolder: boolean; refreshRecents: boolean } {
+  return {
+    refreshFolder:
+      folderPath !== null && isPathInsideFolder(folderPath, targetDir),
+    refreshRecents: true,
+  };
+}
+
+export const IMPORT_PALETTE_COMMAND_ID = "palette.import-other-app";
+
+/** PRD §9.1 keywords for the command-palette entry (exact set and order). */
+export const IMPORT_PALETTE_COMMAND_KEYWORDS = [
+  "导入",
+  "迁移",
+  "从其他应用导入",
+  "import",
+  "obsidian",
+  "logseq",
+  "typora",
+  "ia writer",
+  "daoru",
+] as const;
+
+export interface ImportPaletteCommand {
+  id: string;
+  title: string;
+  keywords: string[];
+  run: () => void;
+}
+
+/**
+ * Command-palette entry for AC-33, kept as a pure factory so its title,
+ * keywords and "close palette, then open wizard" order are unit-testable.
+ */
+export function createImportPaletteCommand(handlers: {
+  closePalette: () => void;
+  openWizard: () => void;
+}): ImportPaletteCommand {
+  return {
+    id: IMPORT_PALETTE_COMMAND_ID,
+    title: IMPORT_COPY.menuLabel,
+    keywords: [...IMPORT_PALETTE_COMMAND_KEYWORDS],
+    run: () => {
+      handlers.closePalette();
+      handlers.openWizard();
+    },
+  };
 }
 
 /** Last path segment for `onOpenFolder({ name })`. */

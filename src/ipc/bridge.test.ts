@@ -723,13 +723,13 @@ describe("browser mock import wizard", () => {
 
     await expect(ipc.analyzeImportSource(root, root)).rejects.toMatchObject({
       code: "IMPORT_ERROR",
-      message: "来源文件夹与目标文件夹不能是同一个文件夹",
+      message: "来源文件夹与目标文件夹不能相同",
     });
     await expect(ipc.analyzeImportSource(root, inside)).rejects.toMatchObject({
-      message: "目标文件夹不能位于来源文件夹内",
+      message: "目标文件夹不能位于来源文件夹之内",
     });
     await expect(ipc.analyzeImportSource(inside, root)).rejects.toMatchObject({
-      message: "来源文件夹不能位于目标文件夹内",
+      message: "来源文件夹不能位于目标文件夹之内",
     });
     await expect(
       ipc.analyzeImportSource("F:/Notes/mock-import-missing", root),
@@ -786,7 +786,11 @@ describe("browser mock import wizard", () => {
         name: "mock-import-new-folder",
         kind: "folder",
       }),
-    ).rejects.toMatchObject({ code: "NAME_CONFLICT" });
+    ).rejects.toMatchObject({
+      code: "INVALID_PATH",
+      message:
+        "Invalid path: Target already exists: F:/Notes/mock-import-new-folder",
+    });
     await expect(
       ipc.createPathEntry({
         parentDir: "F:/Notes",

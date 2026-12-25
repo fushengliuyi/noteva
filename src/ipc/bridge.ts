@@ -1041,14 +1041,14 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     if (sourceKey === targetKey) {
       throw mockTrashError(
         "IMPORT_ERROR",
-        "来源文件夹与目标文件夹不能是同一个文件夹",
+        "来源文件夹与目标文件夹不能相同",
       );
     }
     if (targetKey.startsWith(`${sourceKey}/`)) {
-      throw mockTrashError("IMPORT_ERROR", "目标文件夹不能位于来源文件夹内");
+      throw mockTrashError("IMPORT_ERROR", "目标文件夹不能位于来源文件夹之内");
     }
     if (sourceKey.startsWith(`${targetKey}/`)) {
-      throw mockTrashError("IMPORT_ERROR", "来源文件夹不能位于目标文件夹内");
+      throw mockTrashError("IMPORT_ERROR", "来源文件夹不能位于目标文件夹之内");
     }
   };
   const mockImportConflictPreview = (
@@ -2241,13 +2241,18 @@ function createBrowserPreviewClient(): NotevaIpcClient {
           );
         }
         if (!mockDirExists(parent)) {
-          throw mockTrashError("INVALID_PATH", `Not a folder: ${parent}`);
+          throw mockTrashError(
+            "INVALID_PATH",
+            `Invalid path: Not a folder: ${parent}`,
+          );
         }
         const folderPath = `${parent}/${validation.name}`;
         if (mockEntryKind(folderPath) !== "none") {
+          // Mirrors Rust `create_path_entry`: duplicates are `INVALID_PATH`
+          // with a `Target already exists: <abs path>` detail, not NAME_CONFLICT.
           throw mockTrashError(
-            "NAME_CONFLICT",
-            "目标位置同名项目过多，无法自动重命名",
+            "INVALID_PATH",
+            `Invalid path: Target already exists: ${folderPath}`,
           );
         }
         mockKnownDirs.add(normalizeMockPath(folderPath));

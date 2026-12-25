@@ -12,6 +12,7 @@ import type {
 } from "../ipc/commands";
 import type { AuthorizedPath, FileNode } from "../types/workspace";
 import { clearToasts, getToastsSnapshot } from "../core/toastStore";
+import { IMPORT_COPY } from "../core/importWizard";
 import { ConfirmHost } from "./ConfirmDialog";
 import {
   ImportWizardModal,
@@ -436,7 +437,9 @@ describe("ImportWizardModal three-step flow", () => {
     expect(heading?.textContent).toBe("从其他应用导入");
     expect(document.activeElement).toBe(dialog);
 
-    const stepList = dialog.querySelector('ol[aria-label="导入步骤"]');
+    const stepList = dialog.querySelector(
+      `ol[aria-label="${IMPORT_COPY.aria.steps}"]`,
+    );
     expect(stepList).toBeTruthy();
     expect(stepItems()).toHaveLength(3);
     expect(stepItems()[0].getAttribute("aria-current")).toBe("step");
@@ -832,20 +835,42 @@ describe("ImportWizardModal target step", () => {
     expect(card().textContent).toContain("将导入到：Notes/模板/子目录");
   });
 
-  it("shows createPathEntry failures as an inline alert (AC-35)", async () => {
+  it("maps real createPathEntry duplicate and IO failures to Chinese inline alerts (AC-35)", async () => {
     renderModal();
     await enterTargetReady();
     await clickButton("新建子文件夹…");
     const input = card().querySelector<HTMLInputElement>(".import-subfolder-input")!;
+
+    // Real Rust contract: duplicate folder -> INVALID_PATH with a
+    // `Target already exists: <abs path>` detail.
     createPathEntry.mockRejectedValueOnce(
-      codeError("NAME_CONFLICT", "目标位置同名项目过多，无法自动重命名"),
+      codeError(
+        "INVALID_PATH",
+        "Invalid path: Target already exists: F:/Notes/新目录",
+      ),
     );
     await setInputValue(input, "新目录");
     await clickButton("创建");
-    expect(card().querySelector('[role="alert"]')?.textContent).toContain(
-      "目标位置同名项目过多，无法自动重命名",
-    );
+    const duplicateAlert = card().querySelector('[role="alert"]')?.textContent ?? "";
+    expect(duplicateAlert).toContain("目标位置已存在同名文件夹，请换一个名称");
+    expect(duplicateAlert).not.toContain("Invalid path");
+    expect(duplicateAlert).not.toContain("Target already exists");
+    expect(duplicateAlert).not.toContain("F:/Notes/新目录");
+    expect(duplicateAlert).not.toContain("标题无效");
+    expect(duplicateAlert).not.toMatch(/[A-Za-z]/);
     // The form stays open so the name can be corrected.
+    expect(card().querySelector(".import-subfolder-input")).toBeTruthy();
+
+    // Permission / create failure -> IO_ERROR maps to fixed Chinese copy.
+    createPathEntry.mockRejectedValueOnce(
+      codeError("IO_ERROR", "I/O error: 拒绝访问。 (os error 5)"),
+    );
+    await clickButton("创建");
+    const ioAlert = card().querySelector('[role="alert"]')?.textContent ?? "";
+    expect(ioAlert).toContain("无法创建文件夹，请检查目标位置权限");
+    expect(ioAlert).not.toContain("I/O error");
+    expect(ioAlert).not.toContain("os error");
+    expect(ioAlert).not.toMatch(/[A-Za-z]/);
     expect(card().querySelector(".import-subfolder-input")).toBeTruthy();
   });
 
@@ -996,7 +1021,7 @@ describe("ImportWizardModal external target and no-folder flow", () => {
   it("uses an external target folder and opens it only from the result button", async () => {
     const openFolderPath = vi.fn(async () => {});
     const onClose = vi.fn();
-    renderModal({
+    const rendered = renderModal({
       folder: null,
       tree: [],
       openFolderPath,
@@ -1039,6 +1064,7 @@ describe("ImportWizardModal external target and no-folder flow", () => {
     });
     await flush();
     expect(card().textContent).toContain("已导入到：D:/Archive");
+    expect(rendered.props.onImported).toHaveBeenCalledWith(summary, "D:/Archive");
     expect(findButton("完成")).toBeUndefined();
     expect(requireButton("在文件树中打开目标文件夹")).toBeTruthy();
     expect(openFolderPath).not.toHaveBeenCalled();
@@ -1148,6 +1174,71 @@ describe("ImportWizardModal cancel and result outcomes", () => {
     expect(card().querySelector("dl")?.textContent).toContain("跳过已存在");
     expect(rendered.props.onImported).toHaveBeenCalledWith(summary, "F:/Notes");
     expect(requireButton("完成")).toBeTruthy();
+  });
+
+  it("keeps Tab/Shift+Tab inside the cancel confirm dialog and activates 取消导入 by keyboard (AC-36/AC-37)", async () => {
+    const { rendered, run, request } = await startRunning();
+    await clickButton("取消导入");
+    const confirm = document.body.querySelector<HTMLElement>('[role="alertdialog"]');
+    expect(confirm).toBeTruthy();
+    const cancelButton = requireButton("取消导入", confirm!);
+    const continueButton = requireButton("继续导入", confirm!);
+    const closeButton = card().querySelector<HTMLButtonElement>(
+      `button[aria-label="${IMPORT_COPY.aria.close}"]`,
+    )!;
+    expect(confirm!.contains(closeButton)).toBe(false);
+    expect(document.activeElement).toBe(continueButton);
+    expect(card().getAttribute("aria-hidden")).toBe("true");
+
+    // Tab from 继续导入 moves to 取消导入 inside the confirm dialog; the wizard
+    // card's focus trap does not steal it.
+    dispatchWindowKey({ key: "Tab" });
+    expect(document.activeElement).toBe(cancelButton);
+    expect(card().contains(document.activeElement)).toBe(false);
+
+    // Tab from the last button wraps back to 继续导入; Shift+Tab wraps backward.
+    dispatchWindowKey({ key: "Tab" });
+    expect(document.activeElement).toBe(continueButton);
+    dispatchWindowKey({ key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(cancelButton);
+    expect(document.activeElement).not.toBe(closeButton);
+    expect(card().contains(document.activeElement)).toBe(false);
+
+    // Keyboard activation of the focused 取消导入 confirms the cancel request;
+    // jsdom does not synthesize the browser's default Enter -> click on buttons.
+    await act(async () => {
+      cancelButton.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      cancelButton.click();
+      await Promise.resolve();
+    });
+    await flush();
+    expect(cancelImport).toHaveBeenCalledTimes(1);
+    expect(cancelImport).toHaveBeenCalledWith(request.jobId);
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(card().getAttribute("aria-hidden")).toBeNull();
+    expect(rendered.props.onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      run.resolve(
+        makeSummary({
+          jobId: request.jobId,
+          cancelled: true,
+          importedCount: 0,
+          renamedCount: 0,
+          skippedExistingCount: 0,
+          notProcessedCount: 6,
+        }),
+      );
+      await run.promise;
+    });
+    await flush();
+    expect(card().querySelector(".import-result-title")?.textContent).toBe("已取消导入");
   });
 
   it("opens the cancel confirm on Esc while running and ignores IME Esc", async () => {
@@ -1277,12 +1368,12 @@ describe("ImportWizardModal cancel and result outcomes", () => {
     renderModal({ onClose });
     await enterTargetReady();
     executeImport.mockRejectedValueOnce(
-      codeError("IMPORT_ERROR", "来源文件夹与目标文件夹不能是同一个文件夹"),
+      codeError("IMPORT_ERROR", "来源文件夹与目标文件夹不能相同"),
     );
     await clickButton("开始导入");
     expect(card().querySelector(".import-result-title")?.textContent).toBe("导入失败");
     expect(card().querySelector('[role="alert"]')?.textContent).toContain(
-      "来源文件夹与目标文件夹不能是同一个文件夹",
+      "来源文件夹与目标文件夹不能相同",
     );
     expect(card().querySelector("dl")).toBeNull();
     expect(card().textContent).not.toContain("已导入到：");
@@ -1361,6 +1452,29 @@ describe("ImportWizardModal keyboard, focus and aria (AC-37)", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
+  it("falls back to the entry button when the opener unmounts before mount (AC-37)", async () => {
+    const opener = document.createElement("button");
+    opener.textContent = "menu-item";
+    const fallback = document.createElement("button");
+    fallback.textContent = "overflow-entry";
+    document.body.append(opener, fallback);
+    opener.focus();
+    expect(document.activeElement).toBe(opener);
+
+    // StatusBar's runAndClose unmounts the menu item before the wizard mounts,
+    // so activeElement is body by the time the mount effect runs.
+    opener.remove();
+    expect(document.activeElement).toBe(document.body);
+
+    renderModal({ returnFocusRef: { current: fallback } });
+    await flush();
+    expect(document.activeElement).toBe(card());
+
+    act(() => root!.unmount());
+    root = null;
+    expect(document.activeElement).toBe(fallback);
+  });
+
   it("announces step changes and moves focus to each heading", async () => {
     renderModal();
     await flush();
@@ -1393,17 +1507,17 @@ describe("ImportWizardModal keyboard, focus and aria (AC-37)", () => {
     renderModal({ onClose });
     await flush();
     const close = card().querySelector<HTMLButtonElement>(
-      'button[aria-label="关闭导入向导"]',
+      `button[aria-label="${IMPORT_COPY.aria.close}"]`,
     );
     expect(close).toBeTruthy();
     await clickButton("选择文件夹…");
     expect(
-      card().querySelector('button[aria-label="关闭导入向导"]'),
+      card().querySelector(`button[aria-label="${IMPORT_COPY.aria.close}"]`),
     ).toBeTruthy();
     await clickButton("下一步");
     await clickButton("下一步");
     expect(
-      card().querySelector('button[aria-label="关闭导入向导"]'),
+      card().querySelector(`button[aria-label="${IMPORT_COPY.aria.close}"]`),
     ).toBeTruthy();
   });
 });

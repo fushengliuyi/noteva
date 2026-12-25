@@ -28,7 +28,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function renderStatusBar() {
+function renderStatusBar(menuButtonRef?: { current: HTMLButtonElement | null }) {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -38,6 +38,7 @@ function renderStatusBar() {
   act(() => {
     root!.render(
       createElement(StatusBar, {
+        menuButtonRef,
         session: null,
         markdownSourceMode: false,
         htmlPreviewMode: false,
@@ -139,5 +140,17 @@ describe("StatusBar import wizard entry", () => {
     expect(onOpenImportWizard).toHaveBeenCalledTimes(1);
     expect(onOpenTemplates).not.toHaveBeenCalled();
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
+  });
+
+  it("exposes the overflow trigger through menuButtonRef for focus return", () => {
+    const menuButtonRef: { current: HTMLButtonElement | null } = { current: null };
+    renderStatusBar(menuButtonRef);
+    const trigger = container!.querySelector<HTMLButtonElement>(
+      'button[aria-haspopup="menu"]',
+    );
+    expect(menuButtonRef.current).toBe(trigger);
+    openOverflowMenu();
+    expect(menuButtonRef.current).toBe(trigger);
+    expect(menuButtonRef.current?.isConnected).toBe(true);
   });
 });
