@@ -267,6 +267,56 @@ export interface FolderImportSummary {
   notProcessedCount: number;
 }
 
+/** #53 folder ZIP export: reason an entry was left out of the archive. */
+export type FolderZipSkipReason =
+  | "symlink"
+  | "tooLarge"
+  | "tooDeep"
+  | "unreadable"
+  | "invalidName";
+
+export interface FolderZipSkippedEntry {
+  relPath: string;
+  reason: FolderZipSkipReason;
+  isDir: boolean;
+}
+
+export type FolderZipAbortReason = "diskFull" | "zipTooLarge";
+
+export interface FolderZipProgress {
+  jobId: string;
+  phase: "scanning" | "writing";
+  processed: number;
+  total: number;
+  currentRelPath: string | null;
+  bytesDone: number;
+  bytesTotal: number;
+}
+
+export interface FolderZipSummary {
+  jobId: string;
+  sourceDir: string;
+  targetPath: string;
+  rootName: string;
+  filesCount: number;
+  dirsCount: number;
+  bytesTotal: number;
+  zipBytes: number;
+  ignoredCount: number;
+  skippedCount: number;
+  skipped: FolderZipSkippedEntry[];
+  skippedTruncated: boolean;
+  cancelled: boolean;
+  abortedReason: FolderZipAbortReason | null;
+  notProcessedCount: number;
+}
+
+export interface FolderZipExportRequest {
+  jobId: string;
+  sourceDir: string;
+  targetPath: string;
+}
+
 export interface CopiedImagePayload {
   width: number;
   height: number;
@@ -416,6 +466,19 @@ export interface NotevaIpcClient {
   /** Subscribe to `app:import-progress`; call the returned function to stop. */
   onImportProgress(
     listener: (progress: ImportProgress) => void,
+  ): Promise<() => void>;
+  /** Native save dialog for exporting the open folder as a ZIP archive (#53). */
+  pickFolderZipLocation(
+    defaultName: string,
+    sourceDir: string,
+  ): Promise<AuthorizedPath | null>;
+  /** Run the folder ZIP export; progress arrives via `onExportProgress`. */
+  exportFolderZip(request: FolderZipExportRequest): Promise<FolderZipSummary>;
+  /** Request cancellation of a running ZIP job; false when unknown. */
+  cancelExportZip(jobId: string): Promise<boolean>;
+  /** Subscribe to `app:export-progress`; call the returned function to stop. */
+  onExportProgress(
+    listener: (progress: FolderZipProgress) => void,
   ): Promise<() => void>;
   /** Reveal an authorized file or folder in the OS file manager. */
   revealInFileManager(path: string): Promise<void>;

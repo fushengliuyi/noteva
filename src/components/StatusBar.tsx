@@ -15,6 +15,7 @@ import {
   BookOpen,
   Code2,
   Copy,
+  FileArchive,
   FileDown,
   FilePlus2,
   FileText,
@@ -35,6 +36,10 @@ import {
 } from "lucide-react";
 import { countWords, type WordCountStats } from "../core/wordCount";
 import { htmlPreviewState } from "../core/staticHtmlSafety";
+import {
+  FOLDER_ZIP_COPY,
+  type FolderZipJobState,
+} from "../core/folderZipExport";
 import type {
   DocumentSession,
   FileEncoding,
@@ -89,6 +94,14 @@ interface StatusBarProps {
   onCopyRichText: () => void;
   onExportHtml: () => void;
   onExportMarkdown: () => void;
+  /** Open folder name, or null when no folder is open. */
+  folderName: string | null;
+  /** Save dialog or ZIP export is in progress in this window. */
+  exportingFolder: boolean;
+  onExportFolderZip: () => void;
+  /** Active folder ZIP job; null/undefined when idle. */
+  folderZipJob?: FolderZipJobState | null;
+  onCancelFolderZip?: () => void;
   onPrint: () => void;
   onRevealInExplorer: () => void;
   onCopyFilePath: () => void;
@@ -192,6 +205,11 @@ export function StatusBar({
   onCopyRichText,
   onExportHtml,
   onExportMarkdown,
+  folderName,
+  exportingFolder,
+  onExportFolderZip,
+  folderZipJob = null,
+  onCancelFolderZip,
   onPrint,
   onRevealInExplorer,
   onCopyFilePath,
@@ -308,6 +326,21 @@ export function StatusBar({
     ],
   );
 
+  const folderZipText = folderZipJob
+    ? folderZipJob.phase === "scanning"
+      ? FOLDER_ZIP_COPY.progress.scanning
+      : `${FOLDER_ZIP_COPY.progress.writing(folderZipJob.folderName)} ${FOLDER_ZIP_COPY.progress.counter(folderZipJob.processed, folderZipJob.total)}`
+    : "";
+  const folderZipPercent =
+    folderZipJob &&
+    folderZipJob.phase === "writing" &&
+    folderZipJob.total > 0
+      ? Math.min(
+          100,
+          Math.max(0, (folderZipJob.processed / folderZipJob.total) * 100),
+        )
+      : 0;
+
   return (
     <footer className="status-bar">
       <div className="status-group">
@@ -328,6 +361,49 @@ export function StatusBar({
       <div className="status-group">
         {session && (
           <span className="status-item tabular">{countLabel}</span>
+        )}
+        {folderZipJob && (
+          <div className="status-job" role="status" aria-live="polite">
+            <span className="status-job-spinner" aria-hidden="true" />
+            <span
+              className="status-job-track"
+              role="progressbar"
+              aria-label={FOLDER_ZIP_COPY.progress.ariaLabel}
+              aria-valuemin={folderZipJob.phase === "writing" ? 0 : undefined}
+              aria-valuemax={
+                folderZipJob.phase === "writing"
+                  ? folderZipJob.total
+                  : undefined
+              }
+              aria-valuenow={
+                folderZipJob.phase === "writing"
+                  ? folderZipJob.processed
+                  : undefined
+              }
+              aria-valuetext={
+                folderZipJob.phase === "scanning"
+                  ? FOLDER_ZIP_COPY.progress.scanning
+                  : undefined
+              }
+            >
+              <span className="status-job-text" title={folderZipText}>
+                {folderZipText}
+              </span>
+              <span className="status-job-bar" aria-hidden="true">
+                <span style={{ width: `${folderZipPercent}%` }} />
+              </span>
+            </span>
+            <button
+              type="button"
+              className="status-job-cancel"
+              disabled={folderZipJob.cancelRequested}
+              onClick={onCancelFolderZip}
+            >
+              {folderZipJob.cancelRequested
+                ? FOLDER_ZIP_COPY.progress.cancelling
+                : FOLDER_ZIP_COPY.progress.cancel}
+            </button>
+          </div>
         )}
         <button
           type="button"
@@ -459,6 +535,27 @@ export function StatusBar({
                       </button>
                     </>
                   )}
+                  <div className="status-menu-divider" />
+                </>
+              )}
+              {folderName !== null && (
+                <>
+                  <div className="status-menu-section">
+                    {FOLDER_ZIP_COPY.menuSection}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={exportingFolder}
+                    onClick={runAndClose(onExportFolderZip)}
+                  >
+                    <FileArchive size={13} />
+                    <span>{FOLDER_ZIP_COPY.menuLabel}</span>
+                    {exportingFolder && (
+                      <span className="status-menu-value">
+                        {FOLDER_ZIP_COPY.menuBusyValue}
+                      </span>
+                    )}
+                  </button>
                   <div className="status-menu-divider" />
                 </>
               )}

@@ -36,6 +36,9 @@ import type {
   FolderCommentGroup,
   FolderCommentsResult,
   FolderImportSummary,
+  FolderZipExportRequest,
+  FolderZipProgress,
+  FolderZipSummary,
   ImportAnalysis,
   ImportConflictPreview,
   ImportExecuteRequest,
@@ -227,6 +230,30 @@ const tauriClient: NotevaIpcClient = {
     const { listen } = await import("@tauri-apps/api/event");
     const unlisten = await listen<ImportProgress>(
       "app:import-progress",
+      (event) => listener(event.payload),
+    );
+    return unlisten;
+  },
+
+  pickFolderZipLocation(defaultName, sourceDir) {
+    return invoke<AuthorizedPath | null>("pick_folder_zip_location", {
+      defaultName,
+      sourceDir,
+    });
+  },
+
+  exportFolderZip(request: FolderZipExportRequest) {
+    return invoke<FolderZipSummary>("export_folder_zip", { request });
+  },
+
+  cancelExportZip(jobId) {
+    return invoke<boolean>("cancel_export_zip", { jobId });
+  },
+
+  async onExportProgress(listener) {
+    const { listen } = await import("@tauri-apps/api/event");
+    const unlisten = await listen<FolderZipProgress>(
+      "app:export-progress",
       (event) => listener(event.payload),
     );
     return unlisten;
@@ -2361,6 +2388,22 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       return () => {
         mockImportProgressListeners.delete(listener);
       };
+    },
+
+    async pickFolderZipLocation() {
+      throw new Error("仅在桌面版可用");
+    },
+
+    async exportFolderZip() {
+      throw new Error("仅在桌面版可用");
+    },
+
+    async cancelExportZip() {
+      return false;
+    },
+
+    async onExportProgress() {
+      return () => {};
     },
 
     async revealInFileManager() {

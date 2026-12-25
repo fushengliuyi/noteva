@@ -950,3 +950,27 @@ describe("browser mock import wizard", () => {
     expect(await ipc.cancelImport(jobId)).toBe(false);
   });
 });
+
+describe("browser mock folder ZIP export", () => {
+  it("rejects the picker and export as desktop-only", async () => {
+    await expect(
+      ipc.pickFolderZipLocation("日志.zip", "F:/Notes/日志"),
+    ).rejects.toThrow("仅在桌面版可用");
+    await expect(
+      ipc.exportFolderZip({
+        jobId: "zip-browser-mock",
+        sourceDir: "F:/Notes/日志",
+        targetPath: "F:/Notes/日志.zip",
+      }),
+    ).rejects.toThrow("仅在桌面版可用");
+  });
+
+  it("returns false for cancel and a no-op unsubscribe for progress", async () => {
+    expect(await ipc.cancelExportZip("zip-browser-mock")).toBe(false);
+    const unlisten = await ipc.onExportProgress(() => {
+      throw new Error("browser preview must not emit export progress");
+    });
+    expect(typeof unlisten).toBe("function");
+    expect(() => unlisten()).not.toThrow();
+  });
+});

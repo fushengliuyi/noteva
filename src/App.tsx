@@ -43,6 +43,7 @@ import { toOpenPathIntent } from "./core/linkOpenAction";
 import { isJumpRequestForTarget } from "./core/jumpRequest";
 import { docPathKey, joinFolderPath } from "./core/paths";
 import { baseNameOf } from "./core/fileKind";
+import { FOLDER_ZIP_COPY } from "./core/folderZipExport";
 import {
   DRAG_IMPORT_COPY,
   formatDragImportChip,
@@ -174,6 +175,10 @@ export function App() {
     dropRipple,
     dragImportJob,
     cancelDragImport,
+    folderZipJob,
+    exportingFolder,
+    handleExportFolderZip,
+    cancelFolderZipExport,
     expandDirRequest,
     jumpToLine,
     jumpToHeadingText,
@@ -1130,6 +1135,19 @@ export function App() {
       },
     },
     {
+      id: "palette.export-folder-zip",
+      title: FOLDER_ZIP_COPY.menuLabel,
+      keywords: ["export", "zip", "daochu", "wenjianjia", "yasuo", "folder zip", "压缩包"],
+      state: exportingFolder
+        ? FOLDER_ZIP_COPY.palette.exporting
+        : folder
+          ? undefined
+          : FOLDER_ZIP_COPY.palette.needFolder,
+      run: () => {
+        void handleExportFolderZip();
+      },
+    },
+    {
       id: "palette.print",
       title: "打印 / 另存为 PDF",
       keywords: ["print", "pdf", "dayin"],
@@ -1592,6 +1610,11 @@ export function App() {
               setExportMarkdownOpen(true);
             }
           }}
+          folderName={folder ? folder.name : null}
+          exportingFolder={exportingFolder}
+          onExportFolderZip={handleExportFolderZip}
+          folderZipJob={folderZipJob}
+          onCancelFolderZip={cancelFolderZipExport}
           onPrint={runPrint}
           onRevealInExplorer={() => void handleRevealInExplorer()}
           onCopyFilePath={() => void handleCopyFilePath()}

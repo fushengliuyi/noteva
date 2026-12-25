@@ -70,6 +70,14 @@ import {
   type ExternalDragState,
   type ExternalDropTarget,
 } from "../core/dragImport";
+import {
+  FOLDER_ZIP_COPY,
+  buildFolderZipToast,
+  defaultZipFileName,
+  folderZipErrorMessage,
+  resolveFolderZipProgress,
+  type FolderZipJobState,
+} from "../core/folderZipExport";
 import { isPathInsideFolder } from "../core/importWizard";
 import {
   isSameDocumentAnchorLink,
@@ -433,6 +441,10 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   } | null>(null);
   const [dragImportJob, setDragImportJob] =
     useState<DragImportJobState | null>(null);
+  const [folderZipJob, setFolderZipJob] = useState<FolderZipJobState | null>(
+    null,
+  );
+  const [folderZipBusy, setFolderZipBusy] = useState(false);
   const [expandDirRequest, setExpandDirRequest] = useState<{
     folderPath: string;
     relPath: string;
@@ -629,6 +641,8 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   focusModeRef.current = focusMode;
   const dragImportJobRef = useRef<DragImportJobState | null>(null);
   const dragImportBusyRef = useRef(false);
+  const folderZipJobRef = useRef<FolderZipJobState | null>(null);
+  const folderZipBusyRef = useRef(false);
   const dropRippleIdRef = useRef(0);
   const dropRippleTimerRef = useRef<number | null>(null);
   // Hot Exit: the session snapshot must not be written before the previous
@@ -1010,6 +1024,101 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       // Cancellation is best-effort; the job result still drives the UI.
     }
   }, [setDragJobState]);
+
+  const setFolderZipJobState = useCallback((next: FolderZipJobState | null) => {
+    folderZipJobRef.current = next;
+    setFolderZipJob(next);
+  }, []);
+
+  const cancelFolderZipExport = useCallback(() => {
+    const job = folderZipJobRef.current;
+    if (!job || job.cancelRequested) return;
+    setFolderZipJobState({ ...job, cancelRequested: true });
+    try {
+      void ipc.cancelExportZip(job.jobId).catch(() => {});
+    } catch {
+      // Cancellation is best-effort; the summary result still drives the UI.
+    }
+  }, [setFolderZipJobState]);
+
+  const handleExportFolderZip = useCallback(async () => {
+    if (!ipc.isDesktopRuntime) {
+      showToast(FOLDER_ZIP_COPY.desktopOnly, null, { type: "warning" });
+      return;
+    }
+    const folderNow = folderRef.current;
+    if (!folderNow) {
+      showToast(FOLDER_ZIP_COPY.needFolder, null, { type: "warning" });
+      return;
+    }
+    if (folderZipBusyRef.current) {
+      showToast(FOLDER_ZIP_COPY.busy, null, { type: "warning" });
+      return;
+    }
+    folderZipBusyRef.current = true;
+    setFolderZipBusy(true);
+    let unlisten: (() => void) | null = null;
+    try {
+      const picked = await ipc.pickFolderZipLocation(
+        defaultZipFileName(folderNow.name),
+        folderNow.path,
+      );
+      if (!picked) return;
+      const jobId = `zip-${crypto.randomUUID()}`;
+      const zipName = baseNameOf(picked.path);
+      unlisten = await ipc.onExportProgress((incoming) => {
+        if (incoming.jobId !== jobId) return;
+        const prev = folderZipJobRef.current;
+        if (!prev || prev.jobId !== jobId) return;
+        setFolderZipJobState(resolveFolderZipProgress(prev, incoming));
+      });
+      setFolderZipJobState({
+        jobId,
+        folderName: folderNow.name,
+        phase: "scanning",
+        processed: 0,
+        total: 0,
+        currentRelPath: null,
+        cancelRequested: false,
+      });
+      const summary = await ipc.exportFolderZip({
+        jobId,
+        sourceDir: folderNow.path,
+        targetPath: picked.path,
+      });
+      const toast = buildFolderZipToast(summary, folderNow.name, zipName);
+      const canReveal = !summary.cancelled && summary.abortedReason === null;
+      showToast(
+        toast.message,
+        canReveal
+          ? {
+              label: FOLDER_ZIP_COPY.revealAction,
+              onClick: () => {
+                void ipc.revealInFileManager(summary.targetPath).catch(() => {
+                  showToast(FOLDER_ZIP_COPY.revealFailed, null, {
+                    type: "warning",
+                  });
+                });
+              },
+            }
+          : null,
+        { type: toast.type, detail: toast.detail },
+      );
+    } catch (err) {
+      showToast(folderZipErrorMessage(err), null, { type: "error" });
+    } finally {
+      try {
+        unlisten?.();
+      } catch {
+        // Listener teardown must not mask the command result.
+      }
+      setFolderZipJobState(null);
+      folderZipBusyRef.current = false;
+      setFolderZipBusy(false);
+    }
+  }, [folderRef, showToast, setFolderZipJobState]);
+
+  const exportingFolder = folderZipJob !== null || folderZipBusy;
 
   const handleExternalImportDrop = useCallback(
     (target: ExternalDropTarget, paths: readonly string[]): void => {
@@ -3817,6 +3926,10 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     dragImportJob,
     cancelDragImport,
     handleExternalImportDrop,
+    folderZipJob,
+    exportingFolder,
+    handleExportFolderZip,
+    cancelFolderZipExport,
     expandDirRequest,
     jumpToLine,
     setJumpToLine,
