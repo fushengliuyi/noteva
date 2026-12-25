@@ -6,8 +6,10 @@ mod security;
 mod storage;
 mod window_state;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager, WindowEvent};
 
@@ -21,6 +23,8 @@ pub struct AppState {
     /// Files/folders passed on the command line ("Open with Noteva", Explorer double-click).
     /// The frontend takes these once after mounting.
     pub pending_open_paths: Mutex<Vec<String>>,
+    /// Cancel flags for in-flight import jobs, keyed by `jobId`.
+    pub import_jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 /// Runs in the running instance when another Noteva process starts
@@ -104,6 +108,7 @@ pub fn run() {
                 db: Mutex::new(db),
                 allowed: Mutex::new(allowed),
                 pending_open_paths: Mutex::new(pending),
+                import_jobs: Mutex::new(HashMap::new()),
             });
             // Sweep expired entries, orphan payloads, and stale `.staging/`
             // contents off the UI thread. Errors are logged, never fatal.
@@ -150,6 +155,8 @@ pub fn run() {
             commands::picker::pick_html_file,
             commands::picker::pick_open_folder,
             commands::picker::pick_restore_folder,
+            commands::picker::pick_import_source_folder,
+            commands::picker::pick_import_target_folder,
             commands::picker::pick_save_location,
             commands::picker::pick_export_html_location,
             commands::picker::pick_export_markdown_location,
@@ -199,6 +206,9 @@ pub fn run() {
             commands::comments::relocate_comment,
             commands::comments::list_folder_comments,
             commands::templates::create_template_document,
+            commands::import::analyze_import_source,
+            commands::import::execute_import,
+            commands::import::cancel_import,
             commands::trash::trash_entry,
             commands::trash::list_trash,
             commands::trash::restore_trash,

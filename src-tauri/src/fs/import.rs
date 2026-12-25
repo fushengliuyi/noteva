@@ -1,0 +1,3691 @@
+//! Import analysis and copy engine for the migration wizard.
+//!
+//! Pure filesystem logic (no Tauri dependency) shared by the command layer.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::allowed::path_key;
+use crate::error::AppError;
+use crate::fs::atomic::{CreateOutcome, LinkError, TempFileGuard};
+use crate::fs::ignore::IgnoreStack;
+use crate::fs::trash::metadata_is_link;
+use crate::security::display_root_path;
+
+pub const MAX_IMPORT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_IMPORT_DEPTH: usize = 16;
+pub const MAX_ANALYSIS_ITEMS: usize = 50_000;
+pub const MAX_FAILED_LIST: usize = 200;
+pub const MAX_CONFLICT_INDEX: u32 = 9_999;
+pub const COPY_CHUNK_BYTES: usize = 64 * 1024;
+pub const PROGRESS_THROTTLE_MS: u64 = 100;
+
+pub const IMPORT_ERR_SAME_DIR: &str = "来源文件夹与目标文件夹不能相同";
+pub const IMPORT_ERR_TARGET_INSIDE_SOURCE: &str = "目标文件夹不能位于来源文件夹之内";
+pub const IMPORT_ERR_SOURCE_INSIDE_TARGET: &str = "来源文件夹不能位于目标文件夹之内";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportKind {
+    Obsidian,
+    Logseq,
+    Markdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImportSkipReason {
+    AppConfig,
+    Hidden,
+    Ignored,
+    Symlink,
+    TooLarge,
+    TooDeep,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSkippedEntry {
+    pub rel_path: String,
+    pub reason: ImportSkipReason,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportConflictPreview {
+    pub existing_file_conflicts: usize,
+    pub existing_dir_merges: usize,
+    pub target_unsafe_count: usize,
+    pub too_long_path_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAnalysis {
+    pub source_dir: String,
+    pub kind: ImportKind,
+    pub markers: Vec<String>,
+    pub warnings: Vec<String>,
+    pub markdown_count: usize,
+    pub markdown_bytes: u64,
+    pub image_count: usize,
+    pub attachment_count: usize,
+    pub attachment_bytes: u64,
+    pub total_bytes: u64,
+    pub dir_count: usize,
+    pub has_importable: bool,
+    pub skipped: Vec<ImportSkippedEntry>,
+    pub skipped_total: usize,
+    pub skipped_truncated: bool,
+    pub scan_truncated: bool,
+    pub scan_limit: usize,
+    pub conflict: Option<ImportConflictPreview>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportExecuteRequest {
+    pub job_id: String,
+    pub source_dir: String,
+    pub target_dir: String,
+    pub skip_existing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ImportFailureCode {
+    IoError,
+    NameConflict,
+    SourceChanged,
+    TargetUnsafe,
+    PathTooLong,
+    InvalidName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFailure {
+    pub rel_path: String,
+    pub code: ImportFailureCode,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ImportAbortReason {
+    DiskFull,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSummary {
+    pub job_id: String,
+    pub source_dir: String,
+    pub target_dir: String,
+    pub kind: ImportKind,
+    pub cancelled: bool,
+    pub aborted_reason: Option<ImportAbortReason>,
+    pub imported_count: usize,
+    pub renamed_count: usize,
+    pub renamed_dir_count: usize,
+    pub created_dir_count: usize,
+    pub merged_dir_count: usize,
+    pub skipped_existing_count: usize,
+    pub skipped_count: usize,
+    pub skipped: Vec<ImportSkippedEntry>,
+    pub skipped_truncated: bool,
+    pub failed: Vec<ImportFailure>,
+    pub failed_count: usize,
+    pub failed_truncated: bool,
+    pub bytes_copied: u64,
+    pub not_processed_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportProgressPhase {
+    Scanning,
+    Copying,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgress {
+    pub job_id: String,
+    pub phase: ImportProgressPhase,
+    pub processed: usize,
+    pub total: usize,
+    pub current_rel_path: Option<String>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub renamed_count: usize,
+    pub failed_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportLimits {
+    pub max_file_bytes: u64,
+    pub max_depth: usize,
+    pub max_scan_items: Option<usize>,
+    pub max_list_entries: usize,
+    pub max_conflict_index: u32,
+    pub progress_interval: Duration,
+}
+
+impl ImportLimits {
+    pub fn production() -> Self {
+        Self {
+            max_file_bytes: MAX_IMPORT_FILE_BYTES,
+            max_depth: MAX_IMPORT_DEPTH,
+            max_scan_items: None,
+            max_list_entries: MAX_FAILED_LIST,
+            max_conflict_index: MAX_CONFLICT_INDEX,
+            progress_interval: Duration::from_millis(PROGRESS_THROTTLE_MS),
+        }
+    }
+
+    pub fn analysis() -> Self {
+        Self {
+            max_scan_items: Some(MAX_ANALYSIS_ITEMS),
+            ..Self::production()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanDir {
+    pub rel_path: String,
+    pub depth: usize,
+    pub safe: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanFile {
+    pub rel_path: String,
+    pub size: u64,
+    pub safe: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportPlan {
+    pub kind: ImportKind,
+    pub dirs: Vec<PlanDir>,
+    pub files: Vec<PlanFile>,
+    pub skipped: Vec<ImportSkippedEntry>,
+    pub skipped_total: usize,
+    pub skipped_truncated: bool,
+    pub scan_truncated: bool,
+    pub cancelled: bool,
+    pub items_visited: usize,
+}
+
+const RESERVED_WINDOWS_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+pub fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    RESERVED_WINDOWS_NAMES.iter().any(|reserved| *reserved == upper)
+}
+
+fn segment_has_illegal_char(segment: &str) -> bool {
+    segment
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+}
+
+/// Validate a relative source path for use as a Windows/POSIX target name.
+///
+/// The path is judged only; it is never silently rewritten.
+pub fn validate_rel_segments(rel_path: &str) -> bool {
+    if rel_path.is_empty() {
+        return false;
+    }
+    if rel_path.starts_with('/') || rel_path.starts_with('\\') {
+        return false;
+    }
+    // Any backslash is an illegal path character (also rejects UNC / drive forms).
+    if rel_path.contains('\\') {
+        return false;
+    }
+    if rel_path.ends_with('/') {
+        return false;
+    }
+    for segment in rel_path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+        if segment.ends_with('.') || segment.ends_with(' ') {
+            return false;
+        }
+        if segment_has_illegal_char(segment) {
+            return false;
+        }
+        if is_reserved_windows_name(segment) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_disk_full_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(28) | Some(112) | Some(122))
+}
+
+pub fn classify_io_error(err: &io::Error) -> ImportFailureCode {
+    match err.raw_os_error() {
+        Some(123) => ImportFailureCode::InvalidName,
+        Some(206) => ImportFailureCode::PathTooLong,
+        _ => ImportFailureCode::IoError,
+    }
+}
+
+pub fn classify_write_error(err: &io::Error, file_name: &str) -> ImportFailureCode {
+    if is_reserved_windows_name(file_name) {
+        return ImportFailureCode::InvalidName;
+    }
+    classify_io_error(err)
+}
+
+pub fn failure_message(code: ImportFailureCode, detail: Option<&str>) -> String {
+    match code {
+        ImportFailureCode::IoError => match detail {
+            Some(detail) if !detail.is_empty() => format!("读写失败：{detail}"),
+            _ => "读写失败".to_string(),
+        },
+        ImportFailureCode::NameConflict => "目标位置同名项目过多，无法自动重命名".to_string(),
+        ImportFailureCode::SourceChanged => "来源文件已变化或不存在".to_string(),
+        ImportFailureCode::TargetUnsafe => "目标目录不安全或不可创建".to_string(),
+        ImportFailureCode::PathTooLong => "目标路径过长".to_string(),
+        ImportFailureCode::InvalidName => "文件名不合法".to_string(),
+    }
+}
+
+/// Windows final target path length (UTF-16 code units of the display path) > 259.
+pub fn path_too_long(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let display = display_root_path(path);
+        let len = std::ffi::OsStr::new(&display)
+            .encode_wide()
+            .count();
+        len > 259
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub fn split_file_name(name: &str) -> (&str, Option<&str>) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    }
+}
+
+pub fn candidate_name(display_name: &str, kind: &str, index: u32) -> String {
+    let (stem, ext) = if kind == "file" {
+        split_file_name(display_name)
+    } else {
+        (display_name, None)
+    };
+    match ext {
+        Some(ext) => format!("{stem} ({index}).{ext}"),
+        None => format!("{stem} ({index})"),
+    }
+}
+
+pub fn next_free_name(
+    existing_lower: &HashSet<String>,
+    display_name: &str,
+    kind: &str,
+    max_index: u32,
+) -> Result<String, AppError> {
+    if !existing_lower.contains(&display_name.to_lowercase()) {
+        return Ok(display_name.to_string());
+    }
+    for index in 2..=max_index {
+        let candidate = candidate_name(display_name, kind, index);
+        if !existing_lower.contains(&candidate.to_lowercase()) {
+            return Ok(candidate);
+        }
+    }
+    Err(AppError::NameConflict)
+}
+
+fn is_key_under(key: &str, base_key: &str) -> bool {
+    if key == base_key {
+        return true;
+    }
+    if base_key.ends_with('/') {
+        key.starts_with(base_key)
+    } else {
+        key.starts_with(&format!("{base_key}/"))
+    }
+}
+
+pub fn relation_error(source: &Path, target: &Path) -> Option<&'static str> {
+    let source_key = path_key(source);
+    let target_key = path_key(target);
+    if source_key == target_key {
+        Some(IMPORT_ERR_SAME_DIR)
+    } else if is_key_under(&target_key, &source_key) {
+        Some(IMPORT_ERR_TARGET_INSIDE_SOURCE)
+    } else if is_key_under(&source_key, &target_key) {
+        Some(IMPORT_ERR_SOURCE_INSIDE_TARGET)
+    } else {
+        None
+    }
+}
+
+fn link_metadata_is_directory(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        meta.file_type().is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Detect the source library kind from direct children of the root only.
+pub fn detect_kind(root: &Path) -> (ImportKind, Vec<String>, Vec<String>) {
+    let mut has_obsidian = false;
+    let mut has_logseq_dir = false;
+    let mut has_pages = false;
+    let mut has_journals = false;
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let name_lower = name.to_ascii_lowercase();
+            let is_marker_name = name_lower == ".obsidian"
+                || name_lower == "logseq"
+                || name_lower == "pages"
+                || name_lower == "journals";
+            if !is_marker_name {
+                continue;
+            }
+            let is_dir = fs::metadata(entry.path())
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            if name_lower == ".obsidian" {
+                has_obsidian = true;
+            } else if name_lower == "logseq" {
+                has_logseq_dir = true;
+            } else if name_lower == "pages" {
+                has_pages = true;
+            } else if name_lower == "journals" {
+                has_journals = true;
+            }
+        }
+    }
+
+    if has_obsidian {
+        let mut warnings = Vec::new();
+        if has_logseq_dir || (has_pages && has_journals) {
+            warnings.push(
+                "同时检测到 .obsidian/ 与 Logseq 标记，按 Obsidian 库处理；Logseq 目录将作为普通文件夹导入"
+                    .to_string(),
+            );
+        }
+        return (ImportKind::Obsidian, vec![".obsidian/".to_string()], warnings);
+    }
+
+    let has_logseq_markers = has_logseq_dir || (has_pages && has_journals);
+    if has_logseq_markers {
+        let mut warnings = Vec::new();
+        let markers = if has_logseq_dir {
+            if has_pages && has_journals {
+                warnings.push(
+                    "同时检测到 logseq/ 与 pages/、journals/ 标记；按 Logseq 图谱处理，pages/、journals/ 作为普通文件夹导入"
+                        .to_string(),
+                );
+            }
+            vec!["logseq/".to_string()]
+        } else {
+            vec!["pages/".to_string(), "journals/".to_string()]
+        };
+        return (ImportKind::Logseq, markers, warnings);
+    }
+
+    (ImportKind::Markdown, Vec::new(), Vec::new())
+}
+
+pub fn validate_source_target(
+    source: &Path,
+    target: Option<&Path>,
+) -> Result<(PathBuf, Option<PathBuf>), AppError> {
+    let source_meta = fs::metadata(source).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            AppError::Import(format!(
+                "来源文件夹不存在或已被移除：{}",
+                display_root_path(source)
+            ))
+        } else {
+            AppError::Import(format!("无法读取来源文件夹：{err}"))
+        }
+    })?;
+    if !source_meta.is_dir() {
+        return Err(AppError::Import(format!(
+            "来源路径不是文件夹：{}",
+            display_root_path(source)
+        )));
+    }
+    let source_canon =
+        fs::canonicalize(source).map_err(|err| AppError::Import(format!("无法读取来源文件夹：{err}")))?;
+    fs::read_dir(&source_canon)
+        .map_err(|err| AppError::Import(format!("无法读取来源文件夹：{err}")))?;
+
+    let target_canon = match target {
+        Some(target) => {
+            let target_meta = fs::metadata(target).map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    AppError::Import(format!(
+                        "目标文件夹不存在或不是文件夹：{}",
+                        display_root_path(target)
+                    ))
+                } else {
+                    AppError::Import(format!("无法读取目标文件夹：{err}"))
+                }
+            })?;
+            if !target_meta.is_dir() {
+                return Err(AppError::Import(format!(
+                    "目标文件夹不存在或不是文件夹：{}",
+                    display_root_path(target)
+                )));
+            }
+            let canon = fs::canonicalize(target).map_err(|err| {
+                AppError::Import(format!("无法读取目标文件夹：{err}"))
+            })?;
+            if let Some(message) = relation_error(&source_canon, &canon) {
+                return Err(AppError::Import(message.to_string()));
+            }
+            Some(canon)
+        }
+        None => None,
+    };
+
+    Ok((source_canon, target_canon))
+}
+
+#[derive(Debug, Clone)]
+struct BoundedSortedSkipped {
+    entries: Vec<ImportSkippedEntry>,
+    total: usize,
+    limit: usize,
+}
+
+impl BoundedSortedSkipped {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            total: 0,
+            limit,
+        }
+    }
+
+    fn push(&mut self, rel_path: String, reason: ImportSkipReason, is_dir: bool) {
+        self.total += 1;
+        if self.limit == 0 {
+            return;
+        }
+        let entry = ImportSkippedEntry {
+            rel_path,
+            reason,
+            is_dir,
+        };
+        let position = self
+            .entries
+            .partition_point(|existing| existing.rel_path <= entry.rel_path);
+        self.entries.insert(position, entry);
+        if self.entries.len() > self.limit {
+            self.entries.pop();
+        }
+    }
+
+    fn truncated(&self) -> bool {
+        self.total > self.entries.len()
+    }
+}
+
+struct ScanState<'a> {
+    kind: ImportKind,
+    limits: &'a ImportLimits,
+    cancel: Option<&'a dyn Fn() -> bool>,
+    on_visit: &'a mut dyn FnMut(usize, Option<&str>),
+    dirs: Vec<PlanDir>,
+    files: Vec<PlanFile>,
+    skipped: BoundedSortedSkipped,
+    visited: usize,
+    scan_truncated: bool,
+    cancelled: bool,
+}
+
+fn is_cancelled(state: &mut ScanState<'_>) -> bool {
+    if state.cancelled {
+        return true;
+    }
+    if let Some(cancel) = state.cancel {
+        if cancel() {
+            state.cancelled = true;
+            return true;
+        }
+    }
+    false
+}
+
+fn join_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn parent_rel_of(rel_path: &str) -> &str {
+    match rel_path.rsplit_once('/') {
+        Some((parent, _)) => parent,
+        None => "",
+    }
+}
+
+fn scan_dir(
+    state: &mut ScanState<'_>,
+    stack: &IgnoreStack,
+    dir_rel: &str,
+    dir_depth: usize,
+    entries: fs::ReadDir,
+) -> Result<(), AppError> {
+    let mut items: Vec<fs::DirEntry> = Vec::new();
+    for item in entries {
+        if is_cancelled(state) {
+            return Ok(());
+        }
+        match item {
+            Ok(entry) => items.push(entry),
+            Err(_) => {
+                state.skipped.push(
+                    join_rel(dir_rel, "<unreadable-entry>"),
+                    ImportSkipReason::Unreadable,
+                    false,
+                );
+            }
+        }
+    }
+    items.sort_by(|left, right| {
+        let left_is_dir = left.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        let right_is_dir = right.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        right_is_dir
+            .cmp(&left_is_dir)
+            .then_with(|| {
+                left.file_name()
+                    .as_encoded_bytes()
+                    .cmp(right.file_name().as_encoded_bytes())
+            })
+    });
+
+    for entry in items {
+        if state.scan_truncated || is_cancelled(state) {
+            break;
+        }
+        let raw_name = entry.file_name();
+        let Some(name) = raw_name.to_str().map(str::to_owned) else {
+            state.skipped.push(
+                join_rel(dir_rel, &raw_name.to_string_lossy()),
+                ImportSkipReason::Unreadable,
+                false,
+            );
+            continue;
+        };
+        let rel_path = join_rel(dir_rel, &name);
+        state.visited += 1;
+        let visited = state.visited;
+        (state.on_visit)(visited, Some(&rel_path));
+        if let Some(limit) = state.limits.max_scan_items {
+            if visited >= limit {
+                state.scan_truncated = true;
+            }
+        }
+
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                if name.starts_with('.') {
+                    state.skipped.push(rel_path, ImportSkipReason::Hidden, false);
+                } else {
+                    state.skipped
+                        .push(rel_path, ImportSkipReason::Unreadable, false);
+                }
+                continue;
+            }
+        };
+        let is_link = metadata_is_link(&meta);
+        let is_real_dir = meta.file_type().is_dir() && !is_link;
+        let link_is_dir = is_link && (meta.file_type().is_dir() || link_metadata_is_directory(&meta));
+
+        // 1. app-config
+        if is_real_dir {
+            let app_config = match state.kind {
+                ImportKind::Obsidian => {
+                    name.eq_ignore_ascii_case(".obsidian")
+                        || (dir_depth == 0 && name.eq_ignore_ascii_case(".trash"))
+                }
+                ImportKind::Logseq => {
+                    dir_depth == 0
+                        && (name.eq_ignore_ascii_case("logseq")
+                            || name.eq_ignore_ascii_case("mirror"))
+                }
+                ImportKind::Markdown => false,
+            };
+            if app_config {
+                state
+                    .skipped
+                    .push(rel_path, ImportSkipReason::AppConfig, true);
+                continue;
+            }
+        }
+
+        // 2. hidden
+        if name.starts_with('.') {
+            state
+                .skipped
+                .push(rel_path, ImportSkipReason::Hidden, is_real_dir);
+            continue;
+        }
+
+        // 3. symlink
+        if is_link {
+            state
+                .skipped
+                .push(rel_path, ImportSkipReason::Symlink, link_is_dir);
+            continue;
+        }
+
+        // 4. ignored
+        if is_real_dir {
+            if stack.should_skip_dir(&path, &name) {
+                state
+                    .skipped
+                    .push(rel_path, ImportSkipReason::Ignored, true);
+                continue;
+            }
+        } else if stack.should_skip_file(&path, &name) {
+            state
+                .skipped
+                .push(rel_path, ImportSkipReason::Ignored, false);
+            continue;
+        }
+
+        if is_real_dir {
+            // 5. too-deep
+            let entry_depth = dir_depth + 1;
+            if entry_depth > state.limits.max_depth {
+                state
+                    .skipped
+                    .push(rel_path, ImportSkipReason::TooDeep, true);
+                continue;
+            }
+            let child_entries = match fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    state
+                        .skipped
+                        .push(rel_path, ImportSkipReason::Unreadable, true);
+                    continue;
+                }
+            };
+            let safe = validate_rel_segments(&rel_path);
+            state.dirs.push(PlanDir {
+                rel_path: rel_path.clone(),
+                depth: entry_depth,
+                safe,
+            });
+            if state.scan_truncated || state.cancelled {
+                continue;
+            }
+            let child_stack = stack.enter_dir(&path);
+            scan_dir(state, &child_stack, &rel_path, entry_depth, child_entries)?;
+        } else {
+            if !meta.file_type().is_file() {
+                state
+                    .skipped
+                    .push(rel_path, ImportSkipReason::Unreadable, false);
+                continue;
+            }
+            // 6. too-large
+            let size = meta.len();
+            if size > state.limits.max_file_bytes {
+                state
+                    .skipped
+                    .push(rel_path, ImportSkipReason::TooLarge, false);
+                continue;
+            }
+            let safe = validate_rel_segments(&rel_path);
+            state.files.push(PlanFile {
+                rel_path,
+                size,
+                safe,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn scan_import_plan(
+    root: &Path,
+    kind: ImportKind,
+    limits: &ImportLimits,
+    cancel: Option<&dyn Fn() -> bool>,
+    on_visit: &mut dyn FnMut(usize, Option<&str>),
+) -> Result<ImportPlan, AppError> {
+    let root_canon =
+        fs::canonicalize(root).map_err(|err| AppError::Import(format!("无法读取来源文件夹：{err}")))?;
+    let entries = fs::read_dir(&root_canon)
+        .map_err(|err| AppError::Import(format!("无法读取来源文件夹：{err}")))?;
+    let mut state = ScanState {
+        kind,
+        limits,
+        cancel,
+        on_visit,
+        dirs: Vec::new(),
+        files: Vec::new(),
+        skipped: BoundedSortedSkipped::new(limits.max_list_entries),
+        visited: 0,
+        scan_truncated: false,
+        cancelled: false,
+    };
+    let stack = IgnoreStack::for_root(&root_canon);
+    scan_dir(&mut state, &stack, "", 0, entries)?;
+    let skipped_truncated = state.skipped.truncated();
+    Ok(ImportPlan {
+        kind,
+        dirs: state.dirs,
+        files: state.files,
+        skipped_total: state.skipped.total,
+        skipped: state.skipped.entries,
+        skipped_truncated,
+        scan_truncated: state.scan_truncated,
+        cancelled: state.cancelled,
+        items_visited: state.visited,
+    })
+}
+
+fn file_extension_lower(rel_path: &str) -> Option<String> {
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let (_, ext) = split_file_name(name);
+    ext.map(str::to_ascii_lowercase)
+}
+
+fn is_markdown_extension(ext: &str) -> bool {
+    matches!(ext, "md" | "markdown")
+}
+
+fn is_image_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif" | "ico" | "tif"
+            | "tiff" | "heic" | "heif"
+    )
+}
+
+pub fn compute_conflict_preview(plan: &ImportPlan, target: &Path) -> ImportConflictPreview {
+    let mut preview = ImportConflictPreview {
+        existing_file_conflicts: 0,
+        existing_dir_merges: 0,
+        target_unsafe_count: 0,
+        too_long_path_count: 0,
+    };
+
+    for file in &plan.files {
+        if !file.safe {
+            continue;
+        }
+        let target_path = target.join(&file.rel_path);
+        if fs::symlink_metadata(&target_path).is_ok() {
+            preview.existing_file_conflicts += 1;
+        }
+        if path_too_long(&target_path) {
+            preview.too_long_path_count += 1;
+        }
+    }
+
+    for dir in &plan.dirs {
+        if !dir.safe {
+            continue;
+        }
+        let segments: Vec<&str> = dir.rel_path.split('/').collect();
+        let mut current = target.to_path_buf();
+        let mut merge = false;
+        let mut unsafe_found = false;
+        for (index, segment) in segments.iter().enumerate() {
+            current.push(segment);
+            let is_last = index + 1 == segments.len();
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_dir() && !metadata_is_link(&meta) {
+                        if is_last {
+                            merge = true;
+                        }
+                    } else {
+                        unsafe_found = true;
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(_) => {
+                    unsafe_found = true;
+                    break;
+                }
+            }
+        }
+        if merge {
+            preview.existing_dir_merges += 1;
+        } else if unsafe_found {
+            preview.target_unsafe_count += 1;
+        }
+    }
+    preview
+}
+
+/// Analyze a source folder (read-only). `target` is optional.
+pub fn analyze_import_scan(
+    source: &Path,
+    target: Option<&Path>,
+    limits: &ImportLimits,
+) -> Result<ImportAnalysis, AppError> {
+    let (source_canon, target_canon) = validate_source_target(source, target)?;
+    let mut effective_limits = limits.clone();
+    if effective_limits.max_scan_items.is_none() {
+        effective_limits.max_scan_items = Some(MAX_ANALYSIS_ITEMS);
+    }
+    let (kind, markers, warnings) = detect_kind(&source_canon);
+    let mut on_visit = |_: usize, _: Option<&str>| {};
+    let plan = scan_import_plan(
+        &source_canon,
+        kind,
+        &effective_limits,
+        None,
+        &mut on_visit,
+    )?;
+
+    let mut markdown_count = 0usize;
+    let mut markdown_bytes = 0u64;
+    let mut image_count = 0usize;
+    let mut attachment_count = 0usize;
+    let mut attachment_bytes = 0u64;
+    let mut total_bytes = 0u64;
+    for file in &plan.files {
+        total_bytes = total_bytes.saturating_add(file.size);
+        match file_extension_lower(&file.rel_path) {
+            Some(ext) if is_markdown_extension(&ext) => {
+                markdown_count += 1;
+                markdown_bytes = markdown_bytes.saturating_add(file.size);
+            }
+            Some(ext) if is_image_extension(&ext) => {
+                image_count += 1;
+                attachment_count += 1;
+                attachment_bytes = attachment_bytes.saturating_add(file.size);
+            }
+            _ => {
+                attachment_count += 1;
+                attachment_bytes = attachment_bytes.saturating_add(file.size);
+            }
+        }
+    }
+    let has_importable = markdown_count + attachment_count > 0;
+    let conflict = target_canon
+        .as_ref()
+        .map(|target| compute_conflict_preview(&plan, target));
+    let scan_limit = effective_limits
+        .max_scan_items
+        .unwrap_or(MAX_ANALYSIS_ITEMS);
+
+    Ok(ImportAnalysis {
+        source_dir: display_root_path(&source_canon),
+        kind,
+        markers,
+        warnings,
+        markdown_count,
+        markdown_bytes,
+        image_count,
+        attachment_count,
+        attachment_bytes,
+        total_bytes,
+        dir_count: plan.dirs.len(),
+        has_importable,
+        skipped: plan.skipped,
+        skipped_total: plan.skipped_total,
+        skipped_truncated: plan.skipped_truncated,
+        scan_truncated: plan.scan_truncated,
+        scan_limit,
+        conflict,
+    })
+}
+
+/// Per-target-directory lowercase-name cache for conflict-free naming.
+pub struct ImportNamer {
+    dirs: HashMap<PathBuf, HashSet<String>>,
+    max_index: u32,
+    read_dir_calls: usize,
+}
+
+impl ImportNamer {
+    pub fn new(max_index: u32) -> Self {
+        Self {
+            dirs: HashMap::new(),
+            max_index,
+            read_dir_calls: 0,
+        }
+    }
+
+    fn ensure_loaded(&mut self, parent: &Path) -> io::Result<()> {
+        if self.dirs.contains_key(parent) {
+            return Ok(());
+        }
+        let mut names = HashSet::new();
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            names.insert(entry.file_name().to_string_lossy().to_lowercase());
+        }
+        self.read_dir_calls += 1;
+        self.dirs.insert(parent.to_path_buf(), names);
+        Ok(())
+    }
+
+    pub fn insert_known(&mut self, parent: &Path, name: &str) {
+        self.dirs
+            .entry(parent.to_path_buf())
+            .or_default()
+            .insert(name.to_lowercase());
+    }
+
+    pub fn next_name(&mut self, parent: &Path, display_name: &str, kind: &str) -> Result<String, AppError> {
+        self.ensure_loaded(parent).map_err(AppError::Io)?;
+        let names = self.dirs.get(parent).cloned().unwrap_or_default();
+        next_free_name(&names, display_name, kind, self.max_index)
+    }
+
+    #[cfg(test)]
+    pub fn read_dir_calls(&self) -> usize {
+        self.read_dir_calls
+    }
+}
+
+pub fn target_precheck_error(err: io::Error) -> AppError {
+    if is_disk_full_error(&err) {
+        return AppError::Import(format!("目标磁盘空间不足：{err}"));
+    }
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return AppError::Import(format!("目标文件夹不可写或无权限：{err}"));
+    }
+    AppError::Import(format!("目标文件夹不可写：{err}"))
+}
+
+/// Verify the target folder is writable before scanning/copying (AC-26).
+pub fn precheck_target_writable(target: &Path) -> Result<(), AppError> {
+    loop {
+        let probe = target.join(format!(".noteva-tmp-{}", Uuid::new_v4()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = fs::remove_file(&probe);
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(target_precheck_error(err)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProgressThrottle {
+    interval: Duration,
+    last_emit: Option<Instant>,
+}
+
+impl ProgressThrottle {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_emit: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_emit = None;
+    }
+
+    pub fn force(&mut self, now: Instant) {
+        self.last_emit = Some(now);
+    }
+
+    pub fn should_emit(&mut self, now: Instant) -> bool {
+        let due = match self.last_emit {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= self.interval,
+        };
+        if due {
+            self.last_emit = Some(now);
+        }
+        due
+    }
+}
+
+struct ProgressTracker<'a> {
+    job_id: String,
+    throttle: ProgressThrottle,
+    phase: ImportProgressPhase,
+    total: usize,
+    bytes_total: u64,
+    callback: &'a mut dyn FnMut(ImportProgress),
+}
+
+impl<'a> ProgressTracker<'a> {
+    fn new(job_id: &str, interval: Duration, callback: &'a mut dyn FnMut(ImportProgress)) -> Self {
+        Self {
+            job_id: job_id.to_string(),
+            throttle: ProgressThrottle::new(interval),
+            phase: ImportProgressPhase::Scanning,
+            total: 0,
+            bytes_total: 0,
+            callback,
+        }
+    }
+
+    fn start_phase(
+        &mut self,
+        phase: ImportProgressPhase,
+        total: usize,
+        bytes_total: u64,
+        processed: usize,
+        renamed_count: usize,
+        failed_count: usize,
+    ) {
+        self.phase = phase;
+        self.total = total;
+        self.bytes_total = bytes_total;
+        self.throttle.reset();
+        self.emit(
+            Instant::now(),
+            true,
+            None,
+            0,
+            processed,
+            renamed_count,
+            failed_count,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &mut self,
+        now: Instant,
+        force: bool,
+        current_rel_path: Option<&str>,
+        bytes_done: u64,
+        processed: usize,
+        renamed_count: usize,
+        failed_count: usize,
+    ) {
+        if force {
+            self.throttle.force(now);
+        } else if !self.throttle.should_emit(now) {
+            return;
+        }
+        let payload = ImportProgress {
+            job_id: self.job_id.clone(),
+            phase: self.phase,
+            processed,
+            total: self.total,
+            current_rel_path: current_rel_path.map(str::to_string),
+            bytes_done,
+            bytes_total: self.bytes_total,
+            renamed_count,
+            failed_count,
+        };
+        (self.callback)(payload);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyPhase {
+    Temp,
+    Fallback,
+}
+
+pub(crate) trait ImportOps {
+    fn link(&self, temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError>;
+
+    fn write_chunk(&self, file: &mut File, chunk: &[u8], _phase: CopyPhase) -> io::Result<()> {
+        file.write_all(chunk)
+    }
+
+    fn sync_all(&self, file: &mut File, _phase: CopyPhase) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    /// Test seam invoked after target parent resolution and before safety checks.
+    fn before_file(&self, _rel: &str, _source: &Path, _target_parent: &Path) {}
+}
+
+struct LinkOps<'a> {
+    link: &'a dyn Fn(&Path, &Path) -> Result<CreateOutcome, LinkError>,
+}
+
+impl ImportOps for LinkOps<'_> {
+    fn link(&self, temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+        (self.link)(temp, target)
+    }
+}
+
+struct FailureCollector {
+    entries: Vec<ImportFailure>,
+    count: usize,
+    limit: usize,
+}
+
+impl FailureCollector {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            count: 0,
+            limit,
+        }
+    }
+
+    fn push(&mut self, rel_path: String, code: ImportFailureCode, message: String) {
+        self.count += 1;
+        if self.entries.len() < self.limit {
+            self.entries.push(ImportFailure {
+                rel_path,
+                code,
+                message,
+            });
+        }
+    }
+
+    fn truncated(&self) -> bool {
+        self.count > self.entries.len()
+    }
+}
+
+struct FallbackOutcome {
+    chosen: String,
+    bytes: u64,
+}
+
+enum FallbackResult {
+    Success(FallbackOutcome),
+    Failed { code: ImportFailureCode, detail: Option<String> },
+    Cancelled,
+    DiskFull,
+}
+
+struct ExecCtx<'a> {
+    plan: ImportPlan,
+    source: &'a Path,
+    target: &'a Path,
+    source_key: String,
+    target_key: String,
+    job_id: &'a str,
+    skip_existing: bool,
+    cancel: &'a AtomicBool,
+    ops: &'a dyn ImportOps,
+    tracker: ProgressTracker<'a>,
+    namer: ImportNamer,
+    dir_targets: HashMap<String, PathBuf>,
+    prefailed: HashSet<String>,
+    failed: FailureCollector,
+    processed: usize,
+    imported: usize,
+    renamed: usize,
+    renamed_dir: usize,
+    created_dir: usize,
+    merged_dir: usize,
+    skipped_existing: usize,
+    bytes_copied: u64,
+    cancelled: bool,
+    aborted_reason: Option<ImportAbortReason>,
+    stop: bool,
+    buffer: Vec<u8>,
+}
+
+impl<'a> ExecCtx<'a> {
+    fn halted(&self) -> bool {
+        self.cancelled || self.aborted_reason.is_some() || self.stop
+    }
+
+    fn request_cancel(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn parent_within_root(&self, parent: &Path, root_key: &str) -> bool {
+        match fs::canonicalize(parent) {
+            Ok(canon) => is_key_under(&path_key(&canon), root_key),
+            Err(_) => false,
+        }
+    }
+
+    fn emit_maybe(&mut self, current_rel: Option<&str>) {
+        let processed = self.processed;
+        let renamed = self.renamed;
+        let failed = self.failed.count;
+        let bytes = self.bytes_copied;
+        self.tracker.emit(
+            Instant::now(),
+            false,
+            current_rel,
+            bytes,
+            processed,
+            renamed,
+            failed,
+        );
+    }
+
+    fn emit_chunk(&mut self, rel: &str, in_progress_bytes: u64) {
+        let processed = self.processed;
+        let renamed = self.renamed;
+        let failed = self.failed.count;
+        let bytes_done = self.bytes_copied.saturating_add(in_progress_bytes);
+        self.tracker.emit(
+            Instant::now(),
+            false,
+            Some(rel),
+            bytes_done,
+            processed,
+            renamed,
+            failed,
+        );
+    }
+
+    fn record_failure(&mut self, rel: &str, code: ImportFailureCode, message: String) {
+        self.failed.push(rel.to_string(), code, message);
+    }
+
+    fn finish_file(&mut self, rel: &str) {
+        self.processed += 1;
+        self.emit_maybe(Some(rel));
+    }
+
+    fn record_success(&mut self, rel: &str, original_name: &str, chosen: &str, bytes: u64) {
+        self.imported += 1;
+        if chosen != original_name {
+            self.renamed += 1;
+        }
+        self.bytes_copied = self.bytes_copied.saturating_add(bytes);
+        self.finish_file(rel);
+    }
+
+    fn prefail_subtree(
+        &mut self,
+        dir_rel: &str,
+        code: ImportFailureCode,
+        detail: Option<&str>,
+        current_rel: &str,
+    ) {
+        let prefix = format!("{dir_rel}/");
+        let to_fail: Vec<String> = self
+            .plan
+            .files
+            .iter()
+            .filter(|file| {
+                file.rel_path.starts_with(&prefix) && !self.prefailed.contains(&file.rel_path)
+            })
+            .map(|file| file.rel_path.clone())
+            .collect();
+        let message = failure_message(code, detail);
+        for rel in to_fail {
+            self.prefailed.insert(rel.clone());
+            self.failed.push(rel, code, message.clone());
+            self.processed += 1;
+        }
+        self.emit_maybe(Some(current_rel));
+    }
+
+    fn process_dirs(&mut self) {
+        for index in 0..self.plan.dirs.len() {
+            if self.halted() {
+                break;
+            }
+            if self.request_cancel() {
+                self.cancelled = true;
+                break;
+            }
+            let dir = self.plan.dirs[index].clone();
+            if !dir.safe {
+                continue;
+            }
+            let parent_rel = parent_rel_of(&dir.rel_path).to_string();
+            let Some(actual_parent) = self.dir_targets.get(&parent_rel).cloned() else {
+                continue;
+            };
+            if !self.parent_within_root(&actual_parent, &self.target_key) {
+                self.prefail_subtree(
+                    &dir.rel_path,
+                    ImportFailureCode::TargetUnsafe,
+                    None,
+                    &dir.rel_path,
+                );
+                continue;
+            }
+            if self.namer.ensure_loaded(&actual_parent).is_err() {
+                self.prefail_subtree(
+                    &dir.rel_path,
+                    ImportFailureCode::IoError,
+                    Some("无法读取目标文件夹"),
+                    &dir.rel_path,
+                );
+                continue;
+            }
+            let dir_name = dir
+                .rel_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(dir.rel_path.as_str())
+                .to_string();
+            let target_path = actual_parent.join(&dir_name);
+            match fs::create_dir(&target_path) {
+                Ok(()) => {
+                    self.created_dir += 1;
+                    self.namer.insert_known(&actual_parent, &dir_name);
+                    self.dir_targets
+                        .insert(dir.rel_path.clone(), target_path);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let existing_is_real_dir = fs::symlink_metadata(&target_path)
+                        .map(|meta| meta.file_type().is_dir() && !metadata_is_link(&meta))
+                        .unwrap_or(false);
+                    if existing_is_real_dir {
+                        self.merged_dir += 1;
+                        self.dir_targets
+                            .insert(dir.rel_path.clone(), target_path);
+                        continue;
+                    }
+                    self.namer.insert_known(&actual_parent, &dir_name);
+                    let mut chosen = match self.namer.next_name(&actual_parent, &dir_name, "dir") {
+                        Ok(name) => name,
+                        Err(_) => {
+                            self.prefail_subtree(
+                                &dir.rel_path,
+                                ImportFailureCode::NameConflict,
+                                None,
+                                &dir.rel_path,
+                            );
+                            continue;
+                        }
+                    };
+                    loop {
+                        let candidate_path = actual_parent.join(&chosen);
+                        if path_too_long(&candidate_path) {
+                            self.prefail_subtree(
+                                &dir.rel_path,
+                                ImportFailureCode::PathTooLong,
+                                None,
+                                &dir.rel_path,
+                            );
+                            break;
+                        }
+                        match fs::create_dir(&candidate_path) {
+                            Ok(()) => {
+                                self.created_dir += 1;
+                                self.renamed_dir += 1;
+                                self.namer.insert_known(&actual_parent, &chosen);
+                                self.dir_targets
+                                    .insert(dir.rel_path.clone(), candidate_path);
+                                break;
+                            }
+                            Err(rename_err) if rename_err.kind() == io::ErrorKind::AlreadyExists => {
+                                self.namer.insert_known(&actual_parent, &chosen);
+                                match self.namer.next_name(&actual_parent, &dir_name, "dir") {
+                                    Ok(next) => chosen = next,
+                                    Err(_) => {
+                                        self.prefail_subtree(
+                                            &dir.rel_path,
+                                            ImportFailureCode::NameConflict,
+                                            None,
+                                            &dir.rel_path,
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(rename_err) if is_disk_full_error(&rename_err) => {
+                                self.aborted_reason = Some(ImportAbortReason::DiskFull);
+                                self.stop = true;
+                                break;
+                            }
+                            Err(rename_err) => {
+                                let code = classify_write_error(&rename_err, &chosen);
+                                self.prefail_subtree(
+                                    &dir.rel_path,
+                                    code,
+                                    Some(&rename_err.to_string()),
+                                    &dir.rel_path,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) if is_disk_full_error(&err) => {
+                    self.aborted_reason = Some(ImportAbortReason::DiskFull);
+                    self.stop = true;
+                    break;
+                }
+                Err(err) => {
+                    let code = classify_write_error(&err, &dir_name);
+                    self.prefail_subtree(
+                        &dir.rel_path,
+                        code,
+                        Some(&err.to_string()),
+                        &dir.rel_path,
+                    );
+                }
+            }
+        }
+    }
+
+    fn process_files(&mut self) {
+        for index in 0..self.plan.files.len() {
+            if self.halted() {
+                break;
+            }
+            let file = self.plan.files[index].clone();
+            if self.prefailed.contains(&file.rel_path) {
+                continue;
+            }
+            self.process_file(&file);
+        }
+    }
+
+    fn process_file(&mut self, file: &PlanFile) {
+        if self.halted() {
+            return;
+        }
+        if self.request_cancel() {
+            self.cancelled = true;
+            self.stop = true;
+            return;
+        }
+        let rel = file.rel_path.clone();
+        if !file.safe {
+            self.record_failure(
+                &rel,
+                ImportFailureCode::InvalidName,
+                failure_message(ImportFailureCode::InvalidName, None),
+            );
+            self.finish_file(&rel);
+            return;
+        }
+        let original_name = rel.rsplit('/').next().unwrap_or(rel.as_str()).to_string();
+        let parent_rel = parent_rel_of(&rel).to_string();
+        let Some(actual_parent) = self.dir_targets.get(&parent_rel).cloned() else {
+            self.record_failure(
+                &rel,
+                ImportFailureCode::TargetUnsafe,
+                failure_message(ImportFailureCode::TargetUnsafe, None),
+            );
+            self.finish_file(&rel);
+            return;
+        };
+        self.ops.before_file(
+            &rel,
+            &self.source.join(&rel),
+            &actual_parent,
+        );
+        if !self.parent_within_root(&actual_parent, &self.target_key) {
+            self.record_failure(
+                &rel,
+                ImportFailureCode::TargetUnsafe,
+                failure_message(ImportFailureCode::TargetUnsafe, None),
+            );
+            self.finish_file(&rel);
+            return;
+        }
+        if self.namer.ensure_loaded(&actual_parent).is_err() {
+            self.record_failure(
+                &rel,
+                ImportFailureCode::IoError,
+                failure_message(ImportFailureCode::IoError, Some("无法读取目标文件夹")),
+            );
+            self.finish_file(&rel);
+            return;
+        }
+
+        // Step 1: source validation (regular non-link file, parent still inside source).
+        let source_path = self.source.join(&rel);
+        let source_meta = match fs::symlink_metadata(&source_path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                self.record_failure(
+                    &rel,
+                    ImportFailureCode::SourceChanged,
+                    failure_message(ImportFailureCode::SourceChanged, None),
+                );
+                self.finish_file(&rel);
+                return;
+            }
+        };
+        if metadata_is_link(&source_meta) || !source_meta.file_type().is_file() {
+            self.record_failure(
+                &rel,
+                ImportFailureCode::SourceChanged,
+                failure_message(ImportFailureCode::SourceChanged, None),
+            );
+            self.finish_file(&rel);
+            return;
+        }
+        let source_parent = source_path.parent().unwrap_or(self.source);
+        let source_parent_ok = fs::canonicalize(source_parent)
+            .map(|canon| self.parent_within_root(&canon, &self.source_key))
+            .unwrap_or(false);
+        if !source_parent_ok {
+            self.record_failure(
+                &rel,
+                ImportFailureCode::SourceChanged,
+                failure_message(ImportFailureCode::SourceChanged, None),
+            );
+            self.finish_file(&rel);
+            return;
+        }
+
+        let original_target = actual_parent.join(&original_name);
+        // Step 2: skipExisting pre-check.
+        if self.skip_existing && fs::symlink_metadata(&original_target).is_ok() {
+            self.skipped_existing += 1;
+            self.finish_file(&rel);
+            return;
+        }
+        if path_too_long(&original_target) {
+            self.record_failure(
+                &rel,
+                ImportFailureCode::PathTooLong,
+                failure_message(ImportFailureCode::PathTooLong, None),
+            );
+            self.finish_file(&rel);
+            return;
+        }
+
+        // Step 3: open source.
+        let mut source_file = match File::open(&source_path) {
+            Ok(file) => file,
+            Err(err) => {
+                let code = classify_io_error(&err);
+                self.record_failure(&rel, code, failure_message(code, Some(&err.to_string())));
+                self.finish_file(&rel);
+                return;
+            }
+        };
+
+        // Step 4: create temp file in target parent.
+        let (temp_path, mut temp_file, mut temp_guard) = loop {
+            let candidate = actual_parent.join(format!(".noteva-tmp-{}", Uuid::new_v4()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    let guard = TempFileGuard::new(candidate.clone());
+                    break (candidate, file, guard);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    if is_disk_full_error(&err) {
+                        self.aborted_reason = Some(ImportAbortReason::DiskFull);
+                        self.stop = true;
+                        return;
+                    }
+                    let code = classify_write_error(&err, &original_name);
+                    self.record_failure(&rel, code, failure_message(code, Some(&err.to_string())));
+                    self.finish_file(&rel);
+                    return;
+                }
+            }
+        };
+
+        // Step 5: stream in 64 KiB chunks.
+        let mut written: u64 = 0;
+        let mut failed_code: Option<(ImportFailureCode, String)> = None;
+        let mut disk_full = false;
+        let mut cancelled = false;
+        loop {
+            if self.request_cancel() {
+                cancelled = true;
+                break;
+            }
+            match source_file.read(&mut self.buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = &self.buffer[..n];
+                    match self.ops.write_chunk(&mut temp_file, chunk, CopyPhase::Temp) {
+                        Ok(()) => {
+                            written = written.saturating_add(n as u64);
+                            self.emit_chunk(&rel, written);
+                        }
+                        Err(err) => {
+                            if is_disk_full_error(&err) {
+                                disk_full = true;
+                            } else {
+                                let code = classify_write_error(&err, &original_name);
+                                failed_code = Some((code, err.to_string()));
+                            }
+                            break;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    failed_code = Some((ImportFailureCode::IoError, err.to_string()));
+                    break;
+                }
+            }
+        }
+        drop(source_file);
+        if cancelled {
+            drop(temp_file);
+            drop(temp_guard);
+            self.cancelled = true;
+            self.stop = true;
+            return;
+        }
+        if disk_full {
+            drop(temp_file);
+            drop(temp_guard);
+            self.aborted_reason = Some(ImportAbortReason::DiskFull);
+            self.stop = true;
+            return;
+        }
+        if let Some((code, detail)) = failed_code {
+            drop(temp_file);
+            drop(temp_guard);
+            self.record_failure(&rel, code, failure_message(code, Some(&detail)));
+            self.finish_file(&rel);
+            return;
+        }
+
+        // Step 6: sync and close.
+        let sync_result = self.ops.sync_all(&mut temp_file, CopyPhase::Temp);
+        drop(temp_file);
+        if let Err(err) = sync_result {
+            drop(temp_guard);
+            if is_disk_full_error(&err) {
+                self.aborted_reason = Some(ImportAbortReason::DiskFull);
+                self.stop = true;
+                return;
+            }
+            let code = classify_write_error(&err, &original_name);
+            self.record_failure(&rel, code, failure_message(code, Some(&err.to_string())));
+            self.finish_file(&rel);
+            return;
+        }
+
+        // Step 7+: publish without ever overwriting.
+        let mut chosen = match self.namer.next_name(&actual_parent, &original_name, "file") {
+            Ok(name) => name,
+            Err(_) => {
+                drop(temp_guard);
+                self.record_failure(
+                    &rel,
+                    ImportFailureCode::NameConflict,
+                    failure_message(ImportFailureCode::NameConflict, None),
+                );
+                self.finish_file(&rel);
+                return;
+            }
+        };
+        let start_candidate = loop {
+            if !self.parent_within_root(&actual_parent, &self.target_key) {
+                drop(temp_guard);
+                self.record_failure(
+                    &rel,
+                    ImportFailureCode::TargetUnsafe,
+                    failure_message(ImportFailureCode::TargetUnsafe, None),
+                );
+                self.finish_file(&rel);
+                return;
+            }
+            let candidate_path = actual_parent.join(&chosen);
+            if path_too_long(&candidate_path) {
+                drop(temp_guard);
+                self.record_failure(
+                    &rel,
+                    ImportFailureCode::PathTooLong,
+                    failure_message(ImportFailureCode::PathTooLong, None),
+                );
+                self.finish_file(&rel);
+                return;
+            }
+            match self.ops.link(&temp_path, &candidate_path) {
+                Ok(CreateOutcome::Created) => {
+                    if fs::remove_file(&temp_path).is_ok() {
+                        temp_guard.disarm();
+                    }
+                    self.namer.insert_known(&actual_parent, &chosen);
+                    self.record_success(&rel, &original_name, &chosen, written);
+                    return;
+                }
+                Ok(CreateOutcome::AlreadyExists) => {
+                    self.namer.insert_known(&actual_parent, &chosen);
+                    if self.skip_existing {
+                        drop(temp_guard);
+                        self.skipped_existing += 1;
+                        self.finish_file(&rel);
+                        return;
+                    }
+                    match self.namer.next_name(&actual_parent, &original_name, "file") {
+                        Ok(next) => chosen = next,
+                        Err(_) => {
+                            drop(temp_guard);
+                            self.record_failure(
+                                &rel,
+                                ImportFailureCode::NameConflict,
+                                failure_message(ImportFailureCode::NameConflict, None),
+                            );
+                            self.finish_file(&rel);
+                            return;
+                        }
+                    }
+                }
+                Err(LinkError::Unsupported) => {
+                    drop(temp_guard);
+                    break chosen.clone();
+                }
+            }
+        };
+
+        // Fallback streams the source a second time with create_new.
+        self.fallback_publish(
+            &rel,
+            &source_path,
+            &actual_parent,
+            &original_name,
+            &start_candidate,
+        );
+    }
+
+    fn fallback_publish(
+        &mut self,
+        rel: &str,
+        source_path: &Path,
+        actual_parent: &Path,
+        original_name: &str,
+        start_candidate: &str,
+    ) {
+        let mut candidate = start_candidate.to_string();
+        let result = loop {
+            if self.request_cancel() {
+                break FallbackResult::Cancelled;
+            }
+            if is_reserved_windows_name(&candidate) {
+                break FallbackResult::Failed {
+                    code: ImportFailureCode::InvalidName,
+                    detail: None,
+                };
+            }
+            let candidate_path = actual_parent.join(&candidate);
+            if path_too_long(&candidate_path) {
+                break FallbackResult::Failed {
+                    code: ImportFailureCode::PathTooLong,
+                    detail: None,
+                };
+            }
+            let mut target_file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate_path)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    self.namer.insert_known(actual_parent, &candidate);
+                    match self.namer.next_name(actual_parent, original_name, "file") {
+                        Ok(next) => {
+                            candidate = next;
+                            continue;
+                        }
+                        Err(_) => {
+                            break FallbackResult::Failed {
+                                code: ImportFailureCode::NameConflict,
+                                detail: None,
+                            };
+                        }
+                    }
+                }
+                Err(err) if is_disk_full_error(&err) => break FallbackResult::DiskFull,
+                Err(err) => {
+                    let code = classify_write_error(&err, &candidate);
+                    break FallbackResult::Failed {
+                        code,
+                        detail: Some(err.to_string()),
+                    };
+                }
+            };
+            let mut target_guard = CreatedTargetGuard::new(candidate_path.clone());
+            let mut src = match File::open(source_path) {
+                Ok(file) => file,
+                Err(err) => {
+                    drop(target_file);
+                    drop(target_guard);
+                    break FallbackResult::Failed {
+                        code: ImportFailureCode::IoError,
+                        detail: Some(err.to_string()),
+                    };
+                }
+            };
+            let mut bytes: u64 = 0;
+            let mut failed: Option<(ImportFailureCode, String)> = None;
+            let mut cancelled = false;
+            let mut disk_full = false;
+            loop {
+                if self.request_cancel() {
+                    cancelled = true;
+                    break;
+                }
+                match src.read(&mut self.buffer) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = &self.buffer[..n];
+                        match self
+                            .ops
+                            .write_chunk(&mut target_file, chunk, CopyPhase::Fallback)
+                        {
+                            Ok(()) => {
+                                bytes = bytes.saturating_add(n as u64);
+                                self.emit_chunk(rel, bytes);
+                            }
+                            Err(err) => {
+                                if is_disk_full_error(&err) {
+                                    disk_full = true;
+                                } else {
+                                    let code = classify_write_error(&err, &candidate);
+                                    failed = Some((code, err.to_string()));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        failed = Some((ImportFailureCode::IoError, err.to_string()));
+                        break;
+                    }
+                }
+            }
+            drop(src);
+            if cancelled {
+                drop(target_file);
+                drop(target_guard);
+                break FallbackResult::Cancelled;
+            }
+            if disk_full {
+                drop(target_file);
+                drop(target_guard);
+                break FallbackResult::DiskFull;
+            }
+            if let Some((code, detail)) = failed {
+                drop(target_file);
+                drop(target_guard);
+                break FallbackResult::Failed {
+                    code,
+                    detail: Some(detail),
+                };
+            }
+            let sync_result = self
+                .ops
+                .sync_all(&mut target_file, CopyPhase::Fallback);
+            drop(target_file);
+            if let Err(err) = sync_result {
+                drop(target_guard);
+                if is_disk_full_error(&err) {
+                    break FallbackResult::DiskFull;
+                }
+                let code = classify_write_error(&err, &candidate);
+                break FallbackResult::Failed {
+                    code,
+                    detail: Some(err.to_string()),
+                };
+            }
+            target_guard.disarm();
+            self.namer.insert_known(actual_parent, &candidate);
+            break FallbackResult::Success(FallbackOutcome {
+                chosen: candidate,
+                bytes,
+            });
+        };
+
+        match result {
+            FallbackResult::Success(outcome) => {
+                self.record_success(rel, original_name, &outcome.chosen, outcome.bytes);
+            }
+            FallbackResult::Failed { code, detail } => {
+                self.record_failure(rel, code, failure_message(code, detail.as_deref()));
+                self.finish_file(rel);
+            }
+            FallbackResult::Cancelled => {
+                self.cancelled = true;
+                self.stop = true;
+            }
+            FallbackResult::DiskFull => {
+                self.aborted_reason = Some(ImportAbortReason::DiskFull);
+                self.stop = true;
+            }
+        }
+    }
+}
+
+struct CreatedTargetGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl CreatedTargetGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CreatedTargetGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl<'a> ExecCtx<'a> {
+    fn into_summary(mut self) -> ImportSummary {
+        self.tracker.emit(
+            Instant::now(),
+            true,
+            None,
+            self.bytes_copied,
+            self.processed,
+            self.renamed,
+            self.failed.count,
+        );
+        let total_files = self.plan.files.len();
+        let not_processed = total_files.saturating_sub(self.processed);
+        let failed_truncated = self.failed.truncated();
+        let ImportPlan {
+            kind,
+            dirs: _,
+            files: _,
+            skipped,
+            skipped_total,
+            skipped_truncated,
+            scan_truncated: _,
+            cancelled: _,
+            items_visited: _,
+        } = self.plan;
+        ImportSummary {
+            job_id: self.job_id.to_string(),
+            source_dir: display_root_path(self.source),
+            target_dir: display_root_path(self.target),
+            kind,
+            cancelled: self.cancelled,
+            aborted_reason: self.aborted_reason,
+            imported_count: self.imported,
+            renamed_count: self.renamed,
+            renamed_dir_count: self.renamed_dir,
+            created_dir_count: self.created_dir,
+            merged_dir_count: self.merged_dir,
+            skipped_existing_count: self.skipped_existing,
+            skipped_count: skipped_total,
+            skipped,
+            skipped_truncated,
+            failed: self.failed.entries,
+            failed_count: self.failed.count,
+            failed_truncated,
+            bytes_copied: self.bytes_copied,
+            not_processed_count: not_processed,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_prepared_with_ops<'a>(
+    source: &'a Path,
+    target: &'a Path,
+    job_id: &'a str,
+    skip_existing: bool,
+    limits: &'a ImportLimits,
+    cancel: &'a AtomicBool,
+    progress: &'a mut dyn FnMut(ImportProgress),
+    ops: &'a dyn ImportOps,
+) -> Result<ImportSummary, AppError> {
+    let (kind, _markers, _warnings) = detect_kind(source);
+    let mut tracker = ProgressTracker::new(job_id, limits.progress_interval, progress);
+    tracker.start_phase(ImportProgressPhase::Scanning, 0, 0, 0, 0, 0);
+    let plan = {
+        let cancel_fn = || cancel.load(Ordering::SeqCst);
+        let mut on_visit = |visited: usize, rel: Option<&str>| {
+            tracker.emit(Instant::now(), false, rel, 0, visited, 0, 0);
+        };
+        scan_import_plan(source, kind, limits, Some(&cancel_fn), &mut on_visit)
+    }?;
+    tracker.emit(
+        Instant::now(),
+        true,
+        None,
+        0,
+        plan.items_visited,
+        0,
+        0,
+    );
+    if plan.cancelled {
+        let not_processed = plan.files.len();
+        return Ok(ImportSummary {
+            job_id: job_id.to_string(),
+            source_dir: display_root_path(source),
+            target_dir: display_root_path(target),
+            kind: plan.kind,
+            cancelled: true,
+            aborted_reason: None,
+            imported_count: 0,
+            renamed_count: 0,
+            renamed_dir_count: 0,
+            created_dir_count: 0,
+            merged_dir_count: 0,
+            skipped_existing_count: 0,
+            skipped_count: plan.skipped_total,
+            skipped: plan.skipped,
+            skipped_truncated: plan.skipped_truncated,
+            failed: Vec::new(),
+            failed_count: 0,
+            failed_truncated: false,
+            bytes_copied: 0,
+            not_processed_count: not_processed,
+        });
+    }
+
+    let total_files = plan.files.len();
+    let bytes_total = plan
+        .files
+        .iter()
+        .fold(0u64, |acc, file| acc.saturating_add(file.size));
+    tracker.start_phase(
+        ImportProgressPhase::Copying,
+        total_files,
+        bytes_total,
+        0,
+        0,
+        0,
+    );
+
+    let source_key = path_key(source);
+    let target_key = path_key(target);
+    let mut dir_targets = HashMap::new();
+    dir_targets.insert(String::new(), target.to_path_buf());
+    let ctx = ExecCtx {
+        plan,
+        source,
+        target,
+        source_key,
+        target_key,
+        job_id,
+        skip_existing,
+        cancel,
+        ops,
+        tracker,
+        namer: ImportNamer::new(limits.max_conflict_index),
+        dir_targets,
+        prefailed: HashSet::new(),
+        failed: FailureCollector::new(limits.max_list_entries),
+        processed: 0,
+        imported: 0,
+        renamed: 0,
+        renamed_dir: 0,
+        created_dir: 0,
+        merged_dir: 0,
+        skipped_existing: 0,
+        bytes_copied: 0,
+        cancelled: false,
+        aborted_reason: None,
+        stop: false,
+        buffer: vec![0u8; COPY_CHUNK_BYTES],
+    };
+    let mut ctx = ctx;
+    ctx.process_dirs();
+    if !ctx.halted() {
+        ctx.process_files();
+    }
+    Ok(ctx.into_summary())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_import_with_ops(
+    source: &Path,
+    target: &Path,
+    job_id: &str,
+    skip_existing: bool,
+    limits: &ImportLimits,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ImportProgress),
+    ops: &dyn ImportOps,
+) -> Result<ImportSummary, AppError> {
+    let (source_canon, target_canon) = validate_source_target(source, Some(target))?;
+    let target_canon = target_canon.expect("target path was supplied");
+    precheck_target_writable(&target_canon)?;
+    execute_prepared_with_ops(
+        &source_canon,
+        &target_canon,
+        job_id,
+        skip_existing,
+        limits,
+        cancel,
+        progress,
+        ops,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_import_scan(
+    source: &Path,
+    target: &Path,
+    job_id: &str,
+    skip_existing: bool,
+    limits: &ImportLimits,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ImportProgress),
+    link: &dyn Fn(&Path, &Path) -> Result<CreateOutcome, LinkError>,
+) -> Result<ImportSummary, AppError> {
+    let ops = LinkOps { link };
+    execute_import_with_ops(
+        source,
+        target,
+        job_id,
+        skip_existing,
+        limits,
+        cancel,
+        progress,
+        &ops,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allowed::test_support::{try_create_dir_link, try_create_file_symlink};
+    use crate::fs::atomic::{modified_ms, publish_new_file_link};
+    use crate::fs::trash::unique_conflict_name;
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("noteva-import-test-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn join(&self, rel: &str) -> PathBuf {
+            self.path.join(rel)
+        }
+
+        fn mkdir(&self, rel: &str) {
+            fs::create_dir_all(self.join(rel)).unwrap();
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let path = self.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, bytes).unwrap();
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn limits() -> ImportLimits {
+        ImportLimits {
+            max_file_bytes: MAX_IMPORT_FILE_BYTES,
+            max_depth: MAX_IMPORT_DEPTH,
+            max_scan_items: None,
+            max_list_entries: MAX_FAILED_LIST,
+            max_conflict_index: 20,
+            progress_interval: Duration::ZERO,
+        }
+    }
+
+    fn run_import(
+        source: &Path,
+        target: &Path,
+        skip_existing: bool,
+        limits: &ImportLimits,
+        cancel: &AtomicBool,
+    ) -> (ImportSummary, Vec<ImportProgress>) {
+        let mut events = Vec::new();
+        let summary = {
+            let mut progress = |payload: ImportProgress| events.push(payload);
+            let link = |temp: &Path, target: &Path| publish_new_file_link(temp, target);
+            execute_import_scan(
+                source,
+                target,
+                "job-test",
+                skip_existing,
+                limits,
+                cancel,
+                &mut progress,
+                &link,
+            )
+            .unwrap()
+        };
+        (summary, events)
+    }
+
+    fn leftover_temps(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".noteva-tmp-") {
+                    found.push(path);
+                } else if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    stack.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn validate_rel_segments_accepts_and_rejects() {
+        for good in [
+            "note.md",
+            "folder/note.md",
+            "中文 笔记/第 1 章.md",
+            "archive.tar.gz",
+            "a (2).md",
+            "README",
+            "v1.2",
+            "a.b.c",
+            "COM0",
+            "LPT10",
+        ] {
+            assert!(validate_rel_segments(good), "expected valid: {good}");
+        }
+        for bad in [
+            "",
+            "/abs.md",
+            "\\abs.md",
+            "C:/abs.md",
+            "C:\\abs.md",
+            "//server/share/x.md",
+            "a\\b.md",
+            "a/../b.md",
+            "a/./b.md",
+            "a//b.md",
+            "a/",
+            "CON",
+            "con.md",
+            "PRN.txt",
+            "AUX",
+            "NUL.md",
+            "COM1",
+            "LPT9.md",
+            "trailingdot./x.md",
+            "trailingspace /x.md",
+            "bad:name.md",
+            "bad*name.md",
+            "bad?name.md",
+            "bad\"name.md",
+            "bad<name.md",
+            "bad>name.md",
+            "bad|name.md",
+            "ctrl\u{0007}.md",
+            "del\u{007f}.md",
+            "folder/..",
+            "folder/.",
+        ] {
+            assert!(!validate_rel_segments(bad), "expected invalid: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn io_error_classification_and_messages() {
+        assert!(is_disk_full_error(&io::Error::from_raw_os_error(112)));
+        assert!(is_disk_full_error(&io::Error::from_raw_os_error(28)));
+        assert!(is_disk_full_error(&io::Error::from_raw_os_error(122)));
+        assert!(!is_disk_full_error(&io::Error::from_raw_os_error(5)));
+        assert_eq!(
+            classify_io_error(&io::Error::from_raw_os_error(123)),
+            ImportFailureCode::InvalidName
+        );
+        assert_eq!(
+            classify_io_error(&io::Error::from_raw_os_error(206)),
+            ImportFailureCode::PathTooLong
+        );
+        assert_eq!(
+            classify_io_error(&io::Error::from_raw_os_error(5)),
+            ImportFailureCode::IoError
+        );
+        assert_eq!(
+            classify_write_error(&io::Error::from_raw_os_error(5), "CON.md"),
+            ImportFailureCode::InvalidName
+        );
+        assert_eq!(failure_message(ImportFailureCode::NameConflict, None), "目标位置同名项目过多，无法自动重命名");
+        assert_eq!(failure_message(ImportFailureCode::SourceChanged, None), "来源文件已变化或不存在");
+        assert_eq!(failure_message(ImportFailureCode::TargetUnsafe, None), "目标目录不安全或不可创建");
+        assert_eq!(failure_message(ImportFailureCode::PathTooLong, None), "目标路径过长");
+        assert_eq!(failure_message(ImportFailureCode::InvalidName, None), "文件名不合法");
+        assert_eq!(failure_message(ImportFailureCode::IoError, None), "读写失败");
+        assert!(failure_message(ImportFailureCode::IoError, Some("boom")).contains("boom"));
+    }
+
+    #[test]
+    fn path_too_long_threshold_is_windows_display_utf16_length() {
+        #[cfg(windows)]
+        {
+            assert!(!path_too_long(Path::new(r"C:\notes\a.md")));
+            let exact = PathBuf::from(format!(r"C:\{}", "a".repeat(256)));
+            assert_eq!(exact.to_string_lossy().encode_utf16().count(), 259);
+            assert!(!path_too_long(&exact));
+            let too_long = PathBuf::from(format!(r"C:\{}", "a".repeat(257)));
+            assert_eq!(too_long.to_string_lossy().encode_utf16().count(), 260);
+            assert!(path_too_long(&too_long));
+        }
+        #[cfg(not(windows))]
+        {
+            let long = PathBuf::from(format!("/{}", "a".repeat(300)));
+            assert!(!path_too_long(&long));
+        }
+    }
+
+    #[test]
+    fn detect_kind_priority_markers_and_warnings() {
+        let dir = TestDir::new();
+        let root = dir.join("obsidian");
+        fs::create_dir_all(root.join(".Obsidian")).unwrap();
+        fs::create_dir_all(root.join("logseq")).unwrap();
+        let (kind, markers, warnings) = detect_kind(&root);
+        assert_eq!(kind, ImportKind::Obsidian);
+        assert_eq!(markers, vec![".obsidian/"]);
+        assert!(!warnings.is_empty());
+
+        let logseq = dir.join("logseq_only");
+        fs::create_dir_all(logseq.join("LOGSEQ")).unwrap();
+        let (kind, markers, warnings) = detect_kind(&logseq);
+        assert_eq!(kind, ImportKind::Logseq);
+        assert_eq!(markers, vec!["logseq/"]);
+        assert!(warnings.is_empty());
+
+        let pages = dir.join("pages_only");
+        fs::create_dir_all(pages.join("Pages")).unwrap();
+        fs::create_dir_all(pages.join("journals")).unwrap();
+        let (kind, markers, _) = detect_kind(&pages);
+        assert_eq!(kind, ImportKind::Logseq);
+        assert_eq!(markers, vec!["pages/", "journals/"]);
+
+        let markdown = dir.join("plain");
+        fs::create_dir_all(markdown.join("logseq")).ok();
+        fs::write(markdown.join(".obsidian"), b"not a dir").unwrap();
+        fs::remove_dir_all(markdown.join("logseq")).unwrap();
+        fs::create_dir_all(markdown.join("sub/pages")).unwrap();
+        fs::create_dir_all(markdown.join("sub/journals")).unwrap();
+        let (kind, markers, warnings) = detect_kind(&markdown);
+        assert_eq!(kind, ImportKind::Markdown);
+        assert!(markers.is_empty());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn test_support_file_link_detection() {
+        let dir = TestDir::new();
+        dir.write("real.md", b"real");
+        let link = dir.join("link.md");
+        if try_create_file_symlink(&link, &dir.join("real.md")) {
+            let meta = fs::symlink_metadata(&link).unwrap();
+            assert!(metadata_is_link(&meta));
+        }
+    }
+
+    #[test]
+    fn scan_skip_rules_ordering_and_stats() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let source_dir = TestDir { path: source.clone() };
+        source_dir.mkdir(".obsidian/plugins");
+        source_dir.write(".obsidian/workspace.json", b"{}");
+        source_dir.write(".trash/old.md", b"old");
+        source_dir.mkdir(".git");
+        source_dir.write(".git/HEAD", b"ref");
+        source_dir.mkdir("node_modules/pkg");
+        source_dir.write("node_modules/pkg/index.js", b"js");
+        source_dir.mkdir("dist");
+        source_dir.write("dist/bundle.js", b"bundle");
+        source_dir.mkdir("cache");
+        source_dir.write(
+            "cache/CACHEDIR.TAG",
+            b"Signature: 8a477f597d28d172789f06886806bc55",
+        );
+        source_dir.write("cache/data.bin", b"data");
+        source_dir.mkdir("archive");
+        source_dir.write(".gitignore", b"ignored.md\nignored_dir/\n");
+        source_dir.write("archive/.gitignore", b"ignored.txt\n");
+        source_dir.write("ignored.md", b"ignored");
+        source_dir.write("ignored_dir/x.md", b"ignored");
+        source_dir.write("archive/ignored.txt", b"ignored");
+        source_dir.write("archive/kept.md", b"kept");
+        source_dir.write(".secret.md", b"secret");
+        source_dir.write(".hidden/inside.md", b"inside");
+        source_dir.write("notes/hello.md", b"hello");
+        source_dir.write("notes/pic.PNG", b"png");
+        source_dir.write("notes/data.json", b"{}");
+        source_dir.write("notes/noext", b"raw");
+        source_dir.mkdir("empty");
+        source_dir.write("large.bin", b"12345678901");
+        source_dir.write("notes/edge.md", b"1234567890");
+
+        let mut limits = limits();
+        limits.max_file_bytes = 10;
+        let mut visited = 0usize;
+        let plan = scan_import_plan(
+            &source,
+            ImportKind::Obsidian,
+            &limits,
+            None,
+            &mut |count, _| visited = count,
+        )
+        .unwrap();
+        assert_eq!(plan.kind, ImportKind::Obsidian);
+        assert!(!plan.scan_truncated);
+        assert!(!plan.cancelled);
+        assert_eq!(plan.items_visited, visited);
+
+        let file_paths: Vec<&str> = plan.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            file_paths,
+            vec![
+                "archive/kept.md",
+                "notes/data.json",
+                "notes/edge.md",
+                "notes/hello.md",
+                "notes/noext",
+                "notes/pic.PNG",
+            ]
+        );
+        let dir_paths: Vec<&str> = plan.dirs.iter().map(|d| d.rel_path.as_str()).collect();
+        assert_eq!(dir_paths, vec!["archive", "empty", "notes"]);
+        let skipped: Vec<(String, ImportSkipReason, bool)> = plan
+            .skipped
+            .iter()
+            .map(|entry| (entry.rel_path.clone(), entry.reason, entry.is_dir))
+            .collect();
+        assert!(skipped.contains(&("large.bin".to_string(), ImportSkipReason::TooLarge, false)));
+        assert!(skipped.contains(&("cache".to_string(), ImportSkipReason::Ignored, true)));
+        assert!(skipped.contains(&("node_modules".to_string(), ImportSkipReason::Ignored, true)));
+        assert!(skipped.contains(&("dist".to_string(), ImportSkipReason::Ignored, true)));
+        assert!(skipped.contains(&("ignored.md".to_string(), ImportSkipReason::Ignored, false)));
+        assert!(skipped.contains(&("ignored_dir".to_string(), ImportSkipReason::Ignored, true)));
+        assert!(skipped.contains(&("archive/ignored.txt".to_string(), ImportSkipReason::Ignored, false)));
+        assert!(skipped.contains(&(".secret.md".to_string(), ImportSkipReason::Hidden, false)));
+        assert!(skipped.contains(&(".hidden".to_string(), ImportSkipReason::Hidden, true)));
+        assert!(skipped.contains(&(".obsidian".to_string(), ImportSkipReason::AppConfig, true)));
+        assert!(skipped.contains(&(".trash".to_string(), ImportSkipReason::AppConfig, true)));
+        let mut sorted = skipped.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(skipped, sorted);
+
+        let analysis = analyze_import_scan(&source, None, &limits).unwrap();
+        assert_eq!(analysis.kind, ImportKind::Obsidian);
+        assert_eq!(analysis.markdown_count, 3);
+        assert_eq!(analysis.markdown_bytes, 4 + 10 + 5);
+        assert_eq!(analysis.image_count, 1);
+        assert_eq!(analysis.attachment_count, 3);
+        assert_eq!(analysis.attachment_bytes, 2 + 3 + 3);
+        assert_eq!(analysis.total_bytes, 4 + 10 + 5 + 2 + 3 + 3);
+        assert_eq!(analysis.dir_count, 3);
+        assert!(analysis.has_importable);
+        assert!(analysis.conflict.is_none());
+        assert_eq!(analysis.scan_limit, MAX_ANALYSIS_ITEMS);
+        assert!(!analysis.scan_truncated);
+        assert_eq!(analysis.skipped_total, plan.skipped_total);
+        assert_eq!(analysis.skipped, plan.skipped);
+    }
+
+    #[test]
+    fn scan_depth_limit_and_empty_has_importable_false() {
+        let dir = TestDir::new();
+        let mut path = String::new();
+        for index in 1..=17 {
+            let segment = format!("d{index:02}");
+            path = if path.is_empty() {
+                segment
+            } else {
+                format!("{path}/{segment}")
+            };
+            dir.mkdir(&path);
+        }
+        dir.write(&format!("{path}/deep.md"), b"deep");
+        let d16 = {
+            let mut p = String::new();
+            for index in 1..=16 {
+                let segment = format!("d{index:02}");
+                p = if p.is_empty() { segment } else { format!("{p}/{segment}") };
+            }
+            p
+        };
+        dir.write(&format!("{d16}/ok.md"), b"ok");
+
+        let plan = scan_import_plan(dir.path(), ImportKind::Markdown, &limits(), None, &mut |_, _| {}).unwrap();
+        assert_eq!(plan.dirs.len(), 16);
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].rel_path, format!("{d16}/ok.md"));
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|s| s.rel_path.ends_with("d17") && s.reason == ImportSkipReason::TooDeep && s.is_dir));
+
+        let empty_dir = TestDir::new();
+        let analysis = analyze_import_scan(empty_dir.path(), None, &ImportLimits::analysis()).unwrap();
+        assert!(!analysis.has_importable);
+        assert_eq!(analysis.markdown_count, 0);
+        assert_eq!(analysis.attachment_count, 0);
+        assert_eq!(analysis.dir_count, 0);
+    }
+
+    #[test]
+    fn scan_analysis_limit_and_list_truncation() {
+        let dir = TestDir::new();
+        for index in 1..=10 {
+            dir.write(&format!(".hidden{index:02}"), b"x");
+        }
+        dir.write("visible.md", b"visible");
+        let mut limits = ImportLimits::analysis();
+        limits.max_scan_items = Some(5);
+        limits.max_list_entries = 2;
+        let analysis = analyze_import_scan(dir.path(), None, &limits).unwrap();
+        assert!(analysis.scan_truncated);
+        assert_eq!(analysis.scan_limit, 5);
+        assert_eq!(analysis.skipped_total, 5);
+        assert_eq!(analysis.skipped.len(), 2);
+        assert!(analysis.skipped_truncated);
+        assert_eq!(
+            analysis.skipped.iter().map(|s| s.rel_path.clone()).collect::<Vec<_>>(),
+            vec![".hidden01".to_string(), ".hidden02".to_string()]
+        );
+        assert_eq!(analysis.markdown_count, 0);
+    }
+
+    #[test]
+    fn logseq_mirror_skip_and_no_flattening() {
+        let dir = TestDir::new();
+        let source = dir.join("vault");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("pages/a.md", b"page");
+        src_dir.write("journals/2024.md", b"journal");
+        src_dir.write("assets/x.png", b"img");
+        src_dir.write("logseq/config.edn", b"cfg");
+        src_dir.write("logseq/bak/x.md", b"bak");
+        src_dir.write("logseq/db.sqlite", b"db");
+        src_dir.write("mirror/root.md", b"mirror");
+        src_dir.write("email/mirror/nested.md", b"nested");
+        src_dir.write("other.md", b"other");
+        src_dir.write("whiteboards/x.md", b"wb");
+        fs::create_dir_all(&target).unwrap();
+
+        let analysis = analyze_import_scan(&source, Some(&target), &limits()).unwrap();
+        assert_eq!(analysis.kind, ImportKind::Logseq);
+        assert_eq!(analysis.markers, vec!["logseq/"]);
+        assert_eq!(
+            analysis
+                .skipped
+                .iter()
+                .filter(|s| s.reason == ImportSkipReason::AppConfig)
+                .map(|s| s.rel_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["logseq", "mirror"]
+        );
+
+        let upper_source = dir.join("upper_source");
+        let upper_dir = TestDir { path: upper_source.clone() };
+        upper_dir.write("logseq/config.edn", b"cfg");
+        upper_dir.write("Mirror/upper.md", b"upper");
+        let upper_analysis = analyze_import_scan(&upper_source, None, &limits()).unwrap();
+        assert_eq!(upper_analysis.kind, ImportKind::Logseq);
+        assert!(upper_analysis
+            .skipped
+            .iter()
+            .any(|s| s.rel_path == "Mirror" && s.reason == ImportSkipReason::AppConfig));
+
+        let cancel = AtomicBool::new(false);
+        let (summary, _) = run_import(&source, &target, false, &limits(), &cancel);
+        assert_eq!(summary.kind, ImportKind::Logseq);
+        assert_eq!(summary.imported_count, 6);
+        assert_eq!(summary.failed_count, 0);
+        assert!(target.join("assets/x.png").is_file());
+        assert!(target.join("journals/2024.md").is_file());
+        assert!(target.join("pages/a.md").is_file());
+        assert!(target.join("email/mirror/nested.md").is_file());
+        assert!(target.join("whiteboards/x.md").is_file());
+        assert_eq!(fs::read(target.join("other.md")).unwrap(), b"other");
+        assert!(!target.join("logseq").exists());
+        assert!(!target.join("mirror").exists());
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn naming_candidates_equivalence_cache_and_exhaustion() {
+        assert_eq!(candidate_name("读书笔记.md", "file", 2), "读书笔记 (2).md");
+        assert_eq!(candidate_name("archive.tar.gz", "file", 2), "archive.tar (2).gz");
+        assert_eq!(candidate_name("README", "file", 2), "README (2)");
+        assert_eq!(candidate_name("v1.2", "file", 2), "v1 (2).2");
+        assert_eq!(candidate_name("my.dir", "dir", 2), "my.dir (2)");
+
+        let dir = TestDir::new();
+        let cases: [(&str, &str, &[&str]); 6] = [
+            ("读书笔记.md", "file", &["读书笔记.md"]),
+            ("archive.tar.gz", "file", &["archive.tar.gz"]),
+            ("README", "file", &["README"]),
+            ("v1.2", "file", &["v1.2"]),
+            ("Note.md", "file", &["note.md"]),
+            ("a.md", "file", &["a.md", "a (2).md"]),
+        ];
+        for (index, (display, kind, occupied)) in cases.iter().enumerate() {
+            let parent = dir.join(&format!("case{index}"));
+            fs::create_dir_all(&parent).unwrap();
+            for name in *occupied {
+                fs::write(parent.join(name), b"occupied").unwrap();
+            }
+            let expected = unique_conflict_name(&parent, display, kind).unwrap();
+            let mut namer = ImportNamer::new(20);
+            let actual = namer.next_name(&parent, display, kind).unwrap();
+            assert_eq!(actual, expected, "case {display} kind {kind}");
+            assert_eq!(namer.read_dir_calls(), 1);
+        }
+
+        let dir_parent = dir.join("dir_case");
+        fs::create_dir_all(&dir_parent).unwrap();
+        fs::create_dir_all(dir_parent.join("日记")).unwrap();
+        fs::create_dir_all(dir_parent.join("日记 (2)")).unwrap();
+        let expected = unique_conflict_name(&dir_parent, "日记", "dir").unwrap();
+        let mut namer = ImportNamer::new(20);
+        assert_eq!(namer.next_name(&dir_parent, "日记", "dir").unwrap(), expected);
+        assert_eq!(expected, "日记 (3)");
+
+        let exhaust_parent = dir.join("exhaust");
+        fs::create_dir_all(&exhaust_parent).unwrap();
+        fs::write(exhaust_parent.join("a.md"), b"a").unwrap();
+        fs::write(exhaust_parent.join("a (2).md"), b"a2").unwrap();
+        let mut namer = ImportNamer::new(2);
+        assert_eq!(
+            namer.next_name(&exhaust_parent, "a.md", "file").unwrap_err().to_string(),
+            "目标位置同名项目过多，无法自动重命名"
+        );
+        assert!(matches!(
+            namer.next_name(&exhaust_parent, "a.md", "file"),
+            Err(AppError::NameConflict)
+        ));
+
+        let cache_parent = dir.join("cache");
+        fs::create_dir_all(&cache_parent).unwrap();
+        for index in 0..50 {
+            fs::write(cache_parent.join(format!("f{index}.md")), b"x").unwrap();
+        }
+        let mut namer = ImportNamer::new(20);
+        for index in 0..10 {
+            let _ = namer.next_name(&cache_parent, &format!("new{index}.md"), "file").unwrap();
+        }
+        assert_eq!(namer.read_dir_calls(), 1);
+        let second_parent = dir.join("cache2");
+        fs::create_dir_all(&second_parent).unwrap();
+        namer.next_name(&second_parent, "z.md", "file").unwrap();
+        assert_eq!(namer.read_dir_calls(), 2);
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn execute_fidelity_empty_dirs_hidden_and_readonly_source() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("crlf.md", b"line1\r\nline2\r\n");
+        src_dir.write("bom.md", b"\xEF\xBB\xBFhello");
+        src_dir.write("gbk.txt", &[0xB0, 0xA1, 0xCE, 0xC4]);
+        src_dir.write("bin.dat", &[0, 1, 2, 255, 254]);
+        src_dir.write("img/pic.png", &[0x89, 0x50, 0x4E, 0x47]);
+        src_dir.write("notes/inner.md", b"inner");
+        src_dir.write("readonly.md", b"ro");
+        src_dir.write(".secret.md", b"secret");
+        src_dir.write(".hidden/x.md", b"hidden");
+        src_dir.mkdir("empty1/nested-empty");
+        fs::create_dir_all(&target).unwrap();
+        let readonly_path = source.join("readonly.md");
+        let mut readonly_permissions = fs::metadata(&readonly_path).unwrap().permissions();
+        readonly_permissions.set_readonly(true);
+        fs::set_permissions(&readonly_path, readonly_permissions).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let (summary, events) = run_import(&source, &target, false, &limits(), &cancel);
+        let mut cleanup_permissions = fs::metadata(&readonly_path).unwrap().permissions();
+        cleanup_permissions.set_readonly(false);
+        fs::set_permissions(&readonly_path, cleanup_permissions).unwrap();
+
+        assert_eq!(summary.kind, ImportKind::Markdown);
+        assert!(!summary.cancelled);
+        assert!(summary.aborted_reason.is_none());
+        assert_eq!(summary.imported_count, 7);
+        assert_eq!(summary.renamed_count, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.skipped_existing_count, 0);
+        assert_eq!(summary.skipped_count, 2);
+        assert_eq!(summary.created_dir_count, 4);
+        assert_eq!(summary.merged_dir_count, 0);
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(summary.bytes_copied, 14 + 8 + 4 + 5 + 4 + 5 + 2);
+        for rel in ["crlf.md", "bom.md", "gbk.txt", "bin.dat", "img/pic.png", "notes/inner.md", "readonly.md"] {
+            assert_eq!(
+                fs::read(target.join(rel)).unwrap(),
+                fs::read(source.join(rel)).unwrap(),
+                "byte mismatch for {rel}"
+            );
+        }
+        assert!(target.join("empty1").is_dir());
+        assert!(target.join("empty1/nested-empty").is_dir());
+        assert!(!target.join(".secret.md").exists());
+        assert!(!target.join(".hidden").exists());
+        assert!(leftover_temps(&target).is_empty());
+        assert!(source.join("notes/inner.md").is_file());
+
+        let phases: Vec<ImportProgressPhase> = events.iter().map(|event| event.phase).collect();
+        assert!(phases.first() == Some(&ImportProgressPhase::Scanning));
+        assert!(phases.last() == Some(&ImportProgressPhase::Copying));
+        let first_copying = events
+            .iter()
+            .find(|event| event.phase == ImportProgressPhase::Copying)
+            .unwrap();
+        assert_eq!(first_copying.processed, 0);
+        assert_eq!(first_copying.total, 7);
+        let last_event = events.last().unwrap();
+        assert_eq!(last_event.processed, 7);
+        assert_eq!(last_event.total, 7);
+        assert_eq!(last_event.bytes_done, summary.bytes_copied);
+        assert_eq!(last_event.bytes_total, summary.bytes_copied);
+        assert_eq!(last_event.failed_count, 0);
+    }
+
+    #[test]
+    fn execute_rename_determinism_and_never_overwrite() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("读书笔记.md", b"B");
+        src_dir.write("a (2).md", b"a2src");
+        src_dir.write("a.md", b"asrc");
+        src_dir.write("archive.tar.gz", b"archsrc");
+        src_dir.write("README", b"readmesrc");
+        src_dir.write("v1.2", b"v12src");
+        src_dir.write("Note.md", b"notesrc");
+        src_dir.write("b.md", b"bsrc");
+
+        fs::create_dir_all(&target).unwrap();
+        for (name, content) in [
+            ("读书笔记.md", &b"A"[..]),
+            ("a.md", &b"existing-a"[..]),
+            ("archive.tar.gz", &b"existing-archive"[..]),
+            ("README", &b"existing-readme"[..]),
+            ("v1.2", &b"existing-v12"[..]),
+            ("note.md", &b"existing-note"[..]),
+        ] {
+            fs::write(target.join(name), content).unwrap();
+        }
+        let before: Vec<(String, Vec<u8>, u64)> = ["读书笔记.md", "a.md", "archive.tar.gz", "README", "v1.2", "note.md"]
+            .iter()
+            .map(|name| {
+                let path = target.join(name);
+                (name.to_string(), fs::read(&path).unwrap(), modified_ms(&fs::metadata(&path).unwrap()))
+            })
+            .collect();
+
+        let cancel = AtomicBool::new(false);
+        let (summary, _) = run_import(&source, &target, false, &limits(), &cancel);
+        assert_eq!(summary.imported_count, 8);
+        assert_eq!(summary.renamed_count, 6);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.not_processed_count, 0);
+
+        let expectations: [(&str, &[u8]); 8] = [
+            ("读书笔记 (2).md", b"B"),
+            ("a (2).md", b"a2src"),
+            ("a (3).md", b"asrc"),
+            ("archive.tar (2).gz", b"archsrc"),
+            ("README (2)", b"readmesrc"),
+            ("v1 (2).2", b"v12src"),
+            ("Note (2).md", b"notesrc"),
+            ("b.md", b"bsrc"),
+        ];
+        for (name, content) in expectations {
+            assert_eq!(fs::read(target.join(name)).unwrap(), content, "missing {name}");
+        }
+        assert_eq!(fs::read(target.join("a (2).md")).unwrap(), b"a2src");
+        for (name, bytes, mtime) in &before {
+            let path = target.join(name);
+            assert_eq!(fs::read(&path).unwrap(), *bytes, "existing file changed: {name}");
+            assert_eq!(modified_ms(&fs::metadata(&path).unwrap()), *mtime, "existing mtime changed: {name}");
+        }
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn execute_skip_existing_dir_conflicts_and_conflict_preview() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("merge/new.md", b"new");
+        src_dir.write("merge/existing.md", b"source-existing");
+        src_dir.write("冲突/x.md", b"x");
+        src_dir.write("日记/new.md", b"diary-new");
+        src_dir.write("日记/existing.md", b"diary-source-existing");
+        src_dir.write("same.md", b"source-same");
+
+        fs::create_dir_all(target.join("merge")).unwrap();
+        fs::create_dir_all(target.join("日记")).unwrap();
+        fs::write(target.join("merge/old.md"), b"old").unwrap();
+        fs::write(target.join("merge/existing.md"), b"target-existing").unwrap();
+        fs::write(target.join("冲突"), b"target-file").unwrap();
+        fs::write(target.join("日记/old.md"), b"diary-old").unwrap();
+        fs::write(target.join("日记/existing.md"), b"diary-existing").unwrap();
+        fs::write(target.join("same.md"), b"target-same").unwrap();
+
+        let preview = analyze_import_scan(&source, Some(&target), &limits())
+            .unwrap()
+            .conflict
+            .unwrap();
+        assert_eq!(preview.existing_file_conflicts, 3);
+        assert_eq!(preview.existing_dir_merges, 2);
+        assert_eq!(preview.target_unsafe_count, 1);
+        assert_eq!(preview.too_long_path_count, 0);
+
+        let cancel = AtomicBool::new(false);
+        let (summary, _) = run_import(&source, &target, true, &limits(), &cancel);
+        assert_eq!(summary.imported_count, 3);
+        assert_eq!(summary.renamed_count, 0);
+        assert_eq!(summary.renamed_dir_count, 1);
+        assert_eq!(summary.created_dir_count, 1);
+        assert_eq!(summary.merged_dir_count, 2);
+        assert_eq!(summary.skipped_existing_count, 3);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(target.join("merge/new.md").is_file());
+        assert_eq!(fs::read(target.join("merge/old.md")).unwrap(), b"old");
+        assert_eq!(fs::read(target.join("merge/existing.md")).unwrap(), b"target-existing");
+        assert_eq!(fs::read(target.join("冲突")).unwrap(), b"target-file");
+        assert_eq!(fs::read(target.join("冲突 (2)/x.md")).unwrap(), b"x");
+        assert!(target.join("日记/new.md").is_file());
+        assert_eq!(fs::read(target.join("日记/old.md")).unwrap(), b"diary-old");
+        assert_eq!(fs::read(target.join("日记/existing.md")).unwrap(), b"diary-existing");
+        assert_eq!(fs::read(target.join("same.md")).unwrap(), b"target-same");
+        assert!(leftover_temps(&target).is_empty());
+
+        // Junction at a directory name: rename the directory, never write through the link.
+        let link_source = dir.join("link_source");
+        let link_target = dir.join("link_target");
+        let outside = dir.join("outside");
+        let link_src_dir = TestDir { path: link_source.clone() };
+        link_src_dir.write("联接/x.md", b"linked-source");
+        fs::create_dir_all(&link_target).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        if try_create_dir_link(&link_target.join("联接"), &outside) {
+            let link_preview = analyze_import_scan(&link_source, Some(&link_target), &limits())
+                .unwrap()
+                .conflict
+                .unwrap();
+            assert_eq!(link_preview.target_unsafe_count, 1);
+            let (link_summary, _) = run_import(&link_source, &link_target, false, &limits(), &cancel);
+            assert_eq!(link_summary.renamed_dir_count, 1);
+            assert_eq!(link_summary.created_dir_count, 1);
+            assert_eq!(link_summary.imported_count, 1);
+            assert_eq!(fs::read(link_target.join("联接 (2)/x.md")).unwrap(), b"linked-source");
+            assert!(!outside.join("x.md").exists());
+            assert!(fs::symlink_metadata(link_target.join("联接")).is_ok());
+        }
+    }
+
+    #[test]
+    fn execute_name_conflict_exhaustion_continues_batch() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("a.md", b"a");
+        src_dir.write("b.md", b"b");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("a.md"), b"existing").unwrap();
+        let mut limits = limits();
+        limits.max_conflict_index = 1;
+        let cancel = AtomicBool::new(false);
+        let (summary, _) = run_import(&source, &target, false, &limits, &cancel);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].rel_path, "a.md");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::NameConflict);
+        assert_eq!(summary.failed[0].message, "目标位置同名项目过多，无法自动重命名");
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read(target.join("b.md")).unwrap(), b"b");
+        assert_eq!(fs::read(target.join("a.md")).unwrap(), b"existing");
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    struct UnsupportedOps;
+
+    impl ImportOps for UnsupportedOps {
+        fn link(&self, _temp: &Path, _target: &Path) -> Result<CreateOutcome, LinkError> {
+            Err(LinkError::Unsupported)
+        }
+    }
+
+    struct RaceUnsupportedOps {
+        raced: std::cell::Cell<bool>,
+    }
+
+    impl ImportOps for RaceUnsupportedOps {
+        fn link(&self, _temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+            if !self.raced.get() {
+                self.raced.set(true);
+                fs::write(target, b"racer").unwrap();
+            }
+            Err(LinkError::Unsupported)
+        }
+    }
+
+    struct FallbackErrorOps {
+        raw: i32,
+    }
+
+    impl ImportOps for FallbackErrorOps {
+        fn link(&self, _temp: &Path, _target: &Path) -> Result<CreateOutcome, LinkError> {
+            Err(LinkError::Unsupported)
+        }
+
+        fn write_chunk(&self, file: &mut File, chunk: &[u8], phase: CopyPhase) -> io::Result<()> {
+            if phase == CopyPhase::Fallback {
+                Err(io::Error::from_raw_os_error(self.raw))
+            } else {
+                file.write_all(chunk)
+            }
+        }
+    }
+
+    struct AlreadyExistsRaceOps {
+        raced: std::cell::Cell<bool>,
+    }
+
+    impl ImportOps for AlreadyExistsRaceOps {
+        fn link(&self, temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+            if !self.raced.get() {
+                self.raced.set(true);
+                fs::write(target, b"racer").unwrap();
+                return Ok(CreateOutcome::AlreadyExists);
+            }
+            publish_new_file_link(temp, target)
+        }
+    }
+
+    struct DeleteOtherOps {
+        other: PathBuf,
+        done: std::cell::Cell<bool>,
+    }
+
+    impl ImportOps for DeleteOtherOps {
+        fn link(&self, temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+            if !self.done.get() {
+                self.done.set(true);
+                let _ = fs::remove_file(&self.other);
+            }
+            publish_new_file_link(temp, target)
+        }
+    }
+
+    struct DiskFullSecondWriteOps {
+        writes: std::cell::Cell<usize>,
+    }
+
+    impl ImportOps for DiskFullSecondWriteOps {
+        fn link(&self, temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+            publish_new_file_link(temp, target)
+        }
+
+        fn write_chunk(&self, file: &mut File, chunk: &[u8], _phase: CopyPhase) -> io::Result<()> {
+            let count = self.writes.get();
+            self.writes.set(count + 1);
+            if count >= 1 {
+                return Err(io::Error::from_raw_os_error(112));
+            }
+            file.write_all(chunk)
+        }
+    }
+
+    struct ReplaceParentOps {
+        outside: PathBuf,
+        linked: std::cell::Cell<bool>,
+    }
+
+    impl ImportOps for ReplaceParentOps {
+        fn link(&self, temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+            publish_new_file_link(temp, target)
+        }
+
+        fn before_file(&self, rel: &str, _source: &Path, target_parent: &Path) {
+            if rel == "sub/x.md" && !self.linked.get() {
+                let _ = fs::remove_dir_all(target_parent);
+                if try_create_dir_link(target_parent, &self.outside) {
+                    self.linked.set(true);
+                }
+            }
+        }
+    }
+
+    fn run_with_ops(
+        source: &Path,
+        target: &Path,
+        skip_existing: bool,
+        limits: &ImportLimits,
+        cancel: &AtomicBool,
+        ops: &dyn ImportOps,
+    ) -> ImportSummary {
+        let mut progress = |_payload: ImportProgress| {};
+        execute_import_with_ops(
+            source,
+            target,
+            "job-ops",
+            skip_existing,
+            limits,
+            cancel,
+            &mut progress,
+            ops,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fallback_success_race_and_failure_cleanup_classification() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("a.md", b"fallback-content");
+        fs::create_dir_all(&target).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let summary = run_with_ops(&source, &target, false, &limits(), &cancel, &UnsupportedOps);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.renamed_count, 0);
+        assert_eq!(fs::read(target.join("a.md")).unwrap(), b"fallback-content");
+        assert!(leftover_temps(&target).is_empty());
+
+        let target_race = dir.join("target_race");
+        fs::create_dir_all(&target_race).unwrap();
+        let ops = RaceUnsupportedOps {
+            raced: std::cell::Cell::new(false),
+        };
+        let summary = run_with_ops(&source, &target_race, false, &limits(), &cancel, &ops);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.renamed_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(fs::read(target_race.join("a.md")).unwrap(), b"racer");
+        assert_eq!(fs::read(target_race.join("a (2).md")).unwrap(), b"fallback-content");
+        assert!(leftover_temps(&target_race).is_empty());
+
+        for (index, (raw, expected_code)) in
+            [(206, ImportFailureCode::PathTooLong), (123, ImportFailureCode::InvalidName), (5, ImportFailureCode::IoError)]
+                .iter()
+                .enumerate()
+        {
+            let target_fail = dir.path().join(format!("target_fail{index}"));
+            fs::create_dir_all(&target_fail).unwrap();
+            let ops = FallbackErrorOps { raw: *raw };
+            let summary = run_with_ops(&source, &target_fail, false, &limits(), &cancel, &ops);
+            assert_eq!(summary.imported_count, 0);
+            assert_eq!(summary.failed_count, 1);
+            assert_eq!(summary.failed[0].rel_path, "a.md");
+            assert_eq!(summary.failed[0].code, *expected_code);
+            assert_eq!(summary.not_processed_count, 0);
+            assert!(!target_fail.join("a.md").exists());
+            assert!(!target_fail.join("a (2).md").exists());
+            assert!(leftover_temps(&target_fail).is_empty());
+        }
+    }
+
+    #[test]
+    fn fallback_disk_full_aborts_batch_and_removes_partial_target() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("a.md", b"fallback-disk-full");
+        fs::create_dir_all(&target).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = FallbackErrorOps { raw: 112 };
+        let summary = run_with_ops(&source, &target, false, &limits(), &cancel, &ops);
+        assert!(!summary.cancelled);
+        assert_eq!(summary.aborted_reason, Some(ImportAbortReason::DiskFull));
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.bytes_copied, 0);
+        assert_eq!(summary.not_processed_count, 1);
+        assert!(!target.join("a.md").exists());
+        assert!(!target.join("a (2).md").exists());
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn publish_race_already_exists_with_and_without_skip_existing() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("a.md", b"source");
+        let cancel = AtomicBool::new(false);
+
+        let target_skip = dir.join("target_skip");
+        fs::create_dir_all(&target_skip).unwrap();
+        let ops = AlreadyExistsRaceOps {
+            raced: std::cell::Cell::new(false),
+        };
+        let summary = run_with_ops(&source, &target_skip, true, &limits(), &cancel, &ops);
+        assert_eq!(summary.skipped_existing_count, 1);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(fs::read(target_skip.join("a.md")).unwrap(), b"racer");
+        assert!(!target_skip.join("a (2).md").exists());
+        assert!(leftover_temps(&target_skip).is_empty());
+
+        let target_copy = dir.join("target_copy");
+        fs::create_dir_all(&target_copy).unwrap();
+        let ops = AlreadyExistsRaceOps {
+            raced: std::cell::Cell::new(false),
+        };
+        let summary = run_with_ops(&source, &target_copy, false, &limits(), &cancel, &ops);
+        assert_eq!(summary.skipped_existing_count, 0);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.renamed_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(fs::read(target_copy.join("a.md")).unwrap(), b"racer");
+        assert_eq!(fs::read(target_copy.join("a (2).md")).unwrap(), b"source");
+        assert!(leftover_temps(&target_copy).is_empty());
+    }
+
+    #[test]
+    fn source_changed_mid_run_fails_single_file() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("a.md", b"a");
+        src_dir.write("b.md", b"b");
+        fs::create_dir_all(&target).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = DeleteOtherOps {
+            other: source.join("b.md"),
+            done: std::cell::Cell::new(false),
+        };
+        let summary = run_with_ops(&source, &target, false, &limits(), &cancel, &ops);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].rel_path, "b.md");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::SourceChanged);
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(target.join("a.md").is_file());
+        assert!(!target.join("b.md").exists());
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn cancel_mid_copy_cleans_temp_and_preserves_completed() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("a_small.md", b"small");
+        src_dir.write("b_large.bin", &vec![7u8; 200 * 1024]);
+        fs::create_dir_all(&target).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let summary = {
+            let mut progress = |payload: ImportProgress| {
+                if payload.phase == ImportProgressPhase::Copying
+                    && payload.current_rel_path.as_deref() == Some("b_large.bin")
+                    && payload.bytes_done > 0
+                {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                events.push(payload);
+            };
+            let link = |temp: &Path, target: &Path| publish_new_file_link(temp, target);
+            execute_import_scan(
+                &source,
+                &target,
+                "job-cancel",
+                false,
+                &limits(),
+                &cancel,
+                &mut progress,
+                &link,
+            )
+            .unwrap()
+        };
+        assert!(summary.cancelled);
+        assert!(summary.aborted_reason.is_none());
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.bytes_copied, 5);
+        assert_eq!(summary.not_processed_count, 1);
+        assert_eq!(fs::read(target.join("a_small.md")).unwrap(), b"small");
+        assert!(!target.join("b_large.bin").exists());
+        assert!(leftover_temps(&target).is_empty());
+        let last = events.last().unwrap();
+        assert_eq!(last.phase, ImportProgressPhase::Copying);
+        assert_eq!(last.processed, 1);
+        assert_eq!(last.total, 2);
+        assert!(last.current_rel_path.is_none());
+    }
+
+    #[test]
+    fn cancel_during_scan_returns_partial_summary_without_copying() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("a.md", b"a");
+        src_dir.write("b.md", b"b");
+        fs::create_dir_all(&target).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let summary = {
+            let mut progress = |payload: ImportProgress| {
+                if payload.phase == ImportProgressPhase::Scanning
+                    && payload.current_rel_path.as_deref() == Some("a.md")
+                {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                events.push(payload);
+            };
+            let link = |temp: &Path, target: &Path| publish_new_file_link(temp, target);
+            execute_import_scan(
+                &source,
+                &target,
+                "job-scan-cancel",
+                false,
+                &limits(),
+                &cancel,
+                &mut progress,
+                &link,
+            )
+            .unwrap()
+        };
+        assert!(summary.cancelled);
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.not_processed_count, 1);
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        assert!(events.iter().all(|event| event.phase == ImportProgressPhase::Scanning));
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn disk_full_mid_copy_aborts_whole_batch() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("a.md", b"aaaa");
+        src_dir.write("b.md", b"bbbb");
+        fs::create_dir_all(&target).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = DiskFullSecondWriteOps {
+            writes: std::cell::Cell::new(0),
+        };
+        let mut events = Vec::new();
+        let summary = {
+            let mut progress = |payload: ImportProgress| events.push(payload);
+            execute_import_with_ops(
+                &source,
+                &target,
+                "job-disk-full",
+                false,
+                &limits(),
+                &cancel,
+                &mut progress,
+                &ops,
+            )
+            .unwrap()
+        };
+        assert!(!summary.cancelled);
+        assert_eq!(summary.aborted_reason, Some(ImportAbortReason::DiskFull));
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.bytes_copied, 4);
+        assert_eq!(summary.not_processed_count, 1);
+        assert_eq!(fs::read(target.join("a.md")).unwrap(), b"aaaa");
+        assert!(!target.join("b.md").exists());
+        assert!(leftover_temps(&target).is_empty());
+        let last = events.last().unwrap();
+        assert_eq!(last.processed, 1);
+        assert_eq!(last.total, 2);
+    }
+
+    #[test]
+    fn target_parent_replaced_by_link_reports_target_unsafe() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let outside = dir.join("outside");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("sub/x.md", b"x");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = ReplaceParentOps {
+            outside: outside.clone(),
+            linked: std::cell::Cell::new(false),
+        };
+        let summary = run_with_ops(&source, &target, false, &limits(), &cancel, &ops);
+        if !ops.linked.get() {
+            return;
+        }
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed[0].rel_path, "sub/x.md");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::TargetUnsafe);
+        assert_eq!(summary.not_processed_count, 0);
+        assert!(!outside.join("x.md").exists());
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn progress_throttle_emits_first_and_interval_boundaries() {
+        let base = Instant::now();
+        let mut throttle = ProgressThrottle::new(Duration::from_millis(100));
+        assert!(throttle.should_emit(base));
+        assert!(!throttle.should_emit(base + Duration::from_millis(50)));
+        assert!(throttle.should_emit(base + Duration::from_millis(100)));
+        assert!(!throttle.should_emit(base + Duration::from_millis(150)));
+        assert!(throttle.should_emit(base + Duration::from_millis(200)));
+        throttle.reset();
+        assert!(throttle.should_emit(base + Duration::from_millis(201)));
+        throttle.force(base + Duration::from_millis(300));
+        assert!(!throttle.should_emit(base + Duration::from_millis(350)));
+        assert!(throttle.should_emit(base + Duration::from_millis(400)));
+        let mut zero = ProgressThrottle::new(Duration::ZERO);
+        assert!(zero.should_emit(base));
+        assert!(zero.should_emit(base));
+    }
+
+    #[test]
+    fn relations_and_invalid_directories_are_rejected() {
+        let dir = TestDir::new();
+        let root = dir.join("root");
+        fs::create_dir_all(root.join("inner/deeper")).unwrap();
+        let inner_path = root.join("inner");
+        let deeper = root.join("inner/deeper");
+
+        let err = validate_source_target(&root, Some(&inner_path)).unwrap_err();
+        match err {
+            AppError::Import(message) => assert_eq!(message, IMPORT_ERR_TARGET_INSIDE_SOURCE),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let err = validate_source_target(&deeper, Some(&root)).unwrap_err();
+        match err {
+            AppError::Import(message) => assert_eq!(message, IMPORT_ERR_SOURCE_INSIDE_TARGET),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let err = validate_source_target(&root.join("inner/.."), Some(&root)).unwrap_err();
+        match err {
+            AppError::Import(message) => assert_eq!(message, IMPORT_ERR_SAME_DIR),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let missing_source = dir.join("missing-source");
+        match validate_source_target(&missing_source, None).unwrap_err() {
+            AppError::Import(message) => assert!(message.contains("来源文件夹不存在")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let missing_target = dir.join("missing-target");
+        match validate_source_target(&root, Some(&missing_target)).unwrap_err() {
+            AppError::Import(message) => assert!(message.contains("目标文件夹不存在")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let file_path = dir.join("not-a-dir.txt");
+        fs::write(&file_path, b"x").unwrap();
+        match validate_source_target(&file_path, None).unwrap_err() {
+            AppError::Import(message) => assert!(message.contains("不是文件夹")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        match validate_source_target(&root, Some(&file_path)).unwrap_err() {
+            AppError::Import(message) => assert!(message.contains("目标文件夹不存在或不是文件夹")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn symlink_and_junction_sources_are_skipped() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let outside = dir.join("outside");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("normal.md", b"normal");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.md"), b"secret").unwrap();
+        let file_link_made = try_create_file_symlink(&source.join("linked.md"), &outside.join("secret.md"));
+        let dir_link_made = try_create_dir_link(&source.join("linkdir"), &outside);
+        if !file_link_made && !dir_link_made {
+            return;
+        }
+        fs::create_dir_all(&target).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (summary, _) = run_import(&source, &target, false, &limits(), &cancel);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        let symlink_skips = summary
+            .skipped
+            .iter()
+            .filter(|entry| entry.reason == ImportSkipReason::Symlink)
+            .count();
+        assert_eq!(symlink_skips, usize::from(file_link_made) + usize::from(dir_link_made));
+        assert_eq!(fs::read(target.join("normal.md")).unwrap(), b"normal");
+        assert!(!target.join("linked.md").exists());
+        assert!(!target.join("linkdir").exists());
+        assert_eq!(fs::read(outside.join("secret.md")).unwrap(), b"secret");
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    fn run_plan_with_ctx(
+        source: &Path,
+        target: &Path,
+        plan: ImportPlan,
+        max_failed: usize,
+        cancel: &AtomicBool,
+        link: &dyn Fn(&Path, &Path) -> Result<CreateOutcome, LinkError>,
+    ) -> ImportSummary {
+        let source_canon = fs::canonicalize(source).unwrap();
+        let target_canon = fs::canonicalize(target).unwrap();
+        let mut progress = |_: ImportProgress| {};
+        let ops = LinkOps { link };
+        let tracker = ProgressTracker::new("job-plan", Duration::ZERO, &mut progress);
+        let mut dir_targets = HashMap::new();
+        dir_targets.insert(String::new(), target_canon.clone());
+        let mut ctx = ExecCtx {
+            plan,
+            source: &source_canon,
+            target: &target_canon,
+            source_key: path_key(&source_canon),
+            target_key: path_key(&target_canon),
+            job_id: "job-plan",
+            skip_existing: false,
+            cancel,
+            ops: &ops,
+            tracker,
+            namer: ImportNamer::new(20),
+            dir_targets,
+            prefailed: HashSet::new(),
+            failed: FailureCollector::new(max_failed),
+            processed: 0,
+            imported: 0,
+            renamed: 0,
+            renamed_dir: 0,
+            created_dir: 0,
+            merged_dir: 0,
+            skipped_existing: 0,
+            bytes_copied: 0,
+            cancelled: false,
+            aborted_reason: None,
+            stop: false,
+            buffer: vec![0u8; COPY_CHUNK_BYTES],
+        };
+        ctx.process_files();
+        ctx.into_summary()
+    }
+
+    #[test]
+    fn unsafe_plan_names_fail_invalid_name_without_blocking_others() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src = TestDir { path: source.clone() };
+        src.write("good.md", b"good");
+        fs::create_dir_all(&target).unwrap();
+        let plan = ImportPlan {
+            kind: ImportKind::Markdown,
+            dirs: Vec::new(),
+            files: vec![
+                PlanFile {
+                    rel_path: "bad:name.md".into(),
+                    size: 1,
+                    safe: false,
+                },
+                PlanFile {
+                    rel_path: "good.md".into(),
+                    size: 4,
+                    safe: true,
+                },
+                PlanFile {
+                    rel_path: "CON".into(),
+                    size: 0,
+                    safe: false,
+                },
+            ],
+            skipped: Vec::new(),
+            skipped_total: 0,
+            skipped_truncated: false,
+            scan_truncated: false,
+            cancelled: false,
+            items_visited: 3,
+        };
+        let cancel = AtomicBool::new(false);
+        let link = |temp: &Path, target: &Path| publish_new_file_link(temp, target);
+        let summary = run_plan_with_ctx(&source, &target, plan, MAX_FAILED_LIST, &cancel, &link);
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 2);
+        assert_eq!(summary.failed.len(), 2);
+        assert_eq!(summary.failed[0].rel_path, "bad:name.md");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::InvalidName);
+        assert_eq!(summary.failed[0].message, "文件名不合法");
+        assert_eq!(summary.failed[1].rel_path, "CON");
+        assert_eq!(summary.failed[1].code, ImportFailureCode::InvalidName);
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read(target.join("good.md")).unwrap(), b"good");
+        assert!(!target.join("CON").exists());
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn failed_list_is_capped_and_flagged_truncated() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let plan = ImportPlan {
+            kind: ImportKind::Markdown,
+            dirs: Vec::new(),
+            files: vec![
+                PlanFile {
+                    rel_path: "bad:1.md".into(),
+                    size: 0,
+                    safe: false,
+                },
+                PlanFile {
+                    rel_path: "bad:2.md".into(),
+                    size: 0,
+                    safe: false,
+                },
+                PlanFile {
+                    rel_path: "bad:3.md".into(),
+                    size: 0,
+                    safe: false,
+                },
+            ],
+            skipped: Vec::new(),
+            skipped_total: 0,
+            skipped_truncated: false,
+            scan_truncated: false,
+            cancelled: false,
+            items_visited: 3,
+        };
+        let cancel = AtomicBool::new(false);
+        let link = |temp: &Path, target: &Path| publish_new_file_link(temp, target);
+        let summary = run_plan_with_ctx(&source, &target, plan, 2, &cancel, &link);
+        assert_eq!(summary.failed_count, 3);
+        assert_eq!(summary.failed.len(), 2);
+        assert!(summary.failed_truncated);
+        assert_eq!(summary.failed[0].rel_path, "bad:1.md");
+        assert_eq!(summary.failed[1].rel_path, "bad:2.md");
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(summary.imported_count, 0);
+    }
+}

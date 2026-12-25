@@ -251,6 +251,42 @@ pub async fn pick_restore_folder(
     Ok(grant_chosen_with(&state, chosen, false)?.map(|result| result.path))
 }
 
+#[tauri::command]
+pub async fn pick_import_source_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<AuthorizedPath>, AppError> {
+    let dialog_app = app.clone();
+    let chosen = run_dialog(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .set_title("选择要导入的文件夹")
+            .blocking_pick_folder()
+            .and_then(|picked| picked.into_path().ok())
+    })
+    .await?;
+    grant_chosen_with(&state, chosen, false)
+}
+
+#[tauri::command]
+pub async fn pick_import_target_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<AuthorizedPath>, AppError> {
+    let dialog_app = app.clone();
+    let chosen = run_dialog(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .set_title("选择导入目标文件夹")
+            .blocking_pick_folder()
+            .and_then(|picked| picked.into_path().ok())
+    })
+    .await?;
+    grant_chosen_with(&state, chosen, false)
+}
+
 /// Save dialog for an untitled buffer. A name without an extension gets
 /// `.md` appended (the buffer is a Markdown document by default). The
 /// frontend may pass a full suggested path when a folder is open; split it

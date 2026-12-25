@@ -56,6 +56,8 @@ pub enum AppError {
     InvalidComment(String),
     #[error("Comment not found: {0}")]
     CommentNotFound(String),
+    #[error("{0}")]
+    Import(String),
 }
 
 #[derive(Serialize)]
@@ -101,6 +103,7 @@ impl Serialize for AppError {
             AppError::ExportConflict(_) => ("EXPORT_CONFLICT", None),
             AppError::InvalidComment(_) => ("INVALID_COMMENT", None),
             AppError::CommentNotFound(_) => ("COMMENT_NOT_FOUND", None),
+            AppError::Import(_) => ("IMPORT_ERROR", None),
         };
         let payload = SerializedError {
             code,
@@ -173,6 +176,14 @@ mod tests {
         let value = serde_json::to_value(AppError::NameConflict).unwrap();
         assert_eq!(value["code"], "NAME_CONFLICT");
         assert_eq!(value["message"], "目标位置同名项目过多，无法自动重命名");
+        assert!(value["diskSha256"].is_null());
+    }
+
+    #[test]
+    fn import_error_serializes_with_stable_code_and_chinese_detail() {
+        let value = serde_json::to_value(AppError::Import("来源文件夹不存在或已被移除".into())).unwrap();
+        assert_eq!(value["code"], "IMPORT_ERROR");
+        assert_eq!(value["message"], "来源文件夹不存在或已被移除");
         assert!(value["diskSha256"].is_null());
     }
 }
