@@ -58,9 +58,13 @@ pub(crate) fn canonical_zip_target_candidate(raw: &Path) -> Result<PathBuf, AppE
 
 /// Reject an existing final component that is a directory, symbolic link/
 /// junction, or special file. Missing targets are allowed (they will be
-/// created by the atomic publication).
-pub(crate) fn validate_existing_zip_target_candidate(candidate: &Path) -> Result<(), AppError> {
-    match fs::symlink_metadata(candidate) {
+/// created by the atomic publication); any other metadata failure is reported
+/// as an export error instead of being mistaken for a missing target.
+pub(crate) fn validate_zip_target_metadata(
+    candidate: &Path,
+    metadata: std::io::Result<fs::Metadata>,
+) -> Result<(), AppError> {
+    match metadata {
         Ok(meta) if metadata_is_link(&meta) || meta.file_type().is_symlink() => Err(
             AppError::InvalidPath(format!("Target is a symbolic link: {}", candidate.display())),
         ),
@@ -72,8 +76,20 @@ pub(crate) fn validate_existing_zip_target_candidate(candidate: &Path) -> Result
             "Target is not a regular file: {}",
             candidate.display()
         ))),
-        Ok(_) | Err(_) => Ok(()),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AppError::Export(format!(
+            "无法检查目标位置：{}（{err}）",
+            candidate.display()
+        ))),
     }
+}
+
+/// Reject an existing final component that is a directory, symbolic link/
+/// junction, or special file. Missing targets are allowed (they will be
+/// created by the atomic publication).
+pub(crate) fn validate_existing_zip_target_candidate(candidate: &Path) -> Result<(), AppError> {
+    validate_zip_target_metadata(candidate, fs::symlink_metadata(candidate))
 }
 
 /// Resolve and validate the source and target paths for an export request.
@@ -480,25 +496,82 @@ mod tests {
         if try_create_dir_link(&link_parent, &source) {
             let target = link_parent.join("out.zip");
             let mut allowed = allowed_for(&[&source]);
-            let _ = allowed.grant_export_target(&target);
+            let granted = allowed.grant_export_target(&target).is_ok();
             let err = resolve_folder_zip_paths(
                 &allowed,
                 &source.to_string_lossy(),
                 &target.to_string_lossy(),
             );
-            // grant_export_target itself may refuse/skip; when it granted, resolve must reject.
-            if let Err(err) = err {
+            let err = match err {
+                Ok(resolved) => panic!(
+                    "junction parent into source must be rejected, resolved to {}",
+                    resolved.target.display()
+                ),
+                Err(err) => err,
+            };
+            if granted {
+                match &err {
+                    AppError::Export(message) => {
+                        assert_eq!(message, FOLDER_ZIP_INSIDE_SOURCE_MESSAGE, "{err:?}");
+                    }
+                    other => panic!(
+                        "expected inside-source Export error, got {other:?}"
+                    ),
+                }
                 let code = serde_json::to_value(&err).unwrap()["code"].clone();
-                assert!(
-                    code == "EXPORT_ERROR" || code == "PATH_OUTSIDE_WORKSPACE" || code == "INVALID_PATH",
+                assert_eq!(code, "EXPORT_ERROR", "unexpected code {code:?} ({err:?})");
+            } else {
+                // grant_export_target could not authorize the target, so the
+                // authorization gate rejects it before the relation check.
+                let code = serde_json::to_value(&err).unwrap()["code"].clone();
+                assert_eq!(
+                    code, "PATH_OUTSIDE_WORKSPACE",
                     "unexpected code {code:?} ({err:?})"
                 );
-                if let AppError::Export(message) = &err {
-                    assert_eq!(message, FOLDER_ZIP_INSIDE_SOURCE_MESSAGE);
-                }
             }
         } else {
             assert_symlink_decision_fallback();
+        }
+    }
+
+    #[test]
+    fn validate_zip_target_metadata_distinguishes_not_found_from_other_errors() {
+        let candidate = PathBuf::from("somewhere").join("out.zip");
+        let candidate_display = candidate.display().to_string();
+
+        validate_zip_target_metadata(
+            &candidate,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing target",
+            )),
+        )
+        .unwrap();
+
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            let err = validate_zip_target_metadata(
+                &candidate,
+                Err(std::io::Error::new(kind, "sharing violation")),
+            )
+            .unwrap_err();
+            let code = serde_json::to_value(&err).unwrap()["code"].clone();
+            assert_eq!(code, "EXPORT_ERROR", "unexpected code {code:?} ({err:?})");
+            let message = export_err_message(err);
+            assert!(
+                message.starts_with("无法检查目标位置："),
+                "unexpected message {message}"
+            );
+            assert!(
+                message.contains(&candidate_display),
+                "message must include the target path: {message}"
+            );
+            assert!(
+                message.contains("sharing violation"),
+                "message must include the underlying error: {message}"
+            );
         }
     }
 

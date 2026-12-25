@@ -890,9 +890,10 @@ fn copy_entry_data<W: Write>(
 /// Stream the planned entries into a `ZipWriter` backed by `writer`.
 ///
 /// Returns the truthful counters gathered so far together with the stop
-/// reason, if any. On cancellation, disk-full or a fatal error the caller must
-/// drop the writer without calling `ZipWriter::finish` (we never do), so no
-/// central directory is written and the guarded temp file is deleted.
+/// reason, if any. On cancellation, disk-full or a fatal error this function
+/// skips `ZipWriter::finish` and drops the writer; the guarded temp file is
+/// deleted and never published. `ZipWriter`'s `Drop` may still attempt a
+/// finalize pass, but it only ever writes into that doomed temp file.
 pub fn write_folder_zip<W: Write + Seek>(
     writer: W,
     plan: &FolderZipPlan,
@@ -1108,8 +1109,14 @@ pub fn write_folder_zip<W: Write + Seek>(
             }
         }
     } else {
-        // Cancellation / disk-full / fatal: intentionally drop the ZipWriter
-        // without finish() so no central directory or EOCD is emitted.
+        // Cancellation / disk-full / fatal: do not call finish() here. The
+        // temporary file is owned by TempFileGuard and is deleted without
+        // being published. Note that zip 9.9.0's ZipWriter::drop may still
+        // attempt finalize() when the writer was never finished: any central
+        // directory/EOCD it writes only lands in that soon-deleted temporary
+        // file, and on disk-full the crate may log to stderr
+        // (`ZipWriter::drop: failed to finalize archive: …`). Never rely on
+        // Drop to publish any content.
         drop(zip);
     }
     progress.current_rel = None;
