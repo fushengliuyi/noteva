@@ -34,7 +34,11 @@ interface RenderProps {
   externalDropActive?: boolean;
   dragImportJob?: DragImportJobState | null;
   onCancelDragImport?: () => void;
-  expandDirRequest?: { relPath: string; seq: number } | null;
+  expandDirRequest?: {
+    folderPath: string;
+    relPath: string;
+    seq: number;
+  } | null;
 }
 
 function makeElement(props: RenderProps = {}) {
@@ -216,13 +220,17 @@ describe("Sidebar external drop (#48)", () => {
     });
     const strip = container.querySelector<HTMLDivElement>(".drag-import-strip")!;
     expect(strip).toBeTruthy();
-    expect(strip.getAttribute("role")).toBe("progressbar");
-    expect(strip.getAttribute("aria-valuetext")).toBe("正在扫描来源…");
-    expect(strip.hasAttribute("aria-valuenow")).toBe(false);
-    expect(strip.hasAttribute("aria-valuemax")).toBe(false);
+    expect(strip.getAttribute("role")).toBeNull();
+    const track = strip.querySelector<HTMLSpanElement>(".drag-import-track")!;
+    expect(track.getAttribute("role")).toBe("progressbar");
+    expect(track.getAttribute("aria-valuetext")).toBe("正在扫描来源…");
+    expect(track.hasAttribute("aria-valuenow")).toBe(false);
+    expect(track.hasAttribute("aria-valuemax")).toBe(false);
     expect(strip.getAttribute("title")).toBe("sub/file.md");
     expect(strip.textContent).toContain("正在扫描来源…");
     const cancel = strip.querySelector<HTMLButtonElement>(".drag-import-cancel")!;
+    expect(cancel.parentElement).toBe(strip);
+    expect(track.contains(cancel)).toBe(false);
     expect(cancel.textContent).toBe("取消");
     expect(cancel.disabled).toBe(false);
     act(() => cancel.click());
@@ -243,10 +251,11 @@ describe("Sidebar external drop (#48)", () => {
       },
     });
     let strip = container.querySelector<HTMLDivElement>(".drag-import-strip")!;
-    expect(strip.getAttribute("aria-valuemin")).toBe("0");
-    expect(strip.getAttribute("aria-valuemax")).toBe("10");
-    expect(strip.getAttribute("aria-valuenow")).toBe("3");
-    expect(strip.hasAttribute("aria-valuetext")).toBe(false);
+    let track = strip.querySelector<HTMLSpanElement>(".drag-import-track")!;
+    expect(track.getAttribute("aria-valuemin")).toBe("0");
+    expect(track.getAttribute("aria-valuemax")).toBe("10");
+    expect(track.getAttribute("aria-valuenow")).toBe("3");
+    expect(track.hasAttribute("aria-valuetext")).toBe(false);
     expect(strip.textContent).toContain("正在导入「docs」 3/10");
     const fill = strip.querySelector<HTMLSpanElement>(".drag-import-bar > span")!;
     expect(fill.style.width).toBe("30%");
@@ -264,7 +273,10 @@ describe("Sidebar external drop (#48)", () => {
       },
     });
     strip = container.querySelector<HTMLDivElement>(".drag-import-strip")!;
+    track = strip.querySelector<HTMLSpanElement>(".drag-import-track")!;
     const cancel = strip.querySelector<HTMLButtonElement>(".drag-import-cancel")!;
+    expect(cancel.parentElement).toBe(strip);
+    expect(track.contains(cancel)).toBe(false);
     expect(cancel.textContent).toBe("正在取消…");
     expect(cancel.disabled).toBe(true);
   });
@@ -273,8 +285,35 @@ describe("Sidebar external drop (#48)", () => {
     render();
     expect(container.textContent).not.toContain("deep.md");
 
-    render({ expandDirRequest: { relPath: "docs/nested", seq: 1 } });
+    render({
+      expandDirRequest: {
+        folderPath: "f:/notes/",
+        relPath: "docs/nested",
+        seq: 1,
+      },
+    });
     expect(container.textContent).toContain("a.md");
     expect(container.textContent).toContain("deep.md");
+  });
+
+  it("drops a leftover expandDirRequest scoped to another folder after remount", () => {
+    render();
+    expect(container.textContent).not.toContain("a.md");
+
+    act(() => root.unmount());
+    container.remove();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    render({
+      expandDirRequest: {
+        folderPath: "F:/Other",
+        relPath: "docs/nested",
+        seq: 7,
+      },
+    });
+    expect(container.textContent).not.toContain("a.md");
+    expect(container.textContent).not.toContain("deep.md");
   });
 });

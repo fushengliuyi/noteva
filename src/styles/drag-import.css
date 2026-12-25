@@ -158,6 +158,14 @@
   container-type: inline-size;
 }
 
+.drag-import-track {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
 .drag-import-strip .spinner {
   flex-shrink: 0;
   width: 12px;

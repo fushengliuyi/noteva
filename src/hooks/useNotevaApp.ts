@@ -434,6 +434,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   const [dragImportJob, setDragImportJob] =
     useState<DragImportJobState | null>(null);
   const [expandDirRequest, setExpandDirRequest] = useState<{
+    folderPath: string;
     relPath: string;
     seq: number;
   } | null>(null);
@@ -1116,6 +1117,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
                 const node = findTreeNodeByRelPath(scan.nodes, expandRel);
                 if (node?.isDir) {
                   setExpandDirRequest((prev) => ({
+                    folderPath: currentFolder.path,
                     relPath: expandRel,
                     seq: (prev?.seq ?? 0) + 1,
                   }));

@@ -54,6 +54,7 @@ import {
   type SidebarSortPrefs,
 } from "../core/fileTreeSort";
 import { compactPath, joinFolderPath, parentDirOf } from "../core/paths";
+import { normalizeImportPath } from "../core/importWizard";
 import {
   DRAG_IMPORT_COPY,
   type DragImportJobState,
@@ -118,7 +119,11 @@ interface SidebarProps {
   dragImportJob?: DragImportJobState | null;
   onCancelDragImport?: () => void;
   /** Auto-expand a collapsed target directory after a drop import finishes. */
-  expandDirRequest?: { relPath: string; seq: number } | null;
+  expandDirRequest?: {
+    folderPath: string;
+    relPath: string;
+    seq: number;
+  } | null;
 }
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]);
@@ -312,6 +317,15 @@ function SidebarComponent({
     if (!expandDirRequest || expandDirRequest.seq === handledExpandSeqRef.current) {
       return;
     }
+    const sameFolder =
+      !!folderPath &&
+      !!expandDirRequest.folderPath &&
+      normalizeImportPath(folderPath) ===
+        normalizeImportPath(expandDirRequest.folderPath);
+    if (!sameFolder) {
+      handledExpandSeqRef.current = expandDirRequest.seq;
+      return;
+    }
     const relPath = expandDirRequest.relPath.replace(/\\/g, "/");
     if (!relPath) {
       handledExpandSeqRef.current = expandDirRequest.seq;
@@ -335,7 +349,7 @@ function SidebarComponent({
       }
       return next;
     });
-  }, [expandDirRequest, tree, visibleTree]);
+  }, [expandDirRequest, folderPath, tree, visibleTree]);
 
   const normalizedActive = (activePath ?? "").replace(/\\/g, "/").toLowerCase();
   const isActive = (relPath: string) => {
@@ -1255,52 +1269,56 @@ function SidebarComponent({
         {dragImportJob && (
           <div
             className="drag-import-strip"
-            role="progressbar"
-            aria-label={DRAG_IMPORT_COPY.progress.ariaLabel}
-            aria-valuemin={dragImportJob.phase === "copying" ? 0 : undefined}
-            aria-valuemax={
-              dragImportJob.phase === "copying" ? dragImportJob.total : undefined
-            }
-            aria-valuenow={
-              dragImportJob.phase === "copying"
-                ? dragImportJob.processed
-                : undefined
-            }
-            aria-valuetext={
-              dragImportJob.phase === "scanning"
-                ? DRAG_IMPORT_COPY.progress.scanning
-                : undefined
-            }
             title={dragImportJob.currentRelPath ?? undefined}
           >
-            {dragImportJob.phase === "scanning" ? (
-              <span className="spinner drag-import-spinner" aria-hidden="true" />
-            ) : (
-              <span className="drag-import-bar" aria-hidden="true">
-                <span
-                  style={{
-                    width: `${
-                      dragImportJob.total > 0
-                        ? Math.min(
-                            100,
-                            Math.max(
-                              0,
-                              (dragImportJob.processed / dragImportJob.total) * 100,
-                            ),
-                          )
-                        : 0
-                    }%`,
-                  }}
-                />
+            <span
+              className="drag-import-track"
+              role="progressbar"
+              aria-label={DRAG_IMPORT_COPY.progress.ariaLabel}
+              aria-valuemin={dragImportJob.phase === "copying" ? 0 : undefined}
+              aria-valuemax={
+                dragImportJob.phase === "copying" ? dragImportJob.total : undefined
+              }
+              aria-valuenow={
+                dragImportJob.phase === "copying"
+                  ? dragImportJob.processed
+                  : undefined
+              }
+              aria-valuetext={
+                dragImportJob.phase === "scanning"
+                  ? DRAG_IMPORT_COPY.progress.scanning
+                  : undefined
+              }
+            >
+              {dragImportJob.phase === "scanning" ? (
+                <span className="spinner drag-import-spinner" aria-hidden="true" />
+              ) : (
+                <span className="drag-import-bar" aria-hidden="true">
+                  <span
+                    style={{
+                      width: `${
+                        dragImportJob.total > 0
+                          ? Math.min(
+                              100,
+                              Math.max(
+                                0,
+                                (dragImportJob.processed / dragImportJob.total) * 100,
+                              ),
+                            )
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </span>
+              )}
+              <span className="drag-import-text">
+                {dragImportJob.phase === "scanning"
+                  ? DRAG_IMPORT_COPY.progress.scanning
+                  : `${DRAG_IMPORT_COPY.progress.copying(dragImportJob.destName)} ${DRAG_IMPORT_COPY.progress.counter(
+                      dragImportJob.processed,
+                      dragImportJob.total,
+                    )}`}
               </span>
-            )}
-            <span className="drag-import-text">
-              {dragImportJob.phase === "scanning"
-                ? DRAG_IMPORT_COPY.progress.scanning
-                : `${DRAG_IMPORT_COPY.progress.copying(dragImportJob.destName)} ${DRAG_IMPORT_COPY.progress.counter(
-                    dragImportJob.processed,
-                    dragImportJob.total,
-                  )}`}
             </span>
             <button
               type="button"

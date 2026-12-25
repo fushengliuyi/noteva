@@ -94,6 +94,12 @@ export const DRAG_IMPORT_COPY = {
     failedPart: (count: number) => `${fmt(count)} 个失败`,
     foldersOnly: (count: number, destName: string) =>
       `已在「${destName}」创建 ${fmt(count)} 个文件夹`,
+    foldersOnlyMixed: (
+      count: number,
+      destName: string,
+      parts: readonly string[],
+    ) =>
+      `已在「${destName}」创建 ${fmt(count)} 个文件夹（${parts.join("，")}）`,
     foldersOnlyMergedDetail: (merged: number) =>
       `（合并 ${fmt(merged)} 个文件夹）`,
     allSkipped: (destName: string) => `未导入任何项目到「${destName}」`,
@@ -313,13 +319,35 @@ export function buildDragImportToast(
   }
 
   if (summary.createdDirCount > 0) {
-    const detail =
-      summary.mergedDirCount > 0
-        ? copy.foldersOnlyMergedDetail(summary.mergedDirCount)
-        : undefined;
+    const skipped = summary.skippedCount;
+    const failed = summary.failedCount;
+    if (skipped === 0 && failed === 0) {
+      const detail =
+        summary.mergedDirCount > 0
+          ? copy.foldersOnlyMergedDetail(summary.mergedDirCount)
+          : undefined;
+      return {
+        type: "success",
+        message: copy.foldersOnly(summary.createdDirCount, destName),
+        ...(detail ? { detail } : {}),
+      };
+    }
+    const parts: string[] = [];
+    if (renamed > 0) parts.push(copy.renamedPart(renamed));
+    if (skipped > 0) parts.push(copy.skippedPart(skipped));
+    if (failed > 0) parts.push(copy.failedPart(failed));
+    const detailParts: string[] = [];
+    if (summary.mergedDirCount > 0) {
+      detailParts.push(copy.foldersOnlyMergedDetail(summary.mergedDirCount));
+    }
+    if (failed > 0) {
+      const failureDetail = firstFailureDetail(summary);
+      if (failureDetail) detailParts.push(failureDetail);
+    }
+    const detail = detailParts.length > 0 ? detailParts.join("；") : undefined;
     return {
-      type: "success",
-      message: copy.foldersOnly(summary.createdDirCount, destName),
+      type: failed > 0 ? "warning" : "success",
+      message: copy.foldersOnlyMixed(summary.createdDirCount, destName, parts),
       ...(detail ? { detail } : {}),
     };
   }

@@ -407,6 +407,70 @@ describe("buildDragImportToast", () => {
     });
   });
 
+  it("downgrades created folders with failures to warning and shows the first failure", () => {
+    expect(
+      buildDragImportToast(
+        summary({ createdDirCount: 1, failedCount: 1, failed: [FAILURE] }),
+        "资料",
+      ),
+    ).toEqual({
+      type: "warning",
+      message: "已在「资料」创建 1 个文件夹（1 个失败）",
+      detail: "如「清单/bad.md」：来源文件已变化或不存在",
+    });
+  });
+
+  it("reports created folders with skipped items as success without extra detail", () => {
+    expect(
+      buildDragImportToast(
+        summary({ createdDirCount: 1, skippedCount: 4 }),
+        "资料",
+      ),
+    ).toEqual({
+      type: "success",
+      message: "已在「资料」创建 1 个文件夹（跳过 4 项）",
+    });
+  });
+
+  it("combines rename, skip and failure parts plus merged and first-failure detail for created folders", () => {
+    expect(
+      buildDragImportToast(
+        summary({
+          createdDirCount: 1,
+          mergedDirCount: 1,
+          renamedCount: 1,
+          skippedCount: 3,
+          failedCount: 2,
+          failed: [FAILURE],
+        }),
+        "资料",
+      ),
+    ).toEqual({
+      type: "warning",
+      message:
+        "已在「资料」创建 1 个文件夹（1 个已重命名，跳过 3 项，2 个失败）",
+      detail:
+        "（合并 1 个文件夹）；如「清单/bad.md」：来源文件已变化或不存在",
+    });
+  });
+
+  it("falls back to the failure-code label for created folders when the backend message is empty", () => {
+    expect(
+      buildDragImportToast(
+        summary({
+          createdDirCount: 1,
+          failedCount: 1,
+          failed: [{ ...FAILURE, message: "  " }],
+        }),
+        "资料",
+      ),
+    ).toEqual({
+      type: "warning",
+      message: "已在「资料」创建 1 个文件夹（1 个失败）",
+      detail: "如「清单/bad.md」：来源文件已变化或不存在",
+    });
+  });
+
   it("reports a skipped-only result as warning with the skipped count", () => {
     expect(
       buildDragImportToast(
