@@ -240,9 +240,10 @@ pub fn is_reserved_windows_name(name: &str) -> bool {
 }
 
 fn segment_has_illegal_char(segment: &str) -> bool {
-    segment
-        .chars()
-        .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    segment.chars().any(|ch| {
+        (ch as u32) < 0x20
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    })
 }
 
 /// Validate a relative source path for use as a Windows/POSIX target name.
@@ -283,7 +284,16 @@ pub fn is_disk_full_error(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::StorageFull {
         return true;
     }
-    matches!(err.raw_os_error(), Some(28) | Some(112) | Some(122))
+    #[cfg(windows)]
+    {
+        // ERROR_DISK_FULL only; 28 (ENOSPC) and 122 (EDQUOT) belong to POSIX.
+        matches!(err.raw_os_error(), Some(112))
+    }
+    #[cfg(not(windows))]
+    {
+        // ENOSPC and EDQUOT only; 112 is ERROR_DISK_FULL on Windows.
+        matches!(err.raw_os_error(), Some(28) | Some(122))
+    }
 }
 
 pub fn classify_io_error(err: &io::Error) -> ImportFailureCode {
@@ -654,23 +664,25 @@ fn scan_dir(
             break;
         }
         let raw_name = entry.file_name();
+        let lossy_name = raw_name.to_string_lossy().into_owned();
+        let lossy_rel_path = join_rel(dir_rel, &lossy_name);
+        state.visited += 1;
+        let visited = state.visited;
+        (state.on_visit)(visited, Some(&lossy_rel_path));
+        if let Some(limit) = state.limits.max_scan_items {
+            if visited >= limit {
+                state.scan_truncated = true;
+            }
+        }
         let Some(name) = raw_name.to_str().map(str::to_owned) else {
             state.skipped.push(
-                join_rel(dir_rel, &raw_name.to_string_lossy()),
+                lossy_rel_path,
                 ImportSkipReason::Unreadable,
                 false,
             );
             continue;
         };
         let rel_path = join_rel(dir_rel, &name);
-        state.visited += 1;
-        let visited = state.visited;
-        (state.on_visit)(visited, Some(&rel_path));
-        if let Some(limit) = state.limits.max_scan_items {
-            if visited >= limit {
-                state.scan_truncated = true;
-            }
-        }
 
         let path = entry.path();
         let meta = match fs::symlink_metadata(&path) {
@@ -1027,8 +1039,11 @@ impl ImportNamer {
 
     pub fn next_name(&mut self, parent: &Path, display_name: &str, kind: &str) -> Result<String, AppError> {
         self.ensure_loaded(parent).map_err(AppError::Io)?;
-        let names = self.dirs.get(parent).cloned().unwrap_or_default();
-        next_free_name(&names, display_name, kind, self.max_index)
+        let names = self
+            .dirs
+            .get(parent)
+            .expect("ensure_loaded inserts the parent name set");
+        next_free_name(names, display_name, kind, self.max_index)
     }
 
     #[cfg(test)]
@@ -1194,8 +1209,16 @@ pub(crate) trait ImportOps {
         file.sync_all()
     }
 
+    /// Test seam for source file open failures.
+    fn open_source(&self, path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+
     /// Test seam invoked after target parent resolution and before safety checks.
     fn before_file(&self, _rel: &str, _source: &Path, _target_parent: &Path) {}
+
+    /// Test seam invoked before each attempt to create a renamed directory.
+    fn before_renamed_dir(&self, _rel: &str, _target_parent: &Path) {}
 }
 
 struct LinkOps<'a> {
@@ -1414,6 +1437,15 @@ impl<'a> ExecCtx<'a> {
                 .unwrap_or(dir.rel_path.as_str())
                 .to_string();
             let target_path = actual_parent.join(&dir_name);
+            if path_too_long(&target_path) {
+                self.prefail_subtree(
+                    &dir.rel_path,
+                    ImportFailureCode::PathTooLong,
+                    None,
+                    &dir.rel_path,
+                );
+                continue;
+            }
             match fs::create_dir(&target_path) {
                 Ok(()) => {
                     self.created_dir += 1;
@@ -1445,6 +1477,16 @@ impl<'a> ExecCtx<'a> {
                         }
                     };
                     loop {
+                        self.ops.before_renamed_dir(&dir.rel_path, &actual_parent);
+                        if !self.parent_within_root(&actual_parent, &self.target_key) {
+                            self.prefail_subtree(
+                                &dir.rel_path,
+                                ImportFailureCode::TargetUnsafe,
+                                None,
+                                &dir.rel_path,
+                            );
+                            break;
+                        }
                         let candidate_path = actual_parent.join(&chosen);
                         if path_too_long(&candidate_path) {
                             self.prefail_subtree(
@@ -1637,10 +1679,12 @@ impl<'a> ExecCtx<'a> {
         }
 
         // Step 3: open source.
-        let mut source_file = match File::open(&source_path) {
+        let mut source_file = match self.ops.open_source(&source_path) {
             Ok(file) => file,
             Err(err) => {
-                let code = classify_io_error(&err);
+                // Source-open failures are always read-side errors; classify_io_error is
+                // reserved for target/publish write errors.
+                let code = ImportFailureCode::IoError;
                 self.record_failure(&rel, code, failure_message(code, Some(&err.to_string())));
                 self.finish_file(&rel);
                 return;
@@ -1831,6 +1875,7 @@ impl<'a> ExecCtx<'a> {
             &actual_parent,
             &original_name,
             &start_candidate,
+            written,
         );
     }
 
@@ -1841,11 +1886,18 @@ impl<'a> ExecCtx<'a> {
         actual_parent: &Path,
         original_name: &str,
         start_candidate: &str,
+        temp_peak: u64,
     ) {
         let mut candidate = start_candidate.to_string();
         let result = loop {
             if self.request_cancel() {
                 break FallbackResult::Cancelled;
+            }
+            if !self.parent_within_root(actual_parent, &self.target_key) {
+                break FallbackResult::Failed {
+                    code: ImportFailureCode::TargetUnsafe,
+                    detail: None,
+                };
             }
             if is_reserved_windows_name(&candidate) {
                 break FallbackResult::Failed {
@@ -1891,7 +1943,7 @@ impl<'a> ExecCtx<'a> {
                 }
             };
             let mut target_guard = CreatedTargetGuard::new(candidate_path.clone());
-            let mut src = match File::open(source_path) {
+            let mut src = match self.ops.open_source(source_path) {
                 Ok(file) => file,
                 Err(err) => {
                     drop(target_file);
@@ -1921,7 +1973,9 @@ impl<'a> ExecCtx<'a> {
                         {
                             Ok(()) => {
                                 bytes = bytes.saturating_add(n as u64);
-                                self.emit_chunk(rel, bytes);
+                                // Replaying the source must not move bytesDone backward
+                                // relative to the temp-phase peak already reported.
+                                self.emit_chunk(rel, bytes.max(temp_peak));
                             }
                             Err(err) => {
                                 if is_disk_full_error(&err) {
@@ -2281,6 +2335,15 @@ mod tests {
         }
     }
 
+    /// Native disk-full raw error code for the current platform.
+    fn disk_full_raw_os_error() -> i32 {
+        if cfg!(windows) {
+            112
+        } else {
+            28
+        }
+    }
+
     fn limits() -> ImportLimits {
         ImportLimits {
             max_file_bytes: MAX_IMPORT_FILE_BYTES,
@@ -2351,6 +2414,8 @@ mod tests {
             "a.b.c",
             "COM0",
             "LPT10",
+            "del\u{007f}.md",
+            "c1\u{0085}.md",
         ] {
             assert!(validate_rel_segments(good), "expected valid: {good}");
         }
@@ -2383,7 +2448,7 @@ mod tests {
             "bad>name.md",
             "bad|name.md",
             "ctrl\u{0007}.md",
-            "del\u{007f}.md",
+            "ctrl\u{001f}.md",
             "folder/..",
             "folder/.",
         ] {
@@ -2393,9 +2458,22 @@ mod tests {
 
     #[test]
     fn io_error_classification_and_messages() {
-        assert!(is_disk_full_error(&io::Error::from_raw_os_error(112)));
-        assert!(is_disk_full_error(&io::Error::from_raw_os_error(28)));
-        assert!(is_disk_full_error(&io::Error::from_raw_os_error(122)));
+        assert!(is_disk_full_error(&io::Error::new(
+            io::ErrorKind::StorageFull,
+            "disk full"
+        )));
+        #[cfg(windows)]
+        {
+            assert!(is_disk_full_error(&io::Error::from_raw_os_error(112)));
+            assert!(!is_disk_full_error(&io::Error::from_raw_os_error(28)));
+            assert!(!is_disk_full_error(&io::Error::from_raw_os_error(122)));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!is_disk_full_error(&io::Error::from_raw_os_error(112)));
+            assert!(is_disk_full_error(&io::Error::from_raw_os_error(28)));
+            assert!(is_disk_full_error(&io::Error::from_raw_os_error(122)));
+        }
         assert!(!is_disk_full_error(&io::Error::from_raw_os_error(5)));
         assert_eq!(
             classify_io_error(&io::Error::from_raw_os_error(123)),
@@ -2655,6 +2733,58 @@ mod tests {
             vec![".hidden01".to_string(), ".hidden02".to_string()]
         );
         assert_eq!(analysis.markdown_count, 0);
+    }
+
+    #[cfg(windows)]
+    fn non_utf8_entry_name() -> std::ffi::OsString {
+        use std::os::windows::ffi::OsStringExt;
+        // Leading '0' sorts before "z.md"; the lone surrogate makes to_str() fail.
+        std::ffi::OsString::from_wide(&[0x0030, 0xD800, 0x002E, 0x006D, 0x0064])
+    }
+
+    #[cfg(unix)]
+    fn non_utf8_entry_name() -> std::ffi::OsString {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![b'0', 0xFF, b'.', b'm', b'd'])
+    }
+
+    #[test]
+    fn scan_visits_non_utf8_entries_before_skipping_unreadable() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let raw_name = non_utf8_entry_name();
+        if let Err(err) = fs::write(source.join(&raw_name), b"x") {
+            eprintln!(
+                "skipping non-UTF-8 entry assertions: filesystem rejected the name: {err}"
+            );
+            return;
+        }
+        fs::write(source.join("z.md"), b"z").unwrap();
+        let mut limits = limits();
+        limits.max_scan_items = Some(1);
+        let mut visits: Vec<(usize, Option<String>)> = Vec::new();
+        let mut on_visit = |visited: usize, rel: Option<&str>| {
+            visits.push((visited, rel.map(str::to_owned)));
+        };
+        let plan =
+            scan_import_plan(&source, ImportKind::Markdown, &limits, None, &mut on_visit).unwrap();
+        assert_eq!(plan.items_visited, 1);
+        assert!(plan.scan_truncated);
+        assert!(plan.files.is_empty());
+        assert_eq!(plan.skipped_total, 1);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].reason, ImportSkipReason::Unreadable);
+        assert_eq!(
+            plan.skipped[0].rel_path,
+            raw_name.to_string_lossy().into_owned()
+        );
+        assert_eq!(visits.len(), 1);
+        assert_eq!(visits[0].0, 1);
+        assert_eq!(
+            visits[0].1.as_deref(),
+            Some(plan.skipped[0].rel_path.as_str())
+        );
     }
 
     #[test]
@@ -3104,7 +3234,7 @@ mod tests {
             let count = self.writes.get();
             self.writes.set(count + 1);
             if count >= 1 {
-                return Err(io::Error::from_raw_os_error(112));
+                return Err(io::Error::from_raw_os_error(disk_full_raw_os_error()));
             }
             file.write_all(chunk)
         }
@@ -3127,6 +3257,59 @@ mod tests {
                     self.linked.set(true);
                 }
             }
+        }
+    }
+
+    struct ReplaceParentOnLinkOps {
+        outside: PathBuf,
+        linked: std::cell::Cell<bool>,
+    }
+
+    impl ImportOps for ReplaceParentOnLinkOps {
+        fn link(&self, _temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+            if !self.linked.get() {
+                if let Some(parent) = target.parent() {
+                    let _ = fs::remove_dir_all(parent);
+                    if try_create_dir_link(parent, &self.outside) {
+                        self.linked.set(true);
+                    }
+                }
+            }
+            Err(LinkError::Unsupported)
+        }
+    }
+
+    struct ReplaceParentBeforeRenamedDirOps {
+        outside: PathBuf,
+        linked: std::cell::Cell<bool>,
+    }
+
+    impl ImportOps for ReplaceParentBeforeRenamedDirOps {
+        fn link(&self, temp: &Path, target: &Path) -> Result<CreateOutcome, LinkError> {
+            publish_new_file_link(temp, target)
+        }
+
+        fn before_renamed_dir(&self, rel: &str, target_parent: &Path) {
+            if rel == "parent/sub" && !self.linked.get() {
+                let _ = fs::remove_dir_all(target_parent);
+                if try_create_dir_link(target_parent, &self.outside) {
+                    self.linked.set(true);
+                }
+            }
+        }
+    }
+
+    struct SourceOpenErrorOps {
+        raw: i32,
+    }
+
+    impl ImportOps for SourceOpenErrorOps {
+        fn link(&self, _temp: &Path, _target: &Path) -> Result<CreateOutcome, LinkError> {
+            Err(LinkError::Unsupported)
+        }
+
+        fn open_source(&self, _path: &Path) -> io::Result<File> {
+            Err(io::Error::from_raw_os_error(self.raw))
         }
     }
 
@@ -3211,7 +3394,9 @@ mod tests {
         src_dir.write("a.md", b"fallback-disk-full");
         fs::create_dir_all(&target).unwrap();
         let cancel = AtomicBool::new(false);
-        let ops = FallbackErrorOps { raw: 112 };
+        let ops = FallbackErrorOps {
+            raw: disk_full_raw_os_error(),
+        };
         let summary = run_with_ops(&source, &target, false, &limits(), &cancel, &ops);
         assert!(!summary.cancelled);
         assert_eq!(summary.aborted_reason, Some(ImportAbortReason::DiskFull));
@@ -3448,6 +3633,144 @@ mod tests {
     }
 
     #[test]
+    fn fallback_rechecks_parent_before_create_when_parent_replaced_by_link() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let outside = dir.join("outside");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("sub/x.md", b"x");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = ReplaceParentOnLinkOps {
+            outside: outside.clone(),
+            linked: std::cell::Cell::new(false),
+        };
+        let summary = run_with_ops(&source, &target, false, &limits(), &cancel, &ops);
+        if !ops.linked.get() {
+            eprintln!(
+                "skipping fallback parent replacement assertions: directory link unavailable"
+            );
+            return;
+        }
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed[0].rel_path, "sub/x.md");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::TargetUnsafe);
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(!outside.join("x.md").exists());
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn process_dirs_rechecks_parent_before_renamed_dir_create() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let outside = dir.join("outside");
+        let src_dir = TestDir { path: source.clone() };
+        src_dir.write("parent/sub/x.md", b"x");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(target.join("parent")).unwrap();
+        fs::write(target.join("parent/sub"), b"occupies the dir name").unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ops = ReplaceParentBeforeRenamedDirOps {
+            outside: outside.clone(),
+            linked: std::cell::Cell::new(false),
+        };
+        let summary = run_with_ops(&source, &target, false, &limits(), &cancel, &ops);
+        if !ops.linked.get() {
+            eprintln!(
+                "skipping renamed-dir parent replacement assertions: directory link unavailable"
+            );
+            return;
+        }
+        assert_eq!(summary.imported_count, 0);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed[0].rel_path, "parent/sub/x.md");
+        assert_eq!(summary.failed[0].code, ImportFailureCode::TargetUnsafe);
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.renamed_dir_count, 0);
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(leftover_temps(&target).is_empty());
+    }
+
+    #[test]
+    fn fallback_progress_bytes_done_does_not_move_backward() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let src_dir = TestDir { path: source.clone() };
+        let payload = vec![9u8; COPY_CHUNK_BYTES * 3 + 17];
+        src_dir.write("big.bin", &payload);
+        fs::create_dir_all(&target).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let summary = {
+            let mut progress = |event: ImportProgress| events.push(event);
+            execute_import_with_ops(
+                &source,
+                &target,
+                "job-fallback-progress",
+                false,
+                &limits(),
+                &cancel,
+                &mut progress,
+                &UnsupportedOps,
+            )
+            .unwrap()
+        };
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.bytes_copied, payload.len() as u64);
+        assert_eq!(fs::read(target.join("big.bin")).unwrap().len(), payload.len());
+        let done: Vec<u64> = events
+            .iter()
+            .filter(|event| {
+                event.phase == ImportProgressPhase::Copying
+                    && event.current_rel_path.as_deref() == Some("big.bin")
+            })
+            .map(|event| event.bytes_done)
+            .collect();
+        assert!(!done.is_empty());
+        assert!(
+            done.windows(2).all(|pair| pair[0] <= pair[1]),
+            "bytes_done regressed: {done:?}"
+        );
+        assert_eq!(*done.last().unwrap(), payload.len() as u64);
+    }
+
+    #[test]
+    fn source_open_failure_always_reports_io_error() {
+        for raw in [123, 206] {
+            let dir = TestDir::new();
+            let source = dir.join("source");
+            let target = dir.join("target");
+            let src_dir = TestDir { path: source.clone() };
+            src_dir.write("a.md", b"a");
+            fs::create_dir_all(&target).unwrap();
+            let cancel = AtomicBool::new(false);
+            let ops = SourceOpenErrorOps { raw };
+            let summary = run_with_ops(&source, &target, false, &limits(), &cancel, &ops);
+            assert_eq!(summary.imported_count, 0, "raw {raw}");
+            assert_eq!(summary.failed_count, 1, "raw {raw}");
+            assert_eq!(summary.failed[0].rel_path, "a.md");
+            assert_eq!(
+                summary.failed[0].code,
+                ImportFailureCode::IoError,
+                "raw {raw}"
+            );
+            assert_eq!(summary.not_processed_count, 0, "raw {raw}");
+            assert!(fs::read_dir(&target).unwrap().next().is_none(), "raw {raw}");
+            assert!(leftover_temps(&target).is_empty(), "raw {raw}");
+        }
+    }
+
+    #[test]
     fn progress_throttle_emits_first_and_interval_boundaries() {
         let base = Instant::now();
         let mut throttle = ProgressThrottle::new(Duration::from_millis(100));
@@ -3587,6 +3910,7 @@ mod tests {
             stop: false,
             buffer: vec![0u8; COPY_CHUNK_BYTES],
         };
+        ctx.process_dirs();
         ctx.process_files();
         ctx.into_summary()
     }
@@ -3687,5 +4011,46 @@ mod tests {
         assert_eq!(summary.failed[1].rel_path, "bad:2.md");
         assert_eq!(summary.not_processed_count, 0);
         assert_eq!(summary.imported_count, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_dirs_prechecks_long_path_before_first_create() {
+        let dir = TestDir::new();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let long_dir = "d".repeat(200);
+        let long_file = format!("{long_dir}/note.md");
+        let plan = ImportPlan {
+            kind: ImportKind::Markdown,
+            dirs: vec![PlanDir {
+                rel_path: long_dir.clone(),
+                depth: 1,
+                safe: true,
+            }],
+            files: vec![PlanFile {
+                rel_path: long_file.clone(),
+                size: 1,
+                safe: true,
+            }],
+            skipped: Vec::new(),
+            skipped_total: 0,
+            skipped_truncated: false,
+            scan_truncated: false,
+            cancelled: false,
+            items_visited: 2,
+        };
+        let cancel = AtomicBool::new(false);
+        let link = |temp: &Path, target: &Path| publish_new_file_link(temp, target);
+        let summary = run_plan_with_ctx(&source, &target, plan, MAX_FAILED_LIST, &cancel, &link);
+        assert_eq!(summary.created_dir_count, 0);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.failed[0].rel_path, long_file);
+        assert_eq!(summary.failed[0].code, ImportFailureCode::PathTooLong);
+        assert_eq!(summary.not_processed_count, 0);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        assert!(leftover_temps(&target).is_empty());
     }
 }

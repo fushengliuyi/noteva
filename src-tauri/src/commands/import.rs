@@ -615,10 +615,14 @@ mod tests {
         let permission = target_precheck_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         let message = import_err_message(permission);
         assert!(message.contains("目标文件夹不可写或无权限"), "got {message}");
-        let disk_full = target_precheck_error(std::io::Error::from_raw_os_error(112));
+        let disk_full_raw = if cfg!(windows) { 112 } else { 28 };
+        let disk_full = target_precheck_error(std::io::Error::from_raw_os_error(disk_full_raw));
         let message = import_err_message(disk_full);
         assert!(message.contains("目标磁盘空间不足"), "got {message}");
-        let serialized = serde_json::to_value(target_precheck_error(std::io::Error::from_raw_os_error(112))).unwrap();
+        let serialized = serde_json::to_value(target_precheck_error(
+            std::io::Error::from_raw_os_error(disk_full_raw),
+        ))
+        .unwrap();
         assert_eq!(serialized["code"], "IMPORT_ERROR");
         let missing = dir.join("missing");
         assert!(precheck_target_writable(&missing).is_err());
