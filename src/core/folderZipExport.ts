@@ -105,11 +105,13 @@ export const FOLDER_ZIP_SKIP_LABELS: Record<FolderZipSkipReason, string> = {
 export function formatByteSize(bytes: number): string {
   const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
   if (safe < 1024) return `${Math.round(safe)} B`;
-  if (safe < 1024 * 1024) return `${(safe / 1024).toFixed(1)} KB`;
-  if (safe < 1024 * 1024 * 1024) {
-    return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+  if (safe < 1024 * 1024) {
+    return `${(Math.floor((safe / 1024) * 10) / 10).toFixed(1)} KB`;
   }
-  return `${(safe / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (safe < 1024 * 1024 * 1024) {
+    return `${(Math.floor((safe / (1024 * 1024)) * 10) / 10).toFixed(1)} MB`;
+  }
+  return `${(Math.floor((safe / (1024 * 1024 * 1024)) * 100) / 100).toFixed(2)} GB`;
 }
 
 export function defaultZipFileName(folderName: string): string {
@@ -178,10 +180,14 @@ export function buildFolderZipToast(
     };
   }
   if (!hasContent) {
+    const detail =
+      summary.ignoredCount > 0
+        ? `${copy.emptyFolderDetail}${copy.ignoredSuffix(summary.ignoredCount)}`
+        : copy.emptyFolderDetail;
     return {
       type: "success",
       message: copy.emptyFolder(folderName, zipName),
-      detail: copy.emptyFolderDetail,
+      detail,
     };
   }
   return {

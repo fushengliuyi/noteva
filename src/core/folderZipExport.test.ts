@@ -64,9 +64,10 @@ describe("folderZipExport formatting helpers", () => {
     expect(formatByteSize(1023)).toBe("1023 B");
     expect(formatByteSize(1024)).toBe("1.0 KB");
     expect(formatByteSize(1536)).toBe("1.5 KB");
-    expect(formatByteSize(1024 * 1024 - 1)).toBe("1024.0 KB");
+    expect(formatByteSize(1024 * 1024 - 1)).toBe("1023.9 KB");
     expect(formatByteSize(1024 * 1024)).toBe("1.0 MB");
     expect(formatByteSize(1.5 * 1024 * 1024)).toBe("1.5 MB");
+    expect(formatByteSize(1024 * 1024 * 1024 - 1)).toBe("1023.9 MB");
     expect(formatByteSize(1024 * 1024 * 1024)).toBe("1.00 GB");
     expect(formatByteSize(2.5 * 1024 * 1024 * 1024)).toBe("2.50 GB");
     expect(formatByteSize(-1)).toBe("0 B");
@@ -118,6 +119,44 @@ describe("buildFolderZipToast", () => {
       message: "已导出空文件夹「空目录」到「空目录.zip」",
       detail: "ZIP 内仅包含根目录条目",
     });
+  });
+
+  it("reports ignored items when a folder only contains ignored entries", () => {
+    const toast = buildFolderZipToast(
+      summary({
+        filesCount: 0,
+        dirsCount: 0,
+        skippedCount: 0,
+        skipped: [],
+        ignoredCount: 3,
+      }),
+      "空目录",
+      "空目录.zip",
+    );
+    expect(toast).toEqual({
+      type: "success",
+      message: "已导出空文件夹「空目录」到「空目录.zip」",
+      detail: "ZIP 内仅包含根目录条目；另有 3 个忽略项未包含",
+    });
+  });
+
+  it("groups ignored counts with thousands separators for ignored-only folders", () => {
+    const toast = buildFolderZipToast(
+      summary({
+        filesCount: 0,
+        dirsCount: 0,
+        skippedCount: 0,
+        skipped: [],
+        ignoredCount: 1500,
+      }),
+      "空目录",
+      "空目录.zip",
+    );
+    expect(toast.type).toBe("success");
+    expect(toast.message).toBe("已导出空文件夹「空目录」到「空目录.zip」");
+    expect(toast.detail).toBe(
+      "ZIP 内仅包含根目录条目；另有 1,500 个忽略项未包含",
+    );
   });
 
   it("lists the first skipped entry and appends ignored and truncation suffixes", () => {
@@ -286,9 +325,10 @@ describe("folderZipErrorMessage", () => {
     expect(
       folderZipErrorMessage({
         code: "PATH_OUTSIDE_WORKSPACE",
-        message: "target target access denied",
+        message:
+          "Path access denied outside authorized workspace: F:/Notes/out.zip",
       }),
-    ).toBe("目标位置未获得授权，请重新选择保存位置");
+    ).toBe("没有权限访问该文件夹，请重新打开文件夹后再试");
   });
 
   it("maps invalid path errors to target invalid by default", () => {
