@@ -25,6 +25,8 @@ pub struct AppState {
     pub pending_open_paths: Mutex<Vec<String>>,
     /// Cancel flags for in-flight import jobs, keyed by `jobId`.
     pub import_jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Cancel flags for in-flight folder ZIP export jobs, keyed by `jobId`.
+    pub export_jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 /// Runs in the running instance when another Noteva process starts
@@ -109,6 +111,7 @@ pub fn run() {
                 allowed: Mutex::new(allowed),
                 pending_open_paths: Mutex::new(pending),
                 import_jobs: Mutex::new(HashMap::new()),
+                export_jobs: Mutex::new(HashMap::new()),
             });
             // Sweep expired entries, orphan payloads, and stale `.staging/`
             // contents off the UI thread. Errors are logged, never fatal.
@@ -160,6 +163,7 @@ pub fn run() {
             commands::picker::pick_save_location,
             commands::picker::pick_export_html_location,
             commands::picker::pick_export_markdown_location,
+            commands::picker::pick_folder_zip_location,
             commands::picker::authorize_path,
             commands::window::open_new_window,
             commands::paths::take_pending_open_paths,
@@ -210,6 +214,8 @@ pub fn run() {
             commands::import::execute_import,
             commands::import::import_paths_into_folder,
             commands::import::cancel_import,
+            commands::export_zip::export_folder_zip,
+            commands::export_zip::cancel_export_zip,
             commands::trash::trash_entry,
             commands::trash::list_trash,
             commands::trash::restore_trash,

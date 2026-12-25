@@ -5,8 +5,12 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::allowed::{same_path, AllowedPaths};
+use crate::commands::export_zip::{
+    canonical_zip_target_candidate, validate_existing_zip_target_candidate,
+};
 use crate::error::AppError;
 use crate::fs::export_md::{list_asset_names, EXPORT_ASSETS_DIR};
+use crate::fs::folder_zip::{path_is_same_or_inside, FOLDER_ZIP_INSIDE_SOURCE_MESSAGE};
 use crate::security::display_root_path;
 use crate::AppState;
 
@@ -483,6 +487,125 @@ pub async fn pick_export_markdown_location(
     }))
 }
 
+/// Suggested starting directory for the folder-ZIP save dialog: the source
+/// folder's parent (e.g. `D:\Notes\日志` → `D:\Notes`). Drive roots and UNC
+/// roots return `None` so the dialog keeps its last-used directory instead of
+/// suggesting the source itself.
+pub(crate) fn suggested_export_directory(source_dir: &Path) -> Option<PathBuf> {
+    let cleaned = display_root_path(source_dir);
+    let parent = Path::new(&cleaned).parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(parent.to_path_buf())
+}
+
+/// Split the suggested folder-ZIP file name for the save dialog. A name
+/// without any extension gets `.zip` appended; a full path keeps its parent
+/// as the dialog's starting directory, otherwise the source folder's parent
+/// is suggested (drive root / UNC root: no `set_directory`).
+pub(crate) fn folder_zip_dialog_suggestion(
+    default_name: &str,
+    source_dir: &Path,
+) -> (String, Option<PathBuf>) {
+    let suggested = if Path::new(default_name).extension().is_some() {
+        default_name.to_string()
+    } else {
+        format!("{default_name}.zip")
+    };
+    let suggested_path = Path::new(&suggested);
+    let file_name = suggested_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| suggested.clone());
+    let directory = suggested_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_path_buf())
+        .or_else(|| suggested_export_directory(source_dir));
+    (file_name, directory)
+}
+
+/// Reject targets that are the source folder itself or live inside it (the
+/// picker's allow-list must never receive such a path). Shared by the dialog
+/// command and its unit tests. Caller still needs `grant_export_target`.
+pub(crate) fn reject_folder_zip_inside_source(
+    candidate: &Path,
+    source_canon: &Path,
+) -> Result<(), AppError> {
+    if path_is_same_or_inside(candidate, source_canon) {
+        return Err(AppError::Export(
+            FOLDER_ZIP_INSIDE_SOURCE_MESSAGE.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and authorize the save-dialog result for the folder ZIP export:
+/// missing extension becomes `.zip`, parent must exist, the final path must
+/// not be a directory/symlink, the relation check runs BEFORE
+/// `grant_export_target`, and only the exact target file is granted.
+pub(crate) fn finalize_folder_zip_choice(
+    allowed: &mut AllowedPaths,
+    source_canon: &Path,
+    chosen: Option<PathBuf>,
+) -> Result<Option<AuthorizedPath>, AppError> {
+    let Some(mut path) = chosen else {
+        return Ok(None);
+    };
+    if path.extension().is_none() {
+        path.set_extension("zip");
+    }
+    let candidate = canonical_zip_target_candidate(&path)?;
+    reject_folder_zip_inside_source(&candidate, source_canon)?;
+    validate_existing_zip_target_candidate(&candidate)?;
+    let canon = allowed.grant_export_target(&candidate)?;
+    Ok(Some(authorized_from(&canon)))
+}
+
+/// Save dialog for folder → ZIP export. The source folder must already be
+/// authorized and be a directory; the selected target extension defaults to
+/// `.zip`, targets inside the source folder are rejected before granting, and
+/// only the exact target file is granted (never its parent folder).
+#[tauri::command]
+pub async fn pick_folder_zip_location(
+    app: AppHandle,
+    default_name: String,
+    source_dir: String,
+    state: State<'_, AppState>,
+) -> Result<Option<AuthorizedPath>, AppError> {
+    let source_canon = {
+        let allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        let source = allowed.ensure(Path::new(&source_dir))?;
+        if !source.is_dir() {
+            return Err(AppError::Export("文件夹不存在或不是目录".to_string()));
+        }
+        source
+    };
+
+    let (file_name, directory) = folder_zip_dialog_suggestion(&default_name, &source_canon);
+    let dialog_app = app.clone();
+    let chosen = run_dialog(move || {
+        let mut dialog = dialog_app
+            .dialog()
+            .file()
+            .set_title("导出文件夹为 ZIP")
+            .add_filter("ZIP 压缩包", &["zip"])
+            .add_filter("所有文件", &["*"])
+            .set_file_name(file_name);
+        if let Some(directory) = directory {
+            dialog = dialog.set_directory(directory);
+        }
+        dialog
+            .blocking_save_file()
+            .and_then(|picked| picked.into_path().ok())
+    })
+    .await?;
+
+    let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+    finalize_folder_zip_choice(&mut allowed, &source_canon, chosen)
+}
+
 /// Re-authorize a path the frontend already knows about (folder-tree click,
 /// recent entry, search result). Trust is NOT granted on request: the path
 /// must either already be covered by this session's allow-list or appear in
@@ -550,9 +673,11 @@ pub async fn authorize_path(
 mod tests {
     use super::{
         authorize_regular_request, authorize_symlink_request, final_is_symlink,
+        finalize_folder_zip_choice, folder_zip_dialog_suggestion, suggested_export_directory,
     };
     use crate::allowed::AllowedPaths;
     use crate::error::AppError;
+    use crate::fs::folder_zip::FOLDER_ZIP_INSIDE_SOURCE_MESSAGE;
     use crate::security::display_root_path;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -770,6 +895,224 @@ mod tests {
         assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
 
         remove_link(&dir_link);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_zip_dialog_suggestion_appends_zip_only_when_no_extension() {
+        let root = temp_dir();
+        let notes = root.join("Notes");
+        let source = notes.join("日志");
+        fs::create_dir_all(&source).unwrap();
+        let source_canon = fs::canonicalize(&source).unwrap();
+        let expected_parent = Some(PathBuf::from(display_root_path(
+            &fs::canonicalize(&notes).unwrap(),
+        )));
+
+        assert_eq!(
+            folder_zip_dialog_suggestion("notes", &source_canon),
+            ("notes.zip".into(), expected_parent.clone())
+        );
+        assert_eq!(
+            folder_zip_dialog_suggestion("notes.zip", &source_canon),
+            ("notes.zip".into(), expected_parent.clone())
+        );
+        assert_eq!(
+            folder_zip_dialog_suggestion("notes.bak", &source_canon),
+            ("notes.bak".into(), expected_parent.clone())
+        );
+        // A default name carrying its own parent keeps that parent.
+        let (name, dir) = folder_zip_dialog_suggestion("sub/notes", &source_canon);
+        assert_eq!(name, "notes.zip");
+        assert_eq!(dir, Some(PathBuf::from("sub")));
+
+        // Drive root / filesystem root / UNC root suggest nothing.
+        assert_eq!(suggested_export_directory(Path::new("/")), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(suggested_export_directory(Path::new("D:\\")), None);
+            assert_eq!(suggested_export_directory(Path::new("D:/")), None);
+            assert_eq!(suggested_export_directory(Path::new("\\\\srv\\share")), None);
+            assert_eq!(
+                suggested_export_directory(Path::new("D:\\Notes")),
+                Some(PathBuf::from("D:\\"))
+            );
+            assert_eq!(
+                suggested_export_directory(Path::new("\\\\srv\\share\\logs")),
+                Some(PathBuf::from("\\\\srv\\share"))
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_zip_finalize_cancel_returns_none_without_grants() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let source_canon = fs::canonicalize(&source).unwrap();
+        let mut allowed = AllowedPaths::default();
+
+        let result = finalize_folder_zip_choice(&mut allowed, &source_canon, None).unwrap();
+        assert!(result.is_none());
+        assert!(!allowed.is_allowed(&root.join("anything.zip")));
+        assert!(allowed.folder_roots().is_empty());
+        assert!(allowed.granted_files().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_zip_finalize_appends_zip_and_grants_exact_target_only() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let source_canon = fs::canonicalize(&source).unwrap();
+        let mut allowed = AllowedPaths::default();
+
+        let chosen = root.join("export");
+        let authorized = finalize_folder_zip_choice(&mut allowed, &source_canon, Some(chosen))
+            .unwrap()
+            .unwrap();
+        let expected = root.join("export.zip");
+        let expected_canon = fs::canonicalize(&root).unwrap().join("export.zip");
+        assert_eq!(authorized.path, display_root_path(&expected_canon));
+        assert_eq!(authorized.name, "export.zip");
+        assert!(!authorized.is_dir);
+        assert!(allowed.is_allowed(&expected));
+        assert!(allowed.ensure(&expected).is_ok());
+        // The parent directory and the extension-less spelling are not granted.
+        assert!(!allowed.is_allowed(&root.join("export")));
+        assert!(!allowed.is_allowed(&root.join("other.zip")));
+        assert!(!allowed.is_allowed(&root));
+        assert!(allowed.folder_roots().is_empty());
+        assert!(allowed.ensure(&root.join("other.zip")).is_err());
+
+        // An explicit extension is kept as-is.
+        let explicit = root.join("export.bak");
+        let authorized = finalize_folder_zip_choice(&mut allowed, &source_canon, Some(explicit.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(authorized.name, "export.bak");
+        assert!(allowed.is_allowed(&explicit));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_zip_finalize_allows_sibling_of_source_folder() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let source_canon = fs::canonicalize(&source).unwrap();
+        let mut allowed = AllowedPaths::default();
+
+        let sibling = root.join("source.zip");
+        let authorized = finalize_folder_zip_choice(&mut allowed, &source_canon, Some(sibling.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(authorized.name, "source.zip");
+        assert!(allowed.is_allowed(&sibling));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_zip_finalize_rejects_inside_or_equal_source_before_granting() {
+        let root = temp_dir();
+        let source = root.join("source");
+        let nested = source.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let source_canon = fs::canonicalize(&source).unwrap();
+        let mut allowed = AllowedPaths::default();
+
+        for chosen in [source.join("out.zip"), nested.join("out.zip")] {
+            let err = finalize_folder_zip_choice(&mut allowed, &source_canon, Some(chosen.clone()))
+                .unwrap_err();
+            match err {
+                AppError::Export(message) => {
+                    assert_eq!(message, FOLDER_ZIP_INSIDE_SOURCE_MESSAGE);
+                }
+                other => panic!("expected Export, got {other:?}"),
+            }
+            assert!(!allowed.is_allowed(&chosen));
+        }
+        assert!(allowed.granted_files().is_empty());
+        assert!(allowed.folder_roots().is_empty());
+
+        // A source folder whose own name ends in `.zip` is still rejected when
+        // picked as the target (relation check runs before metadata validation).
+        let zip_named_source = root.join("pack.zip");
+        fs::create_dir_all(&zip_named_source).unwrap();
+        let zip_source_canon = fs::canonicalize(&zip_named_source).unwrap();
+        let err = finalize_folder_zip_choice(
+            &mut allowed,
+            &zip_source_canon,
+            Some(zip_named_source.clone()),
+        )
+        .unwrap_err();
+        match err {
+            AppError::Export(message) => {
+                assert_eq!(message, FOLDER_ZIP_INSIDE_SOURCE_MESSAGE);
+            }
+            other => panic!("expected Export, got {other:?}"),
+        }
+        assert!(allowed.granted_files().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_zip_finalize_rejects_missing_parent_and_non_file_targets() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let source_canon = fs::canonicalize(&source).unwrap();
+        let mut allowed = AllowedPaths::default();
+
+        let missing_parent = root.join("missing").join("out.zip");
+        let err = finalize_folder_zip_choice(&mut allowed, &source_canon, Some(missing_parent.clone()))
+            .unwrap_err();
+        assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+        assert!(!allowed.is_allowed(&missing_parent));
+
+        let existing_dir = root.join("folder.zip");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let err = finalize_folder_zip_choice(&mut allowed, &source_canon, Some(existing_dir.clone()))
+            .unwrap_err();
+        assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+        assert!(!allowed.is_allowed(&existing_dir));
+
+        let real_target = root.join("real-target.bin");
+        fs::write(&real_target, "keep").unwrap();
+        let link = root.join("link.zip");
+        if crate::allowed::test_support::try_create_file_symlink(&link, &real_target) {
+            let err = finalize_folder_zip_choice(&mut allowed, &source_canon, Some(link.clone()))
+                .unwrap_err();
+            assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+            assert!(!allowed.is_allowed(&link));
+            assert!(!allowed.is_allowed(&real_target));
+            remove_link(&link);
+        } else {
+            crate::allowed::test_support::assert_symlink_decision_fallback();
+        }
+
+        // A Junction directory at the target is refused too.
+        let outside_dir = root.join("outside-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let junction = root.join("junction.zip");
+        if crate::allowed::test_support::try_create_dir_link(&junction, &outside_dir) {
+            let err = finalize_folder_zip_choice(&mut allowed, &source_canon, Some(junction.clone()))
+                .unwrap_err();
+            assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
+            assert!(!allowed.is_allowed(&junction));
+            remove_link(&junction);
+        }
+
+        assert!(allowed.granted_files().is_empty());
+        assert!(allowed.folder_roots().is_empty());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

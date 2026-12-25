@@ -58,6 +58,8 @@ pub enum AppError {
     CommentNotFound(String),
     #[error("{0}")]
     Import(String),
+    #[error("{0}")]
+    Export(String),
 }
 
 #[derive(Serialize)]
@@ -104,6 +106,7 @@ impl Serialize for AppError {
             AppError::InvalidComment(_) => ("INVALID_COMMENT", None),
             AppError::CommentNotFound(_) => ("COMMENT_NOT_FOUND", None),
             AppError::Import(_) => ("IMPORT_ERROR", None),
+            AppError::Export(_) => ("EXPORT_ERROR", None),
         };
         let payload = SerializedError {
             code,
@@ -176,6 +179,20 @@ mod tests {
         let value = serde_json::to_value(AppError::NameConflict).unwrap();
         assert_eq!(value["code"], "NAME_CONFLICT");
         assert_eq!(value["message"], "目标位置同名项目过多，无法自动重命名");
+        assert!(value["diskSha256"].is_null());
+    }
+
+    #[test]
+    fn export_error_serializes_with_stable_code_and_chinese_detail() {
+        let value = serde_json::to_value(AppError::Export(
+            "不能把 ZIP 保存到正在导出的文件夹内部，请选择其他位置".into(),
+        ))
+        .unwrap();
+        assert_eq!(value["code"], "EXPORT_ERROR");
+        assert_eq!(
+            value["message"],
+            "不能把 ZIP 保存到正在导出的文件夹内部，请选择其他位置"
+        );
         assert!(value["diskSha256"].is_null());
     }
 

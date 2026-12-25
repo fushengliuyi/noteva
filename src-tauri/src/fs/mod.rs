@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod atomic;
 pub mod export_md;
+pub mod folder_zip;
 pub mod ignore;
 pub mod import;
 pub mod obsidian;

@@ -355,6 +355,65 @@ where
     Ok(())
 }
 
+/// Stream into a same-directory `.noteva-tmp-<uuid>` file and publish it at
+/// `target` with the same fsync + retrying `fs::rename` semantics as
+/// [`write_bytes_atomic_with`]. The temporary file is guarded so any closure
+/// error, sync failure, or rename failure leaves no `.noteva-tmp-*` behind and
+/// never touches an existing target; only a successful rename disarms cleanup.
+pub(crate) fn write_zip_temp_publish<T>(
+    target: &Path,
+    write_temp: impl FnOnce(&mut File) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| AppError::InvalidPath(target.display().to_string()))?;
+    let temp_path = parent.join(format!(".noteva-tmp-{}", Uuid::new_v4()));
+
+    let (mut guard, value) = {
+        let mut temp_file: File = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|err| AppError::Export(format!("无法在目标位置创建文件：{err}")))?;
+        let guard = TempFileGuard::new(temp_path.clone());
+        let value = write_temp(&mut temp_file)?;
+        temp_file
+            .sync_all()
+            .map_err(|err| AppError::Export(format!("无法写入目标位置：{err}")))?;
+        drop(temp_file);
+        (guard, value)
+    };
+
+    let retry_delays_ms = [50u64, 150, 400];
+    let mut last_err = None;
+    for attempt in 0..=retry_delays_ms.len() {
+        match fs::rename(&temp_path, target) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < retry_delays_ms.len() {
+                    thread::sleep(Duration::from_millis(retry_delays_ms[attempt]));
+                }
+            }
+        }
+    }
+
+    if last_err.is_some() {
+        let name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.display().to_string());
+        return Err(AppError::Export(format!(
+            "目标文件无法写入（可能被其他程序占用或只读）：{name}"
+        )));
+    }
+    guard.disarm();
+    Ok(value)
+}
+
 /// Atomically write binary content (e.g. pasted images) without text encoding.
 pub fn write_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
     write_bytes_atomic(target, bytes)
@@ -870,6 +929,90 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(err, AppError::Io(_)));
+        assert!(!target.exists());
+        assert!(temp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_temp_publish_creates_publication_and_replaces_existing_target() {
+        let dir = fresh_dir("zip-publish-ok");
+        let target = dir.join("notes.zip");
+        fs::write(&target, b"old zip").unwrap();
+
+        let value = write_zip_temp_publish(&target, |file| {
+            file.write_all(b"new zip bytes")?;
+            file.sync_all()?;
+            Ok(42u32)
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(fs::read(&target).unwrap(), b"new zip bytes");
+        assert!(temp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+
+        // Creating the target for the first time also works.
+        let dir = fresh_dir("zip-publish-new");
+        let target = dir.join("fresh.zip");
+        write_zip_temp_publish(&target, |file| {
+            file.write_all(b"fresh")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"fresh");
+        assert!(temp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_temp_publish_closure_error_keeps_old_target_and_cleans_temp() {
+        let dir = fresh_dir("zip-publish-write-fail");
+        let target = dir.join("notes.zip");
+        fs::write(&target, b"old zip").unwrap();
+
+        let err = write_zip_temp_publish(&target, |file| -> Result<(), AppError> {
+            file.write_all(b"partial")?;
+            Err(AppError::Export("注入写入失败".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, AppError::Export(ref message) if message == "注入写入失败"));
+        assert_eq!(fs::read(&target).unwrap(), b"old zip");
+        assert!(temp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_temp_publish_rename_failure_cleans_temp_and_reports_chinese_error() {
+        let dir = fresh_dir("zip-publish-rename-fail");
+        // Renaming a regular file onto an existing directory fails on every
+        // supported platform, exercising the retry + cleanup path.
+        let target = dir.join("blocked.zip");
+        fs::create_dir(&target).unwrap();
+
+        let err = write_zip_temp_publish(&target, |file| {
+            file.write_all(b"zip body")?;
+            Ok(())
+        })
+        .unwrap_err();
+        match err {
+            AppError::Export(message) => {
+                assert!(message.contains("目标文件无法写入（可能被其他程序占用或只读）：blocked.zip"), "{message}");
+            }
+            other => panic!("expected Export error, got {other:?}"),
+        }
+        assert!(target.is_dir());
+        assert!(temp_leftovers(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+
+        // Missing parent: the temporary file cannot be created at all.
+        let dir = fresh_dir("zip-publish-no-parent");
+        let target = dir.join("missing").join("out.zip");
+        let err = write_zip_temp_publish(&target, |file| {
+            file.write_all(b"zip body")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, AppError::Export(ref message) if message.contains("无法在目标位置创建文件")), "{err:?}");
         assert!(!target.exists());
         assert!(temp_leftovers(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);

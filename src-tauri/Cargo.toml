@@ -48,3 +48,4 @@ tauri-plugin-updater = "2"
 ignore = "0.4.35"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 tauri-plugin-clipboard-manager = "2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate-flate2-zlib-rs"] }
