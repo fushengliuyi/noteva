@@ -1,6 +1,6 @@
 {
   "name": "noteva",
-  "version": "0.6.11",
+  "version": "0.6.12",
   "private": true,
   "description": "Local-first Feishu-style WYSIWYG Markdown & lightweight SQL/Python document editor",
   "type": "module",
