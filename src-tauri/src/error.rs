@@ -56,6 +56,22 @@ pub enum AppError {
     InvalidComment(String),
     #[error("Comment not found: {0}")]
     CommentNotFound(String),
+    #[error("主题标识无效：只能使用小写字母、数字和连字符，不能以连字符开头，最长 32 个字符")]
+    ThemeInvalidId,
+    #[error("找不到该主题，可能已被删除或重命名")]
+    ThemeNotFound,
+    #[error("主题文件超过 64 KiB 上限，请精简后再试")]
+    ThemeTooLarge,
+    #[error("主题文件必须是 UTF-8 编码的文本文件")]
+    ThemeInvalidEncoding,
+    #[error("{0}")]
+    ThemeInvalidText(String),
+    #[error("{0}")]
+    ThemeForbiddenRemote(String),
+    #[error("主题文件路径不安全，已拒绝操作")]
+    ThemeUnsafePath,
+    #[error("外观设置值无效")]
+    ThemeInvalidSetting,
     #[error("{0}")]
     Import(String),
     #[error("{0}")]
@@ -105,6 +121,14 @@ impl Serialize for AppError {
             AppError::ExportConflict(_) => ("EXPORT_CONFLICT", None),
             AppError::InvalidComment(_) => ("INVALID_COMMENT", None),
             AppError::CommentNotFound(_) => ("COMMENT_NOT_FOUND", None),
+            AppError::ThemeInvalidId => ("THEME_INVALID_ID", None),
+            AppError::ThemeNotFound => ("THEME_NOT_FOUND", None),
+            AppError::ThemeTooLarge => ("THEME_TOO_LARGE", None),
+            AppError::ThemeInvalidEncoding => ("THEME_INVALID_ENCODING", None),
+            AppError::ThemeInvalidText(_) => ("THEME_INVALID_TEXT", None),
+            AppError::ThemeForbiddenRemote(_) => ("THEME_FORBIDDEN_REMOTE", None),
+            AppError::ThemeUnsafePath => ("THEME_UNSAFE_PATH", None),
+            AppError::ThemeInvalidSetting => ("THEME_INVALID_SETTING", None),
             AppError::Import(_) => ("IMPORT_ERROR", None),
             AppError::Export(_) => ("EXPORT_ERROR", None),
         };
@@ -194,6 +218,58 @@ mod tests {
             "不能把 ZIP 保存到正在导出的文件夹内部，请选择其他位置"
         );
         assert!(value["diskSha256"].is_null());
+    }
+
+    #[test]
+    fn theme_errors_serialize_with_stable_codes_and_messages() {
+        let cases: Vec<(AppError, &str, &str)> = vec![
+            (
+                AppError::ThemeInvalidId,
+                "THEME_INVALID_ID",
+                "主题标识无效：只能使用小写字母、数字和连字符，不能以连字符开头，最长 32 个字符",
+            ),
+            (
+                AppError::ThemeNotFound,
+                "THEME_NOT_FOUND",
+                "找不到该主题，可能已被删除或重命名",
+            ),
+            (
+                AppError::ThemeTooLarge,
+                "THEME_TOO_LARGE",
+                "主题文件超过 64 KiB 上限，请精简后再试",
+            ),
+            (
+                AppError::ThemeInvalidEncoding,
+                "THEME_INVALID_ENCODING",
+                "主题文件必须是 UTF-8 编码的文本文件",
+            ),
+            (
+                AppError::ThemeInvalidText("自定义主题不允许包含 < 字符（第 2 行）".into()),
+                "THEME_INVALID_TEXT",
+                "自定义主题不允许包含 < 字符（第 2 行）",
+            ),
+            (
+                AppError::ThemeForbiddenRemote("自定义主题不允许 @import（第 1 行）".into()),
+                "THEME_FORBIDDEN_REMOTE",
+                "自定义主题不允许 @import（第 1 行）",
+            ),
+            (
+                AppError::ThemeUnsafePath,
+                "THEME_UNSAFE_PATH",
+                "主题文件路径不安全，已拒绝操作",
+            ),
+            (
+                AppError::ThemeInvalidSetting,
+                "THEME_INVALID_SETTING",
+                "外观设置值无效",
+            ),
+        ];
+        for (error, code, message) in cases {
+            let value = serde_json::to_value(error).unwrap();
+            assert_eq!(value["code"], code);
+            assert_eq!(value["message"], message);
+            assert!(value["diskSha256"].is_null());
+        }
     }
 
     #[test]

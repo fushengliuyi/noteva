@@ -16,6 +16,8 @@ use tauri::{Emitter, Manager, WindowEvent};
 use crate::allowed::AllowedPaths;
 use crate::storage::db::AppDb;
 
+pub const EVENT_THEME_CHANGED: &str = "app:theme-changed";
+
 pub struct AppState {
     pub db: Mutex<AppDb>,
     /// Paths the user explicitly opened in this session (editor-first trust model).
@@ -224,6 +226,15 @@ pub fn run() {
             commands::trash::cleanup_expired_trash,
             commands::trash::get_trash_settings,
             commands::trash::set_trash_settings,
+            commands::themes::get_appearance_settings,
+            commands::themes::set_appearance_settings,
+            commands::themes::list_custom_themes,
+            commands::themes::read_custom_theme,
+            commands::themes::save_custom_theme,
+            commands::themes::import_theme_css,
+            commands::themes::pick_theme_css_file,
+            commands::themes::delete_custom_theme,
+            commands::themes::open_themes_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Noteva desktop application");

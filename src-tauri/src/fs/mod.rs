@@ -7,5 +7,6 @@ pub mod import;
 pub mod obsidian;
 pub mod relocate;
 pub mod search;
+pub mod theme_css;
 pub mod tree;
 pub mod trash;
