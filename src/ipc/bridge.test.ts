@@ -974,3 +974,68 @@ describe("browser mock folder ZIP export", () => {
     expect(() => unlisten()).not.toThrow();
   });
 });
+
+describe("browser mock appearance themes", () => {
+  afterEach(() => {
+    localStorage.clear();
+  });
+
+  it("persists appearance to the mirror and legacy keys and reads it back normalized", async () => {
+    localStorage.clear();
+    expect(await ipc.getAppearanceSettings()).toBeNull();
+
+    const saved = await ipc.setAppearanceSettings({
+      preset: "craft",
+      colorScheme: "dark",
+    });
+    expect(saved).toEqual({ preset: "craft", colorScheme: "dark" });
+    expect(JSON.parse(localStorage.getItem("noteva-appearance")!)).toEqual({
+      v: 1,
+      preset: "craft",
+      colorScheme: "dark",
+    });
+    expect(localStorage.getItem("noteva-theme")).toBe("night");
+    expect(await ipc.getAppearanceSettings()).toEqual({
+      preset: "craft",
+      colorScheme: "dark",
+    });
+
+    await ipc.setAppearanceSettings({ preset: "mist", colorScheme: "light" });
+    expect(localStorage.getItem("noteva-theme")).toBe("mist");
+    await ipc.setAppearanceSettings({ preset: "paper", colorScheme: "light" });
+    expect(localStorage.getItem("noteva-theme")).toBe("paper");
+
+    localStorage.setItem("noteva-appearance", "{bad");
+    expect(await ipc.getAppearanceSettings()).toBeNull();
+    localStorage.setItem(
+      "noteva-appearance",
+      JSON.stringify({ preset: "NOPE", colorScheme: "nope" }),
+    );
+    expect(await ipc.getAppearanceSettings()).toEqual({
+      preset: "paper",
+      colorScheme: "light",
+    });
+  });
+
+  it("lists no custom themes and rejects desktop-only theme operations", async () => {
+    expect(await ipc.listCustomThemes()).toEqual({ themes: [], ignored: [] });
+    for (const call of [
+      () => ipc.readCustomTheme("custom-a"),
+      () => ipc.saveCustomTheme("custom-a", "h1 { color: red; }"),
+      () => ipc.importThemeCss("F:/themes/a.css", "custom-a"),
+      () => ipc.pickThemeCssFile(),
+      () => ipc.deleteCustomTheme("custom-a"),
+      () => ipc.openThemesDir(),
+    ]) {
+      await expect(call()).rejects.toThrow("仅在桌面版可用");
+    }
+  });
+
+  it("returns a no-op unsubscribe for theme broadcasts", async () => {
+    const unlisten = await ipc.onThemeChanged(() => {
+      throw new Error("browser preview must not emit theme broadcasts");
+    });
+    expect(typeof unlisten).toBe("function");
+    expect(() => unlisten()).not.toThrow();
+  });
+});
