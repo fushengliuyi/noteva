@@ -8,6 +8,7 @@ import { EDITOR_ZOOM_STEP } from "../app/appSupport";
 import {
   chordFromEvent,
   chordHasModifier,
+  DEFAULT_KEYMAP,
   getAction,
   lookupAction,
   type ResolvedKeymap,
@@ -303,6 +304,27 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
       if (keymap.ghostBlocked.has(chord)) {
         if (target?.closest(".cm-editor")) return;
         if (isAltOnly(e) && isEditableTableCellTarget(target)) return;
+        const ghostAction = DEFAULT_KEYMAP.globalIndex.get(chord);
+        if (ghostAction === "edit.find" || ghostAction === "edit.replace") {
+          if (
+            target?.closest(".ProseMirror") &&
+            keymap.markdownIndex.has(chord)
+          ) {
+            return;
+          }
+          if (target?.closest(".editor-find-bar")) return;
+          if (target) {
+            const tag = target.tagName.toLowerCase();
+            if (
+              tag === "input" ||
+              tag === "textarea" ||
+              tag === "select" ||
+              target.isContentEditable
+            ) {
+              return;
+            }
+          }
+        }
         e.preventDefault();
         return;
       }

@@ -28,6 +28,7 @@ import {
   classifyStatic,
   countCustomizations,
   findConflict,
+  fixedBindingLabel,
   formatChord,
   getAction,
   type CandidateRejection,
@@ -135,10 +136,7 @@ function rejectionText(
     }
     case "locked": {
       const display = chord ? formatChord(chord) : formatChord(rejection.chord);
-      const fixed = FIXED_KEYBINDINGS.find(
-        (item) => item.id === rejection.fixedId,
-      );
-      const label = fixed?.label ?? rejection.fixedId;
+      const label = fixedBindingLabel(rejection.fixedId);
       return `${display} 已被固定键位「${label}」占用，不能修改`;
     }
   }
@@ -547,7 +545,13 @@ export function ShortcutsModal({
       if (event.isComposing || event.keyCode === 229) return;
       if (document.querySelector(".confirm-dialog")) return;
       if (recordingRef.current) return;
+      const isBusy = savingRef.current || keybindingsRef.current.saving;
       if (event.key === "Escape") {
+        if (isBusy) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
         if (event.defaultPrevented) return;
         if (query.trim()) {
           setQuery("");
@@ -561,6 +565,7 @@ export function ShortcutsModal({
         onClose();
         return;
       }
+      if (isBusy) return;
       if (event.key === "Tab") {
         const card = cardRef.current;
         if (!card) return;
@@ -590,6 +595,7 @@ export function ShortcutsModal({
   }, [onClose, query]);
 
   const handleClose = () => {
+    if (savingRef.current || keybindingsRef.current.saving) return;
     if (recordingRef.current) cancelRecording(false);
     onClose();
   };
@@ -953,13 +959,7 @@ export function ShortcutsModal({
   return createPortal(
     <div
       className="modal-backdrop"
-      onClick={() => {
-        if (recordingRef.current) {
-          cancelRecording(false);
-          return;
-        }
-        handleClose();
-      }}
+      onClick={() => handleClose()}
     >
       <div
         ref={cardRef}
@@ -981,6 +981,7 @@ export function ShortcutsModal({
             className="icon-btn"
             aria-label="关闭"
             title="关闭"
+            disabled={busy}
             onClick={handleClose}
           >
             <X size={15} aria-hidden />
@@ -1065,6 +1066,7 @@ export function ShortcutsModal({
           <button
             type="button"
             className="modal-primary"
+            disabled={busy}
             onClick={handleClose}
           >
             完成

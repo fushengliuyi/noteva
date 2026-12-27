@@ -587,10 +587,9 @@ export function buildEditorConfig(
           if (insertParagraphAfterBlock(view, depth)) return accept();
           return false;
         }
-        // Non-collapsed selections outside the escape blocks keep TipTap's
-        // default handling; inside them the registry still applies a hard
-        // break, matching the original extension shortcut.
-        if (!state.selection.empty && !inSpecialBlock) return false;
+        // Non-collapsed selections anywhere (including escape blocks) and
+        // collapsed selections outside them still apply a hard break, matching
+        // the baseline extension shortcut and PRD §6.3.
         const accepted = accept();
         editorRef.current?.commands.setHardBreak();
         return accepted;

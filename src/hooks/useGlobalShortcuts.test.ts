@@ -1,7 +1,11 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildResolvedKeymap, DEFAULT_KEYMAP } from "../core/keybindings";
+import {
+  buildResolvedKeymap,
+  DEFAULT_KEYMAP,
+  sanitizeOverrides,
+} from "../core/keybindings";
 import {
   beginKeyRecording,
   endKeyRecording,
@@ -506,5 +510,118 @@ describe("useGlobalShortcuts keybinding runtime", () => {
     expect(deps.flushActiveSave).not.toHaveBeenCalled();
     event = press({ key: "s", code: "KeyS", ctrlKey: true });
     expect(event.defaultPrevented).toBe(true);
+  });
+
+  it("lets cleared find/replace ghost chords pass in form fields, find bar, .cm-editor and Markdown-owned ProseMirror targets", async () => {
+    const keymap = buildResolvedKeymap({
+      "edit.find": null,
+      "edit.replace": null,
+    });
+    const deps = await mountShortcuts(keymap);
+    const input = document.createElement("input");
+    const textarea = document.createElement("textarea");
+    const select = document.createElement("select");
+    const editable = document.createElement("div");
+    editable.setAttribute("contenteditable", "true");
+    Object.defineProperty(editable, "isContentEditable", {
+      value: true,
+      configurable: true,
+    });
+    document.body.append(input, textarea, select, editable);
+    const chords = [
+      { key: "f", code: "KeyF", ctrlKey: true },
+      { key: "h", code: "KeyH", ctrlKey: true },
+    ];
+    for (const target of [input, textarea, select, editable]) {
+      for (const init of chords) {
+        const event = press(init, target);
+        expect(event.defaultPrevented).toBe(false);
+      }
+    }
+    expect(deps.setSearchModal).not.toHaveBeenCalled();
+    expect(deps.flushActiveSave).not.toHaveBeenCalled();
+
+    const findBar = document.createElement("div");
+    findBar.className = "editor-find-bar";
+    const findInput = document.createElement("input");
+    findBar.appendChild(findInput);
+    document.body.appendChild(findBar);
+    for (const init of chords) {
+      const event = press(init, findInput);
+      expect(event.defaultPrevented).toBe(false);
+    }
+    findBar.remove();
+
+    const cm = document.createElement("div");
+    cm.className = "cm-editor";
+    const cmChild = document.createElement("span");
+    cm.appendChild(cmChild);
+    document.body.appendChild(cm);
+    for (const init of chords) {
+      const event = press(init, cmChild);
+      expect(event.defaultPrevented).toBe(false);
+    }
+
+    const nonForm = document.createElement("div");
+    document.body.appendChild(nonForm);
+    for (const target of [document.body, nonForm]) {
+      for (const init of chords) {
+        const event = press(init, target);
+        expect(event.defaultPrevented).toBe(true);
+      }
+    }
+    expect(deps.setSearchModal).not.toHaveBeenCalled();
+    unmountShortcuts();
+
+    const md = await mountShortcuts(
+      buildResolvedKeymap({
+        "edit.find": null,
+        "edit.replace": null,
+        "md.link": "Mod+F",
+      }),
+    );
+    const prose = document.createElement("div");
+    prose.className = "ProseMirror";
+    const p = document.createElement("p");
+    prose.appendChild(p);
+    document.body.appendChild(prose);
+    const owned = press(
+      { key: "f", code: "KeyF", ctrlKey: true },
+      p,
+    );
+    expect(owned.defaultPrevented).toBe(false);
+    expect(md.setSearchModal).not.toHaveBeenCalled();
+  });
+
+  it("yields md.link:Mod+P to the global quick-open action outside ProseMirror", async () => {
+    const deps = await mountShortcuts(
+      buildResolvedKeymap({ "md.link": "Mod+P" }),
+    );
+    const event = press(
+      { key: "p", code: "KeyP", ctrlKey: true },
+      document.body,
+    );
+    await flushAsync();
+    expect(event.defaultPrevented).toBe(true);
+    expect(deps.setSearchModal).toHaveBeenCalledTimes(1);
+    expect(deps.setSearchModal).toHaveBeenCalledWith("files");
+    expect(deps.setCommandPaletteOpen).not.toHaveBeenCalled();
+    expect(deps.flushActiveSave).not.toHaveBeenCalled();
+  });
+
+  it("dispatches only file.save for the atomic file.save/file.saveAs override pair", async () => {
+    const overrides = sanitizeOverrides({
+      v: 1,
+      overrides: { "file.save": "Mod+Shift+S", "file.saveAs": null },
+    });
+    const deps = await mountShortcuts(buildResolvedKeymap(overrides));
+    const event = press(
+      { key: "s", code: "KeyS", ctrlKey: true, shiftKey: true },
+      document.body,
+    );
+    await flushAsync();
+    expect(event.defaultPrevented).toBe(true);
+    expect(deps.flushActiveSave).toHaveBeenCalledTimes(1);
+    expect(deps.saveAsSession).not.toHaveBeenCalled();
   });
 });

@@ -836,6 +836,22 @@ export function getFixed(id: string): FixedKeybinding | undefined {
   return FIXED_BY_ID.get(id);
 }
 
+/**
+ * Human-readable Chinese label for a locked fixed-binding id. Alias entries
+ * (`alias.<actionId>`) map to the owning action label plus 固定别名; unknown
+ * ids fall back to a Chinese placeholder and are never echoed.
+ */
+export function fixedBindingLabel(fixedId: string): string {
+  const fixed = FIXED_BY_ID.get(fixedId);
+  if (fixed) return fixed.label;
+  const aliasPrefix = "alias.";
+  if (fixedId.startsWith(aliasPrefix)) {
+    const action = ACTIONS_BY_ID.get(fixedId.slice(aliasPrefix.length));
+    if (action) return `${action.label}的固定别名`;
+  }
+  return "固定键位";
+}
+
 /** Static candidate checks in PRD order: invalid -> system -> locked -> weak. */
 export function classifyStatic(
   actionId: string,

@@ -11,7 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   applyOverride,
   buildResolvedKeymap,
+  classifyStatic,
   findConflict,
+  fixedBindingLabel,
   getAction,
   restoreAction,
   type Chord,
@@ -37,6 +39,22 @@ interface HarnessOptions {
   overrides?: Record<string, Chord | null>;
   resetActionResult?: ResetActionResult;
   setChordResult?: boolean;
+  saving?: boolean;
+  deferSetChord?: boolean;
+  deferClearConflictAndSet?: boolean;
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
 }
 
 let root: Root | null = null;
@@ -51,6 +69,10 @@ function mountModal(options: HarnessOptions = {}) {
   document.body.appendChild(container);
   root = createRoot(container);
   const onClose = vi.fn();
+  const setChordGate = options.deferSetChord ? createDeferred<boolean>() : null;
+  const conflictGate = options.deferClearConflictAndSet
+    ? createDeferred<boolean>()
+    : null;
   const spies = {
     setChord: vi.fn(async (_id: string, _chord: Chord) => true),
     clear: vi.fn(async (_id: string) => true),
@@ -81,6 +103,10 @@ function mountModal(options: HarnessOptions = {}) {
     stateRef.keymap = keymap;
 
     spies.setChord.mockImplementation(async (id, chord) => {
+      if (setChordGate) {
+        const ok = await setChordGate.promise;
+        if (!ok) return false;
+      }
       if (options.setChordResult === false) return false;
       setOverrides(applyOverride(overridesRef.current, id, chord));
       return true;
@@ -90,6 +116,10 @@ function mountModal(options: HarnessOptions = {}) {
       return true;
     });
     spies.clearConflictAndSet.mockImplementation(async (id, chord, otherId) => {
+      if (conflictGate) {
+        const ok = await conflictGate.promise;
+        if (!ok) return false;
+      }
       const cleared = applyOverride(overridesRef.current, otherId, null);
       setOverrides(applyOverride(cleared, id, chord));
       return true;
@@ -108,7 +138,7 @@ function mountModal(options: HarnessOptions = {}) {
 
     const keybindings: ShortcutsModalProps["keybindings"] = {
       keymap,
-      saving: false,
+      saving: options.saving ?? false,
       setChord: spies.setChord,
       clear: spies.clear,
       clearConflictAndSet: spies.clearConflictAndSet,
@@ -126,6 +156,10 @@ function mountModal(options: HarnessOptions = {}) {
     spies,
     onClose,
     stateRef,
+    gates: {
+      setChord: setChordGate,
+      clearConflictAndSet: conflictGate,
+    },
     container: container!,
   };
 }
@@ -410,7 +444,7 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("cancels recording on Escape without closing, on blur, and on unmount", async () => {
+  it("cancels recording on Escape without closing, on blur, and closes after cancelling on backdrop click", async () => {
     const { onClose } = mountModal();
     await startRecording("file.save");
     expect(row("file.save").classList.contains("is-recording")).toBe(true);
@@ -430,6 +464,7 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
     });
     expect(row("file.save").classList.contains("is-recording")).toBe(false);
     expect(isKeyRecording()).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
 
     await startRecording("file.save");
     await startRecording("file.open");
@@ -439,7 +474,7 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
 
     const backdrop = document.querySelector<HTMLElement>(".modal-backdrop")!;
     await clickAsync(backdrop);
-    expect(onClose).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
     expect(row("file.open").classList.contains("is-recording")).toBe(false);
     expect(isKeyRecording()).toBe(false);
 
@@ -447,6 +482,13 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
     expect(isKeyRecording()).toBe(true);
     await unmountModal();
     expect(isKeyRecording()).toBe(false);
+  });
+
+  it("closes on backdrop click when not recording", async () => {
+    const { onClose } = mountModal();
+    const backdrop = document.querySelector<HTMLElement>(".modal-backdrop")!;
+    await clickAsync(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -547,8 +589,22 @@ describe("ShortcutsModal recording state machine", () => {
     expect(row("file.save").classList.contains("is-recording")).toBe(true);
     expect(row("file.save").querySelector(".shortcut-preview")).toBeNull();
 
-    await press({ key: "c", code: "KeyC", ctrlKey: true });
+    // Enter is a fixed base editing key: locked precedes weak and the
+    // rejection must carry the fixed reason rather than a weak-key hint.
+    await press({ key: "Enter", code: "Enter" });
     let alert = row("file.save").querySelector('[role="alert"]');
+    expect(alert?.textContent).toBe(
+      "Enter 已被固定键位「新建段落；末尾代码块二次回车跳出」占用，不能修改",
+    );
+    expect(alert?.textContent).toContain("Enter");
+    expect(alert?.textContent).toContain("固定键位");
+    expect(alert?.textContent).toContain("新建段落");
+    expect(alert?.textContent).toContain("不能修改");
+    expect(spies.setChord).not.toHaveBeenCalled();
+    expect(isKeyRecording()).toBe(true);
+
+    await press({ key: "c", code: "KeyC", ctrlKey: true });
+    alert = row("file.save").querySelector('[role="alert"]');
     expect(alert?.textContent).toContain("Ctrl+C 是系统保留快捷键，不能占用");
 
     await press({ key: "s", code: "KeyS" });
@@ -562,10 +618,56 @@ describe("ShortcutsModal recording state machine", () => {
     expect(alert?.textContent).toContain("固定键位");
     expect(alert?.textContent).toContain("纯文本粘贴");
 
+    // Fixed alias rejections use readable Chinese labels, never `alias.*` ids.
+    await press({ key: "b", code: "KeyB", ctrlKey: true, shiftKey: true });
+    alert = row("file.save").querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Ctrl+Shift+B");
+    expect(alert?.textContent).toContain("固定键位");
+    expect(alert?.textContent).toContain("切换引用块");
+    expect(alert?.textContent).toContain("固定别名");
+    expect(alert?.textContent).toContain("不能修改");
+    expect(alert?.textContent).not.toContain("alias.");
+    expect(alert?.textContent).not.toContain("alias");
+    expect(alert?.textContent).not.toContain("md.blockquote");
+    expect(spies.setChord).not.toHaveBeenCalled();
+    expect(isKeyRecording()).toBe(true);
+
+    await press({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true });
+    alert = row("file.save").querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Ctrl+Shift+Tab");
+    expect(alert?.textContent).toContain("固定别名");
+    expect(alert?.textContent).toContain("切换到下一个标签页");
+    expect(alert?.textContent).not.toContain("alias.");
+    expect(alert?.textContent).not.toContain("tabs.cycle");
+
     await advance(1000);
     expect(spies.setChord).not.toHaveBeenCalled();
     expect(row("file.save").classList.contains("is-recording")).toBe(true);
     expect(isKeyRecording()).toBe(true);
+  });
+
+  it("maps every fixed alias rejection id to a readable Chinese label", () => {
+    const aliases: Array<{ actionId: string; chord: Chord }> = [
+      { actionId: "tabs.cycle", chord: "Mod+Shift+Tab" },
+      { actionId: "nav.back", chord: "Mod+[" },
+      { actionId: "nav.forward", chord: "Mod+]" },
+      { actionId: "view.zoomIn", chord: "Mod+Shift+=" },
+      { actionId: "view.zoomOut", chord: "Mod+Shift+-" },
+      { actionId: "md.blockquote", chord: "Mod+Shift+B" },
+    ];
+    for (const { actionId, chord } of aliases) {
+      const rejection = classifyStatic("file.save", chord);
+      expect(rejection?.code, actionId).toBe("locked");
+      if (rejection?.code !== "locked") continue;
+      expect(rejection.fixedId).toBe(`alias.${actionId}`);
+      const label = fixedBindingLabel(rejection.fixedId);
+      expect(label.length, actionId).toBeGreaterThan(0);
+      expect(label, actionId).toMatch(/^[\u4e00-\u9fff]+$/);
+      expect(label, actionId).toContain("固定别名");
+      expect(label, actionId).toContain(getAction(actionId)!.label);
+      expect(label, actionId).not.toContain("alias");
+      expect(label, actionId).not.toContain(actionId);
+    }
   });
 
   it("marks both rows on a same-scope conflict and applies atomically with one clearConflictAndSet call", async () => {
@@ -657,6 +759,130 @@ describe("ShortcutsModal recording state machine", () => {
     await press({ key: "Enter" });
     expect(spies.setChord).not.toHaveBeenCalled();
     expect(isKeyRecording()).toBe(false);
+  });
+
+  it("locks panel-level Escape, backdrop and close controls while a confirmed save is pending", async () => {
+    vi.useFakeTimers();
+    const { onClose, spies, gates } = mountModal({ deferSetChord: true });
+    await advance(1);
+    setQuery("保存");
+    expect(searchInput().value).toBe("保存");
+    await startRecording("file.save");
+    await press({ key: "s", code: "KeyS", ctrlKey: true, altKey: true });
+    expect(
+      row("file.save").querySelector(".shortcut-preview")?.textContent,
+    ).toBe("Ctrl+Alt+S");
+    await advance(600);
+    expect(spies.setChord).toHaveBeenCalledTimes(1);
+    expect(spies.setChord).toHaveBeenCalledWith("file.save", "Mod+Alt+S");
+    expect(isKeyRecording()).toBe(false);
+    expect(modal().getAttribute("aria-busy")).toBe("true");
+    const headerClose = modal().querySelector<HTMLButtonElement>(
+      '.modal-header button[aria-label="关闭"]',
+    )!;
+    expect(headerClose.disabled).toBe(true);
+    expect(buttonByText(modal(), "完成").disabled).toBe(true);
+
+    const esc = await press({ key: "Escape", code: "Escape" });
+    expect(esc.defaultPrevented).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(searchInput().value).toBe("保存");
+    expect(row("file.save").textContent).toContain("保存中");
+
+    const backdrop = document.querySelector<HTMLElement>(".modal-backdrop")!;
+    await clickAsync(backdrop);
+    await clickAsync(headerClose);
+    await clickAsync(buttonByText(modal(), "完成"));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(isKeyRecording()).toBe(false);
+    expect(searchInput().value).toBe("保存");
+    expect(modal().getAttribute("aria-busy")).toBe("true");
+
+    await act(async () => {
+      gates.setChord!.resolve(true);
+      await flush();
+    });
+    expect(row("file.save").querySelector("kbd")?.textContent).toBe(
+      "Ctrl+Alt+S",
+    );
+    expect(onClose).not.toHaveBeenCalled();
+    expect(modal().getAttribute("aria-busy")).toBeNull();
+    expect(headerClose.disabled).toBe(false);
+    expect(buttonByText(modal(), "完成").disabled).toBe(false);
+
+    await press({ key: "Escape", code: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(searchInput().value).toBe("");
+    await press({ key: "Escape", code: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("locks panel-level Escape, backdrop and close controls while an atomic conflict save is pending", async () => {
+    vi.useFakeTimers();
+    const { onClose, spies, gates } = mountModal({
+      deferClearConflictAndSet: true,
+    });
+    await advance(1);
+    await startRecording("file.save");
+    await press({ key: "s", code: "KeyS", ctrlKey: true, shiftKey: true });
+    expect(row("file.save").classList.contains("is-conflict")).toBe(true);
+    await clickAsync(buttonByText(row("file.save"), "清除「另存为…」并应用"));
+    expect(spies.clearConflictAndSet).toHaveBeenCalledTimes(1);
+    expect(isKeyRecording()).toBe(false);
+    expect(modal().getAttribute("aria-busy")).toBe("true");
+    const headerClose = modal().querySelector<HTMLButtonElement>(
+      '.modal-header button[aria-label="关闭"]',
+    )!;
+    expect(headerClose.disabled).toBe(true);
+    expect(buttonByText(modal(), "完成").disabled).toBe(true);
+
+    await press({ key: "Escape", code: "Escape" });
+    const backdrop = document.querySelector<HTMLElement>(".modal-backdrop")!;
+    await clickAsync(backdrop);
+    await clickAsync(headerClose);
+    await clickAsync(buttonByText(modal(), "完成"));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(isKeyRecording()).toBe(false);
+    expect(modal().getAttribute("aria-busy")).toBe("true");
+
+    await act(async () => {
+      gates.clearConflictAndSet!.resolve(true);
+      await flush();
+    });
+    expect(row("file.save").querySelector("kbd")?.textContent).toBe(
+      "Ctrl+Shift+S",
+    );
+    expect(row("file.saveAs").querySelector(".shortcut-unset")?.textContent).toBe(
+      "未设置",
+    );
+    expect(onClose).not.toHaveBeenCalled();
+    expect(modal().getAttribute("aria-busy")).toBeNull();
+    expect(headerClose.disabled).toBe(false);
+    expect(buttonByText(modal(), "完成").disabled).toBe(false);
+
+    await press({ key: "Escape", code: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("locks panel-level closing while the saving prop is true", async () => {
+    const { onClose } = mountModal({ saving: true });
+    setQuery("保存");
+    const headerClose = modal().querySelector<HTMLButtonElement>(
+      '.modal-header button[aria-label="关闭"]',
+    )!;
+    expect(headerClose.disabled).toBe(true);
+    expect(buttonByText(modal(), "完成").disabled).toBe(true);
+    expect(modal().getAttribute("aria-busy")).toBe("true");
+
+    await press({ key: "Escape", code: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(searchInput().value).toBe("保存");
+    const backdrop = document.querySelector<HTMLElement>(".modal-backdrop")!;
+    await clickAsync(backdrop);
+    await clickAsync(headerClose);
+    await clickAsync(buttonByText(modal(), "完成"));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(searchInput().value).toBe("保存");
   });
 });
 

@@ -497,6 +497,23 @@ describe("editorConfig markdown keybinding dispatch", () => {
     expect(tr.doc.textContent).toBe("BetaAlpha");
   });
 
+  it("prefers md.link over the global quick-open chord inside ProseMirror when rebound to Mod+P", () => {
+    const context = makeContext({
+      keymap: buildResolvedKeymap({ "md.link": "Mod+P" }),
+    });
+    const handler = getHandler(context.ctx);
+    const { view } = makeView({ from: 1 });
+    const event = makeEvent(view.dom, {
+      key: "p",
+      code: "KeyP",
+      ctrlKey: true,
+    });
+    expect(handler(view, event)).toBe(true);
+    expect(event.defaultPrevented).toBe(true);
+    expect(event.cancelBubble).toBe(true);
+    expect(context.bubble.openLinkPopover).toHaveBeenCalledTimes(1);
+  });
+
   it("handles md.softBreak default and rebound code-block/body semantics", () => {
     {
       const context = makeContext({
@@ -523,6 +540,17 @@ describe("editorConfig markdown keybinding dispatch", () => {
       expect(newBody.cancelBubble).toBe(true);
       expect(context.setHardBreak).toHaveBeenCalledTimes(1);
 
+      const selectedBody = makeView({ from: 1, to: 4 });
+      const selectedAlt = makeEvent(selectedBody.view.dom, {
+        key: "Enter",
+        code: "Enter",
+        altKey: true,
+      });
+      expect(handler(selectedBody.view, selectedAlt)).toBe(true);
+      expect(selectedAlt.defaultPrevented).toBe(true);
+      expect(selectedAlt.cancelBubble).toBe(true);
+      expect(context.setHardBreak).toHaveBeenCalledTimes(2);
+
       const code = makeView({ doc: codeBlockDoc, from: 2 });
       const oldCode = makeEvent(code.view.dom, {
         key: "Enter",
@@ -547,8 +575,8 @@ describe("editorConfig markdown keybinding dispatch", () => {
       expect(tr.doc.child(1).type.name).toBe("paragraph");
     }
 
-    // Default table: Ctrl+Enter is a hard break in body; non-empty body
-    // selection outside escape blocks keeps TipTap's default behavior.
+    // Default table: Ctrl+Enter is a hard break in body, and non-empty body
+    // selections outside escape blocks also soft-break (baseline behavior).
     {
       const context = makeContext();
       const handler = getHandler(context.ctx);
@@ -568,9 +596,66 @@ describe("editorConfig markdown keybinding dispatch", () => {
         code: "Enter",
         ctrlKey: true,
       });
-      expect(handler(selected.view, selectedEvent)).toBe(false);
-      expect(selectedEvent.defaultPrevented).toBe(false);
+      expect(handler(selected.view, selectedEvent)).toBe(true);
+      expect(selectedEvent.defaultPrevented).toBe(true);
+      expect(selectedEvent.cancelBubble).toBe(true);
+      expect(context.setHardBreak).toHaveBeenCalledTimes(2);
+    }
+
+    // Non-collapsed selections inside escape blocks also hard-break instead
+    // of calling insertParagraphAfterBlock.
+    {
+      const context = makeContext();
+      const handler = getHandler(context.ctx);
+      const selectedCode = makeView({ doc: codeBlockDoc, from: 1, to: 2 });
+      const codeEvent = makeEvent(selectedCode.view.dom, {
+        key: "Enter",
+        code: "Enter",
+        ctrlKey: true,
+      });
+      expect(handler(selectedCode.view, codeEvent)).toBe(true);
+      expect(codeEvent.defaultPrevented).toBe(true);
+      expect(codeEvent.cancelBubble).toBe(true);
       expect(context.setHardBreak).toHaveBeenCalledTimes(1);
+      expect(selectedCode.dispatch).not.toHaveBeenCalled();
+
+      const specialBlocks: Array<{ names: string[]; depth: number }> = [
+        { names: ["doc", "table", "tableRow", "tableCell", "paragraph"], depth: 4 },
+        { names: ["doc", "blockquote", "paragraph"], depth: 2 },
+      ];
+      for (const block of specialBlocks) {
+        const specialContext = makeContext();
+        const specialHandler = getHandler(specialContext.ctx);
+        editorDom = document.createElement("div");
+        editorDom.className = "ProseMirror";
+        document.body.appendChild(editorDom);
+        const $from = {
+          depth: block.depth,
+          parent: { type: { name: "paragraph" } },
+          node: (depth: number) => ({
+            type: { name: block.names[depth] },
+          }),
+        };
+        const dispatch = vi.fn();
+        const view = {
+          state: {
+            doc: twoParagraphDoc,
+            selection: { empty: false, from: 1, to: 2, $from },
+          },
+          dom: editorDom,
+          dispatch,
+        } as unknown as EditorInstance["view"];
+        const specialEvent = makeEvent(view.dom, {
+          key: "Enter",
+          code: "Enter",
+          ctrlKey: true,
+        });
+        expect(specialHandler(view, specialEvent)).toBe(true);
+        expect(specialEvent.defaultPrevented).toBe(true);
+        expect(specialEvent.cancelBubble).toBe(true);
+        expect(specialContext.setHardBreak).toHaveBeenCalledTimes(1);
+        expect(dispatch).not.toHaveBeenCalled();
+      }
     }
   });
 

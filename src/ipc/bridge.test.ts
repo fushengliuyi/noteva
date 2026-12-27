@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { serializeOverrides } from "../core/keybindings";
 import { ipc } from "./bridge";
 
 afterEach(() => {
@@ -1084,6 +1085,53 @@ describe("browser mock keybinding overrides", () => {
       v: 1,
       overrides: {},
     });
+  });
+
+  it("writes multi-key overrides as canonical alphabetical JSON and drops invalid entries", async () => {
+    localStorage.clear();
+    const settings = {
+      v: 1 as const,
+      overrides: {
+        "view.quickOpen": "Mod+Alt+Q",
+        "file.save": "Mod+Alt+S",
+        "view.fullTextSearch": "Mod+Alt+F",
+      },
+    };
+    const saved = await ipc.setKeybindingsOverrides(settings);
+    const raw = localStorage.getItem("noteva-keybindings");
+    expect(raw).toBe(serializeOverrides(settings.overrides));
+    expect(raw).toBe(
+      '{"v":1,"overrides":{"file.save":"Mod+Alt+S","view.fullTextSearch":"Mod+Alt+F","view.quickOpen":"Mod+Alt+Q"}}',
+    );
+    const parsed = JSON.parse(raw!) as {
+      v: number;
+      overrides: Record<string, string | null>;
+    };
+    expect(Object.keys(parsed.overrides)).toEqual([
+      "file.save",
+      "view.fullTextSearch",
+      "view.quickOpen",
+    ]);
+    expect(saved).toEqual(parsed);
+    expect(await ipc.getKeybindingsOverrides()).toEqual(saved);
+
+    const filtered = await ipc.setKeybindingsOverrides({
+      v: 1,
+      overrides: {
+        "view.quickOpen": "Mod+Alt+Q",
+        nope: "Mod+Alt+Z",
+        "file.open": "Mod+O",
+        "file.saveAs": "Nope+X",
+      },
+    });
+    expect(filtered).toEqual({
+      v: 1,
+      overrides: { "view.quickOpen": "Mod+Alt+Q" },
+    });
+    expect(localStorage.getItem("noteva-keybindings")).toBe(
+      serializeOverrides({ "view.quickOpen": "Mod+Alt+Q" }),
+    );
+    expect(await ipc.getKeybindingsOverrides()).toEqual(filtered);
   });
 
   it("drops invalid entries and falls back to null for malformed JSON", async () => {

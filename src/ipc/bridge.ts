@@ -60,6 +60,7 @@ import type {
 import { APPEARANCE_MIRROR_KEY, KEYBINDINGS_MIRROR_KEY, LEGACY_THEME_KEY } from "../app/appSupport";
 import {
   sanitizeOverrides,
+  serializeOverrides,
   type KeybindingSettings,
 } from "../core/keybindings";
 import {
@@ -2653,15 +2654,13 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async setKeybindingsOverrides(settings) {
       const overrides = sanitizeOverrides(settings);
+      const canonical = serializeOverrides(overrides);
       try {
-        localStorage.setItem(
-          KEYBINDINGS_MIRROR_KEY,
-          JSON.stringify({ v: 1, overrides }),
-        );
+        localStorage.setItem(KEYBINDINGS_MIRROR_KEY, canonical);
       } catch {
         throw new Error("快捷键保存失败");
       }
-      return { v: 1, overrides };
+      return JSON.parse(canonical) as KeybindingSettings;
     },
 
     async onKeybindingsChanged() {
