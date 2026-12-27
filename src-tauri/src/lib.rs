@@ -17,6 +17,7 @@ use crate::allowed::AllowedPaths;
 use crate::storage::db::AppDb;
 
 pub const EVENT_THEME_CHANGED: &str = "app:theme-changed";
+pub const EVENT_KEYBINDINGS_CHANGED: &str = "app:keybindings-changed";
 
 pub struct AppState {
     pub db: Mutex<AppDb>,
@@ -235,6 +236,8 @@ pub fn run() {
             commands::themes::pick_theme_css_file,
             commands::themes::delete_custom_theme,
             commands::themes::open_themes_dir,
+            commands::keybindings::get_keybindings_overrides,
+            commands::keybindings::set_keybindings_overrides,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Noteva desktop application");

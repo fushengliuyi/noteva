@@ -32,6 +32,7 @@ pub struct RecentFileRecord {
 pub const TRASH_RETENTION_KEY: &str = "trash.retentionDays";
 pub const TRASH_RETENTION_DEFAULT_DAYS: u32 = 30;
 pub const APPEARANCE_KEY: &str = "appearance.theme";
+pub const KEYBINDINGS_KEY: &str = "keybindings.overrides";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrashEntryRecord {
@@ -628,6 +629,33 @@ impl AppDb {
                 value = excluded.value,
                 updated_at = excluded.updated_at",
             params![APPEARANCE_KEY, json, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Raw JSON stored under `keybindings.overrides`. A missing row returns
+    /// `None`; corrupt JSON is tolerated by the command layer, not here.
+    pub fn get_keybindings(&self) -> Result<Option<String>, AppError> {
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![KEYBINDINGS_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw)
+    }
+
+    /// Persist the raw JSON keybinding overrides and bump `updated_at`.
+    pub fn set_keybindings(&self, json: &str) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at",
+            params![KEYBINDINGS_KEY, json, now_ms()],
         )?;
         Ok(())
     }
@@ -2481,6 +2509,59 @@ mod tests {
         drop(db);
         let reopened = AppDb::open(&dir).unwrap();
         assert_eq!(reopened.get_appearance().unwrap().as_deref(), Some(second));
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keybindings_round_trip_overwrite_and_missing() {
+        let (dir, db) = temp_db();
+        assert_eq!(db.get_keybindings().unwrap(), None);
+
+        let first = r#"{"v":1,"overrides":{"file.save":"Mod+Alt+S"}}"#;
+        db.set_keybindings(first).unwrap();
+        assert_eq!(db.get_keybindings().unwrap().as_deref(), Some(first));
+
+        // Overwriting updates both the stored value and `updated_at`.
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE app_settings SET updated_at = 0 WHERE key = ?1",
+                params![KEYBINDINGS_KEY],
+            )
+            .unwrap();
+        }
+        let second = r#"{"v":1,"overrides":{}}"#;
+        db.set_keybindings(second).unwrap();
+        assert_eq!(db.get_keybindings().unwrap().as_deref(), Some(second));
+        {
+            let conn = db.lock().unwrap();
+            let updated_at: i64 = conn
+                .query_row(
+                    "SELECT updated_at FROM app_settings WHERE key = ?1",
+                    params![KEYBINDINGS_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(updated_at > 0);
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM app_settings WHERE key = ?1",
+                    params![KEYBINDINGS_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        // Raw JSON is returned verbatim; corrupt JSON is left for the command layer.
+        db.set_keybindings("{broken").unwrap();
+        assert_eq!(db.get_keybindings().unwrap().as_deref(), Some("{broken"));
+
+        db.set_keybindings(second).unwrap();
+        drop(db);
+        let reopened = AppDb::open(&dir).unwrap();
+        assert_eq!(reopened.get_keybindings().unwrap().as_deref(), Some(second));
         drop(reopened);
         std::fs::remove_dir_all(&dir).unwrap();
     }

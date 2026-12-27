@@ -72,6 +72,8 @@ pub enum AppError {
     ThemeUnsafePath,
     #[error("外观设置值无效")]
     ThemeInvalidSetting,
+    #[error("快捷键设置无效")]
+    KeybindingInvalidSettings,
     #[error("{0}")]
     Import(String),
     #[error("{0}")]
@@ -129,6 +131,7 @@ impl Serialize for AppError {
             AppError::ThemeForbiddenRemote(_) => ("THEME_FORBIDDEN_REMOTE", None),
             AppError::ThemeUnsafePath => ("THEME_UNSAFE_PATH", None),
             AppError::ThemeInvalidSetting => ("THEME_INVALID_SETTING", None),
+            AppError::KeybindingInvalidSettings => ("KEYBINDING_INVALID_SETTINGS", None),
             AppError::Import(_) => ("IMPORT_ERROR", None),
             AppError::Export(_) => ("EXPORT_ERROR", None),
         };
@@ -270,6 +273,14 @@ mod tests {
             assert_eq!(value["message"], message);
             assert!(value["diskSha256"].is_null());
         }
+    }
+
+    #[test]
+    fn keybinding_invalid_settings_serializes_with_stable_code_and_message() {
+        let value = serde_json::to_value(AppError::KeybindingInvalidSettings).unwrap();
+        assert_eq!(value["code"], "KEYBINDING_INVALID_SETTINGS");
+        assert_eq!(value["message"], "快捷键设置无效");
+        assert!(value["diskSha256"].is_null());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod comments;
 pub mod export_zip;
 pub mod import;
+pub mod keybindings;
 pub mod paths;
 pub mod picker;
 pub mod session;
