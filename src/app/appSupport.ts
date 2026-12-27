@@ -10,6 +10,8 @@ export const SESSION_SAVE_DEBOUNCE_MS = 800;
 export const CLOSED_TAB_STACK_LIMIT = 20;
 export const APPEARANCE_MIRROR_KEY = "noteva-appearance";
 export const KEYBINDINGS_MIRROR_KEY = "noteva-keybindings";
+export const QUICK_NOTE_MIRROR_KEY = "noteva-quick-note";
+export const QUICK_NOTE_DRAFT_KEY = "noteva-quick-note-draft";
 export const CUSTOM_THEME_CACHE_KEY = "noteva-custom-theme-cache";
 export const LEGACY_THEME_KEY = "noteva-theme";
 

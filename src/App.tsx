@@ -22,6 +22,7 @@ import { ImportWizardModal } from "./components/ImportWizardModal";
 import { LogoMark } from "./components/LogoMark";
 import { OutlinePanel } from "./components/OutlinePanel";
 import { PanelResizer } from "./components/PanelResizer";
+import { QuickNoteSettingsModal } from "./components/QuickNoteSettingsModal";
 import { SearchModal } from "./components/SearchModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import {
@@ -79,8 +80,10 @@ import {
 } from "./app/appSupport";
 import { getToastsSnapshot, pushToast } from "./core/toastStore";
 import { PRESET_ORDER, presetLabel } from "./core/theme";
+import { quickNoteStatusSummary } from "./core/quickNote";
 import { useNotevaApp, type CommentsPathChange } from "./hooks/useNotevaApp";
 import { useAppearance } from "./hooks/useAppearance";
+import { useQuickNoteSettings } from "./hooks/useQuickNoteSettings";
 import { useTrashCleanup } from "./hooks/useTrashCleanup";
 import {
   getCommentCreationBlockReason,
@@ -111,6 +114,15 @@ export function App() {
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const openAppearance = useCallback(() => setAppearanceOpen(true), []);
   const closeAppearance = useCallback(() => setAppearanceOpen(false), []);
+  const [quickNoteSettingsOpen, setQuickNoteSettingsOpen] = useState(false);
+  const openQuickNoteSettings = useCallback(
+    () => setQuickNoteSettingsOpen(true),
+    [],
+  );
+  const closeQuickNoteSettings = useCallback(
+    () => setQuickNoteSettingsOpen(false),
+    [],
+  );
   const statusOverflowButtonRef = useRef<HTMLButtonElement | null>(null);
   const handleTrashChanged = useCallback(
     () => setTrashVersion((value) => value + 1),
@@ -275,6 +287,14 @@ export function App() {
 
   useTrashCleanup(handleTrashChanged);
   const appearance = useAppearance(showToast);
+  const quickNote = useQuickNoteSettings(showToast, folder, {
+    refreshRecents,
+    refreshFolder,
+  });
+  const quickNoteSummary = quickNoteStatusSummary(
+    quickNote.settings,
+    quickNote.runtime,
+  );
 
   const comments = useComments({
     activeSession,
@@ -1240,6 +1260,22 @@ export function App() {
       run: () => setShortcutsOpen(true),
     },
     {
+      id: "palette.quick-note",
+      title: "速记设置…",
+      keywords: [
+        "速记",
+        "快记",
+        "全局快捷键",
+        "速记窗口",
+        "quick note",
+        "quicknote",
+        "suji",
+        "kuaiji",
+      ],
+      state: quickNoteSummary,
+      run: openQuickNoteSettings,
+    },
+    {
       id: "palette.check-updates",
       title: "检查更新",
       keywords: ["update", "gengxin", "check updates"],
@@ -1671,6 +1707,8 @@ export function App() {
           onCyclePageWidth={cyclePageWidth}
           onResetEditorZoom={resetEditorZoom}
           onOpenShortcuts={() => setShortcutsOpen(true)}
+          onOpenQuickNote={openQuickNoteSettings}
+          quickNoteSummary={quickNoteSummary}
           readingShortcut={shortcutLabelFor(keybindings.keymap, "view.toggleReading")}
           paragraphFocusShortcut={shortcutLabelFor(
             keybindings.keymap,
@@ -1817,6 +1855,17 @@ export function App() {
             if (!unusedTrashing) setUnusedScan(null);
           }}
           onConfirm={(relPaths) => void handleTrashUnusedAssets(relPaths)}
+        />
+      )}
+
+      {quickNoteSettingsOpen && (
+        <QuickNoteSettingsModal
+          controller={quickNote}
+          keymap={keybindings.keymap}
+          openFolderPath={folder?.path ?? null}
+          openFolderName={folder?.name ?? null}
+          returnFocusRef={statusOverflowButtonRef}
+          onClose={closeQuickNoteSettings}
         />
       )}
 

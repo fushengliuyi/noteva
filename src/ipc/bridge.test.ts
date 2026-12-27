@@ -3,6 +3,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { serializeOverrides } from "../core/keybindings";
 import { ipc } from "./bridge";
 
+const tauriMocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  listen: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: tauriMocks.invoke,
+  convertFileSrc: (path: string) => path,
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: tauriMocks.listen,
+}));
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -1059,6 +1073,159 @@ describe("browser mock appearance themes", () => {
   });
 });
 
+describe("browser mock quick note", () => {
+  afterEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("reports browser preview runtime and defaults with an empty mirror", async () => {
+    localStorage.clear();
+    expect(ipc.isDesktopRuntime).toBe(false);
+    expect(await ipc.getQuickNoteSettings()).toEqual({
+      v: 1,
+      enabled: false,
+      shortcut: "Mod+Alt+N",
+      targetDir: null,
+      saveMode: "newFile",
+    });
+    expect(await ipc.getQuickNoteRuntimeStatus()).toEqual({
+      hotkeyActive: false,
+      lastError: null,
+    });
+  });
+
+  it("persists canonical settings to the mirror key and normalizes enabled+null", async () => {
+    localStorage.clear();
+    const saved = await ipc.setQuickNoteSettings({
+      v: 1,
+      enabled: true,
+      shortcut: "Mod+Alt+K",
+      targetDir: "F:/Notes",
+      saveMode: "append",
+    });
+    expect(saved).toEqual({
+      v: 1,
+      enabled: true,
+      shortcut: "Mod+Alt+K",
+      targetDir: "F:/Notes",
+      saveMode: "append",
+    });
+    expect(JSON.parse(localStorage.getItem("noteva-quick-note")!)).toEqual(saved);
+    expect(await ipc.getQuickNoteSettings()).toEqual(saved);
+
+    const withoutShortcut = await ipc.setQuickNoteSettings({
+      v: 1,
+      enabled: true,
+      shortcut: null,
+      targetDir: null,
+      saveMode: "newFile",
+    });
+    expect(withoutShortcut).toEqual({
+      v: 1,
+      enabled: false,
+      shortcut: null,
+      targetDir: null,
+      saveMode: "newFile",
+    });
+    expect(localStorage.getItem("noteva-quick-note")).toBe(
+      '{"v":1,"enabled":false,"shortcut":null,"targetDir":null,"saveMode":"newFile"}',
+    );
+  });
+
+  it("falls back to defaults on malformed mirrors and invalid shortcuts", async () => {
+    localStorage.clear();
+    localStorage.setItem("noteva-quick-note", "{bad");
+    expect(await ipc.getQuickNoteSettings()).toEqual({
+      v: 1,
+      enabled: false,
+      shortcut: "Mod+Alt+N",
+      targetDir: null,
+      saveMode: "newFile",
+    });
+    for (const invalid of [
+      { v: 2, enabled: true, shortcut: "Mod+Alt+K", targetDir: null, saveMode: "append" },
+      { v: 1, enabled: true, shortcut: "Not+AChord", targetDir: null },
+      { v: 1, enabled: true, shortcut: 42, targetDir: null },
+    ]) {
+      localStorage.setItem("noteva-quick-note", JSON.stringify(invalid));
+      expect(await ipc.getQuickNoteSettings()).toEqual({
+        v: 1,
+        enabled: false,
+        shortcut: "Mod+Alt+N",
+        targetDir: null,
+        saveMode: "newFile",
+      });
+    }
+  });
+
+  it("round-trips drafts in localStorage and tolerates bad draft data", async () => {
+    localStorage.clear();
+    expect(await ipc.getQuickNoteDraft()).toBeNull();
+    let now = 1_700_200_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    await ipc.saveQuickNoteDraft("标题", "正文");
+    expect(JSON.parse(localStorage.getItem("noteva-quick-note-draft")!)).toEqual({
+      v: 1,
+      title: "标题",
+      body: "正文",
+      updatedAt: now,
+    });
+    expect(await ipc.getQuickNoteDraft()).toEqual({
+      v: 1,
+      title: "标题",
+      body: "正文",
+      updatedAt: now,
+    });
+    now += 1000;
+    await ipc.clearQuickNoteDraft();
+    expect(await ipc.getQuickNoteDraft()).toBeNull();
+    expect(localStorage.getItem("noteva-quick-note-draft")).toBeNull();
+
+    localStorage.setItem("noteva-quick-note-draft", "{bad");
+    expect(await ipc.getQuickNoteDraft()).toBeNull();
+    localStorage.setItem(
+      "noteva-quick-note-draft",
+      JSON.stringify({ v: 2, title: "a", body: "b" }),
+    );
+    expect(await ipc.getQuickNoteDraft()).toBeNull();
+    localStorage.setItem(
+      "noteva-quick-note-draft",
+      JSON.stringify({ v: 1, title: "a" }),
+    );
+    expect(await ipc.getQuickNoteDraft()).toBeNull();
+  });
+
+  it("rejects desktop-only operations with the preview error", async () => {
+    localStorage.clear();
+    const calls = [
+      () => ipc.pickQuickNoteFolder(),
+      () => ipc.useOpenFolderQuickNotes("F:/Notes"),
+      () => ipc.saveQuickNote("标题", "正文"),
+      () => ipc.showQuickNoteWindow(),
+      () => ipc.hideQuickNoteWindow(),
+      () => ipc.beginQuickNoteDrag(),
+    ];
+    for (const call of calls) {
+      await expect(call()).rejects.toThrow("速记与全局快捷键仅在桌面版可用");
+    }
+    expect(ipc.isDesktopRuntime).toBe(false);
+  });
+
+  it("returns no-op unsubscribes for all quick-note events", async () => {
+    for (const subscribe of [
+      () => ipc.onQuickNoteSettingsChanged(() => {}),
+      () => ipc.onQuickNoteRuntimeStatusChanged(() => {}),
+      () => ipc.onQuickNoteSaved(() => {}),
+      () => ipc.onQuickNoteShow(() => {}),
+    ]) {
+      const unlisten = await subscribe();
+      expect(typeof unlisten).toBe("function");
+      expect(() => unlisten()).not.toThrow();
+    }
+  });
+});
+
 describe("browser mock keybinding overrides", () => {
   afterEach(() => {
     localStorage.clear();
@@ -1170,5 +1337,161 @@ describe("browser mock keybinding overrides", () => {
     await expect(
       ipc.setKeybindingsOverrides({ v: 1, overrides: { "file.save": "Mod+Alt+S" } }),
     ).rejects.toThrow("快捷键保存失败");
+  });
+});
+
+describe("desktop quick note IPC client", () => {
+  it("maps every quick-note command to its snake_case invoke name and object params", async () => {
+    tauriMocks.invoke.mockReset();
+    tauriMocks.invoke.mockResolvedValue(undefined);
+    window.__TAURI_INTERNALS__ = {};
+    vi.resetModules();
+    try {
+      const mod = await import("./bridge");
+      const desktop = mod.ipc;
+      expect(desktop.isDesktopRuntime).toBe(true);
+
+      await desktop.getQuickNoteSettings();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "get_quick_note_settings",
+      );
+
+      const settings = {
+        v: 1 as const,
+        enabled: true,
+        shortcut: "Mod+Alt+N",
+        targetDir: "F:/Notes",
+        saveMode: "newFile" as const,
+      };
+      await desktop.setQuickNoteSettings(settings);
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "set_quick_note_settings",
+        { settings },
+      );
+
+      await desktop.getQuickNoteRuntimeStatus();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "get_quick_note_runtime_status",
+      );
+
+      await desktop.pickQuickNoteFolder();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "pick_quick_note_folder",
+      );
+
+      await desktop.useOpenFolderQuickNotes("F:/Notes");
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "use_open_folder_quick_notes",
+        { folderPath: "F:/Notes" },
+      );
+
+      await desktop.saveQuickNote("标题", "正文");
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("save_quick_note", {
+        title: "标题",
+        body: "正文",
+      });
+
+      await desktop.getQuickNoteDraft();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "get_quick_note_draft",
+      );
+
+      await desktop.saveQuickNoteDraft("草稿标题", "草稿正文");
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "save_quick_note_draft",
+        { title: "草稿标题", body: "草稿正文" },
+      );
+
+      await desktop.clearQuickNoteDraft();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "clear_quick_note_draft",
+      );
+
+      await desktop.showQuickNoteWindow();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "show_quick_note_window",
+      );
+
+      await desktop.hideQuickNoteWindow();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "hide_quick_note_window",
+      );
+
+      await desktop.beginQuickNoteDrag();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "begin_quick_note_drag",
+      );
+    } finally {
+      delete window.__TAURI_INTERNALS__;
+      vi.resetModules();
+    }
+  });
+
+  it("subscribes with the four contract event names and forwards payloads", async () => {
+    tauriMocks.listen.mockReset();
+    const unlisten = vi.fn();
+    tauriMocks.listen.mockResolvedValue(unlisten);
+    window.__TAURI_INTERNALS__ = {};
+    vi.resetModules();
+    try {
+      const mod = await import("./bridge");
+      const desktop = mod.ipc;
+      const calls: Array<[string, (event: { payload: unknown }) => void]> = [];
+      tauriMocks.listen.mockImplementation(
+        async (eventName: string, handler: (event: { payload: unknown }) => void) => {
+          calls.push([eventName, handler]);
+          return unlisten;
+        },
+      );
+
+      const settingsListener = vi.fn();
+      const statusListener = vi.fn();
+      const savedListener = vi.fn();
+      const showListener = vi.fn();
+      const unSettings = await desktop.onQuickNoteSettingsChanged(settingsListener);
+      const unStatus = await desktop.onQuickNoteRuntimeStatusChanged(statusListener);
+      const unSaved = await desktop.onQuickNoteSaved(savedListener);
+      const unShow = await desktop.onQuickNoteShow(showListener);
+
+      expect(calls.map(([name]) => name)).toEqual([
+        "app:quick-note-settings-changed",
+        "app:quick-note-status-changed",
+        "app:quick-note-saved",
+        "app:quick-note-show",
+      ]);
+
+      const settings = {
+        v: 1,
+        enabled: true,
+        shortcut: "Mod+Alt+N",
+        targetDir: "F:/Notes",
+        saveMode: "append",
+      };
+      const status = { hotkeyActive: true, lastError: null };
+      const saved = {
+        path: "F:/Notes/2026-12-28-143205.md",
+        fileName: "2026-12-28-143205.md",
+        targetDir: "F:/Notes",
+        mode: "newFile",
+        created: true,
+      };
+      calls[0][1]({ payload: settings });
+      calls[1][1]({ payload: status });
+      calls[2][1]({ payload: saved });
+      calls[3][1]({ payload: null });
+      expect(settingsListener).toHaveBeenCalledWith(settings);
+      expect(statusListener).toHaveBeenCalledWith(status);
+      expect(savedListener).toHaveBeenCalledWith(saved);
+      expect(showListener).toHaveBeenCalledWith();
+
+      unSettings();
+      unStatus();
+      unSaved();
+      unShow();
+      expect(unlisten).toHaveBeenCalledTimes(4);
+    } finally {
+      delete window.__TAURI_INTERNALS__;
+      vi.resetModules();
+    }
   });
 });

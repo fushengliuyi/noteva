@@ -320,6 +320,9 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
     expect(
       document.querySelectorAll(".shortcut-row:not(.is-fixed)"),
     ).toHaveLength(40);
+    expect(dialog.querySelector(".shortcuts-footnote")?.textContent).toContain(
+      "全局速记快捷键在「状态栏 ⋯ → 速记设置…」中单独配置。",
+    );
 
     expect(row("file.save").querySelector("kbd")?.textContent).toBe("Ctrl+S");
     expect(row("md.highlight").querySelector("kbd")?.textContent).toBe(

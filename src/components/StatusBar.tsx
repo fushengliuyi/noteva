@@ -34,6 +34,7 @@ import {
   Printer,
   RefreshCw,
   Save,
+  StickyNote,
   Sun,
   Trash2,
   Type,
@@ -101,6 +102,8 @@ interface StatusBarProps {
   onCyclePageWidth: () => void;
   onResetEditorZoom: () => void;
   onOpenShortcuts: () => void;
+  onOpenQuickNote?: () => void;
+  quickNoteSummary?: string;
   readingShortcut?: string | null;
   paragraphFocusShortcut?: string | null;
   focusShortcut?: string | null;
@@ -212,6 +215,8 @@ export function StatusBar({
   onCyclePageWidth,
   onResetEditorZoom,
   onOpenShortcuts,
+  onOpenQuickNote,
+  quickNoteSummary = "未启用",
   readingShortcut = null,
   paragraphFocusShortcut = null,
   focusShortcut = null,
@@ -670,6 +675,14 @@ export function StatusBar({
               <button type="button" onClick={runAndClose(onOpenShortcuts)}>
                 <Keyboard size={13} />
                 <span>快捷键速查</span>
+              </button>
+              <button
+                type="button"
+                onClick={runAndClose(() => onOpenQuickNote?.())}
+              >
+                <StickyNote size={13} />
+                <span>速记设置…</span>
+                <span className="status-menu-value">{quickNoteSummary}</span>
               </button>
               <div className="status-menu-divider" />
               <div className="status-menu-section">外观</div>

@@ -3,6 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StatusBar } from "./StatusBar";
+import { quickNoteStatusSummary } from "../core/quickNote";
 import type { FolderZipJobState } from "../core/folderZipExport";
 
 let container: HTMLDivElement | null = null;
@@ -39,6 +40,7 @@ interface StatusBarOverrides {
   readingShortcut?: string | null;
   paragraphFocusShortcut?: string | null;
   focusShortcut?: string | null;
+  quickNoteSummary?: string;
 }
 
 function renderStatusBar(
@@ -55,6 +57,7 @@ function renderStatusBar(
   const onCancelFolderZip = vi.fn();
   const onOpenAppearance = vi.fn();
   const onSetColorScheme = vi.fn();
+  const onOpenQuickNote = vi.fn();
   act(() => {
     root!.render(
       createElement(StatusBar, {
@@ -98,6 +101,8 @@ function renderStatusBar(
         onCyclePageWidth: noop,
         onResetEditorZoom: noop,
         onOpenShortcuts: noop,
+        onOpenQuickNote,
+        quickNoteSummary: overrides.quickNoteSummary,
         onCopyRichText: noop,
         onExportHtml: noop,
         onExportMarkdown: noop,
@@ -125,6 +130,7 @@ function renderStatusBar(
     onCancelFolderZip,
     onOpenAppearance,
     onSetColorScheme,
+    onOpenQuickNote,
   };
 }
 
@@ -458,6 +464,80 @@ describe("StatusBar shortcut hints", () => {
       ).find((candidate) => candidate.textContent?.trim().startsWith(label));
       expect(button).toBeTruthy();
       expect(button!.querySelector(".status-menu-value")).toBeNull();
+    }
+  });
+});
+
+describe("StatusBar quick note entry", () => {
+  it("lists 速记设置… right after 快捷键速查 in the 界面 section", () => {
+    renderStatusBar();
+    const menu = openOverflowMenu();
+    const labels = Array.from(menu!.querySelectorAll("button")).map(
+      (button) => button.textContent?.trim() ?? "",
+    );
+    const shortcutsIndex = labels.findIndex((label) =>
+      label.startsWith("快捷键速查"),
+    );
+    const quickNoteIndex = labels.findIndex((label) =>
+      label.startsWith("速记设置…"),
+    );
+    expect(shortcutsIndex).toBeGreaterThanOrEqual(0);
+    expect(quickNoteIndex).toBe(shortcutsIndex + 1);
+    expect(labels[quickNoteIndex]).toContain("未启用");
+
+    const sections = Array.from(
+      menu!.querySelectorAll(".status-menu-section"),
+    ).map((node) => node.textContent?.trim());
+    const uiIndex = sections.indexOf("界面");
+    expect(uiIndex).toBeGreaterThanOrEqual(0);
+    expect(sections[uiIndex + 1]).toBe("外观");
+  });
+
+  it("invokes onOpenQuickNote and closes the menu", () => {
+    const { onOpenQuickNote } = renderStatusBar();
+    const menu = openOverflowMenu();
+    clickText(menu!, "速记设置…");
+    expect(onOpenQuickNote).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+  });
+
+  it("renders the three quick-note summary states through status-menu-value", () => {
+    const baseSettings = {
+      v: 1 as const,
+      enabled: false,
+      shortcut: "Mod+Alt+N",
+      targetDir: null,
+      saveMode: "newFile" as const,
+    };
+    const states = [
+      quickNoteStatusSummary(baseSettings, {
+        hotkeyActive: false,
+        lastError: null,
+      }),
+      quickNoteStatusSummary(
+        { ...baseSettings, enabled: true },
+        { hotkeyActive: true, lastError: null },
+      ),
+      quickNoteStatusSummary(
+        { ...baseSettings, enabled: true },
+        { hotkeyActive: false, lastError: "热键被占用" },
+      ),
+    ];
+    expect(states).toEqual(["未启用", "已启用 · Ctrl+Alt+N", "未生效"]);
+    for (const summary of states) {
+      renderStatusBar(undefined, { quickNoteSummary: summary });
+      const menu = openOverflowMenu();
+      const row = Array.from(menu!.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes("速记设置…"),
+      );
+      expect(row?.querySelector(".status-menu-value")?.textContent).toBe(summary);
+      act(() => {
+        root?.unmount();
+      });
+      root = null;
+      container?.remove();
+      container = null;
+      document.body.innerHTML = "";
     }
   });
 });

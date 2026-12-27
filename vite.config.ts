@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -15,6 +16,10 @@ export default defineConfig({
   clearScreen: false,
   build: {
     rollupOptions: {
+      input: {
+        main: resolve(__dirname, "index.html"),
+        quickNote: resolve(__dirname, "quick-note.html"),
+      },
       output: {
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;

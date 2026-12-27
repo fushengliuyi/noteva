@@ -1047,7 +1047,7 @@ export function ShortcutsModal({
             <p className="shortcuts-empty">没有匹配的快捷键</p>
           )}
           <p className="shortcuts-footnote">
-            基础编辑键（Ctrl+C/V/X/Z/A、Enter、Esc、Tab 等）与系统键始终保留，不会成为可自定义动作。
+            基础编辑键（Ctrl+C/V/X/Z/A、Enter、Esc、Tab 等）与系统键始终保留，不会成为可自定义动作。全局速记快捷键在「状态栏 ⋯ → 速记设置…」中单独配置。
           </p>
         </div>
 

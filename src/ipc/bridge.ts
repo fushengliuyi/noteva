@@ -50,6 +50,11 @@ import type {
   MarkdownExportLocation,
   MarkdownExportPayload,
   NotevaIpcClient,
+  QuickNoteDraft,
+  QuickNoteRuntimeStatus,
+  QuickNoteSaved,
+  QuickNoteSettings,
+  QuickNoteSaveMode,
   RestoreTrashPayload,
   SaveCommentInput,
   TrashEntry,
@@ -57,12 +62,23 @@ import type {
   TrashRetentionDays,
   TrashSettings,
 } from "./commands";
-import { APPEARANCE_MIRROR_KEY, KEYBINDINGS_MIRROR_KEY, LEGACY_THEME_KEY } from "../app/appSupport";
 import {
+  APPEARANCE_MIRROR_KEY,
+  KEYBINDINGS_MIRROR_KEY,
+  LEGACY_THEME_KEY,
+  QUICK_NOTE_DRAFT_KEY,
+  QUICK_NOTE_MIRROR_KEY,
+} from "../app/appSupport";
+import {
+  parseChord,
   sanitizeOverrides,
   serializeOverrides,
   type KeybindingSettings,
 } from "../core/keybindings";
+import {
+  DEFAULT_QUICK_NOTE_SETTINGS,
+  QUICK_NOTE_EVENTS,
+} from "../core/quickNote";
 import {
   legacyThemeFromAppearance,
   isValidThemeId,
@@ -499,7 +515,122 @@ const tauriClient: NotevaIpcClient = {
       void unlisten();
     };
   },
+
+  getQuickNoteSettings() {
+    return invoke<QuickNoteSettings>("get_quick_note_settings");
+  },
+
+  setQuickNoteSettings(settings) {
+    return invoke<QuickNoteSettings>("set_quick_note_settings", { settings });
+  },
+
+  getQuickNoteRuntimeStatus() {
+    return invoke<QuickNoteRuntimeStatus>("get_quick_note_runtime_status");
+  },
+
+  pickQuickNoteFolder() {
+    return invoke<AuthorizedPath | null>("pick_quick_note_folder");
+  },
+
+  useOpenFolderQuickNotes(folderPath) {
+    return invoke<AuthorizedPath>("use_open_folder_quick_notes", { folderPath });
+  },
+
+  saveQuickNote(title, body) {
+    return invoke<QuickNoteSaved>("save_quick_note", { title, body });
+  },
+
+  getQuickNoteDraft() {
+    return invoke<QuickNoteDraft | null>("get_quick_note_draft");
+  },
+
+  saveQuickNoteDraft(title, body) {
+    return invoke<void>("save_quick_note_draft", { title, body });
+  },
+
+  clearQuickNoteDraft() {
+    return invoke<void>("clear_quick_note_draft");
+  },
+
+  showQuickNoteWindow() {
+    return invoke<void>("show_quick_note_window");
+  },
+
+  hideQuickNoteWindow() {
+    return invoke<void>("hide_quick_note_window");
+  },
+
+  beginQuickNoteDrag() {
+    return invoke<void>("begin_quick_note_drag");
+  },
+
+  onQuickNoteSettingsChanged(listener) {
+    return listenQuickNoteEvent<QuickNoteSettings>(
+      QUICK_NOTE_EVENTS.settingsChanged,
+      listener,
+    );
+  },
+
+  onQuickNoteRuntimeStatusChanged(listener) {
+    return listenQuickNoteEvent<QuickNoteRuntimeStatus>(
+      QUICK_NOTE_EVENTS.statusChanged,
+      listener,
+    );
+  },
+
+  onQuickNoteSaved(listener) {
+    return listenQuickNoteEvent<QuickNoteSaved>(
+      QUICK_NOTE_EVENTS.saved,
+      listener,
+    );
+  },
+
+  onQuickNoteShow(listener) {
+    return listenQuickNoteEvent<null>(QUICK_NOTE_EVENTS.show, () => listener());
+  },
 };
+
+async function listenQuickNoteEvent<T>(
+  eventName: string,
+  listener: (payload: T) => void,
+): Promise<() => void> {
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<T>(eventName, (event) => listener(event.payload));
+  return () => {
+    void unlisten();
+  };
+}
+
+const QUICK_NOTE_PREVIEW_ERROR = "速记与全局快捷键仅在桌面版可用";
+
+function defaultQuickNotePreviewSettings(): QuickNoteSettings {
+  return { ...DEFAULT_QUICK_NOTE_SETTINGS };
+}
+
+function normalizeQuickNotePreviewSettings(input: unknown): QuickNoteSettings {
+  const fallback = defaultQuickNotePreviewSettings();
+  if (!input || typeof input !== "object" || Array.isArray(input)) return fallback;
+  const record = input as Record<string, unknown>;
+  if (record.v !== undefined && record.v !== 1) return fallback;
+  let shortcut: string | null = fallback.shortcut;
+  if (record.shortcut === null) {
+    shortcut = null;
+  } else if (typeof record.shortcut === "string") {
+    const parsedShortcut = parseChord(record.shortcut);
+    if (!parsedShortcut) return fallback;
+    shortcut = parsedShortcut;
+  } else if (record.shortcut !== undefined) {
+    return fallback;
+  }
+  const enabled = record.enabled === true && shortcut !== null;
+  const targetDir =
+    typeof record.targetDir === "string" && record.targetDir.trim() !== ""
+      ? record.targetDir
+      : null;
+  const saveMode: QuickNoteSaveMode =
+    record.saveMode === "append" ? "append" : "newFile";
+  return { v: 1, enabled, shortcut, targetDir, saveMode };
+}
 
 function simpleHash(text: string): string {
   let h = 2166136261;
@@ -2664,6 +2795,120 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async onKeybindingsChanged() {
+      return () => {};
+    },
+
+    async getQuickNoteSettings() {
+      try {
+        const raw = localStorage.getItem(QUICK_NOTE_MIRROR_KEY);
+        if (!raw) return defaultQuickNotePreviewSettings();
+        const parsed = JSON.parse(raw) as unknown;
+        return normalizeQuickNotePreviewSettings(parsed);
+      } catch {
+        return defaultQuickNotePreviewSettings();
+      }
+    },
+
+    async setQuickNoteSettings(settings) {
+      const normalized = normalizeQuickNotePreviewSettings(settings);
+      try {
+        localStorage.setItem(QUICK_NOTE_MIRROR_KEY, JSON.stringify(normalized));
+      } catch {
+        // localStorage may be unavailable; preview still works in-memory.
+      }
+      return normalized;
+    },
+
+    async getQuickNoteRuntimeStatus() {
+      return { hotkeyActive: false, lastError: null };
+    },
+
+    async pickQuickNoteFolder() {
+      throw new Error(QUICK_NOTE_PREVIEW_ERROR);
+    },
+
+    async useOpenFolderQuickNotes(_folderPath) {
+      throw new Error(QUICK_NOTE_PREVIEW_ERROR);
+    },
+
+    async saveQuickNote(_title, _body) {
+      throw new Error(QUICK_NOTE_PREVIEW_ERROR);
+    },
+
+    async getQuickNoteDraft() {
+      try {
+        const raw = localStorage.getItem(QUICK_NOTE_DRAFT_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return null;
+        }
+        const record = parsed as Record<string, unknown>;
+        if (record.v !== undefined && record.v !== 1) return null;
+        if (typeof record.title !== "string" || typeof record.body !== "string") {
+          return null;
+        }
+        return {
+          v: 1,
+          title: record.title,
+          body: record.body,
+          updatedAt:
+            typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt)
+              ? record.updatedAt
+              : Date.now(),
+        };
+      } catch {
+        return null;
+      }
+    },
+
+    async saveQuickNoteDraft(title, body) {
+      const draft: QuickNoteDraft = {
+        v: 1,
+        title,
+        body,
+        updatedAt: Date.now(),
+      };
+      try {
+        localStorage.setItem(QUICK_NOTE_DRAFT_KEY, JSON.stringify(draft));
+      } catch {
+        // localStorage may be unavailable; preview still works in-memory.
+      }
+    },
+
+    async clearQuickNoteDraft() {
+      try {
+        localStorage.removeItem(QUICK_NOTE_DRAFT_KEY);
+      } catch {
+        // ignore unavailable storage
+      }
+    },
+
+    async showQuickNoteWindow() {
+      throw new Error(QUICK_NOTE_PREVIEW_ERROR);
+    },
+
+    async hideQuickNoteWindow() {
+      throw new Error(QUICK_NOTE_PREVIEW_ERROR);
+    },
+
+    async beginQuickNoteDrag() {
+      throw new Error(QUICK_NOTE_PREVIEW_ERROR);
+    },
+
+    async onQuickNoteSettingsChanged() {
+      return () => {};
+    },
+
+    async onQuickNoteRuntimeStatusChanged() {
+      return () => {};
+    },
+
+    async onQuickNoteSaved() {
+      return () => {};
+    },
+
+    async onQuickNoteShow() {
       return () => {};
     },
   };

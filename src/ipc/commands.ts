@@ -35,6 +35,63 @@ import type {
 import type { KeybindingSettings } from "../core/keybindings";
 
 export type { CommentAnchor, CommentKind } from "../core/commentAnchor";
+export { QUICK_NOTE_EVENTS } from "../core/quickNote";
+
+export type QuickNoteSaveMode = "newFile" | "append";
+
+export interface QuickNoteSettings {
+  v: 1;
+  enabled: boolean;
+  shortcut: string | null;
+  targetDir: string | null;
+  saveMode: QuickNoteSaveMode;
+}
+
+export interface QuickNoteRuntimeStatus {
+  hotkeyActive: boolean;
+  lastError: string | null;
+}
+
+export interface QuickNoteDraft {
+  v: 1;
+  title: string;
+  body: string;
+  updatedAt: number;
+}
+
+export interface QuickNoteSaved {
+  path: string;
+  fileName: string;
+  targetDir: string;
+  mode: QuickNoteSaveMode;
+  created: boolean;
+}
+
+/** Unsubscribe callback returned by the quick-note event subscriptions. */
+export type UnlistenFn = () => void;
+
+export interface QuickNoteIpc {
+  getQuickNoteSettings(): Promise<QuickNoteSettings>;
+  setQuickNoteSettings(settings: QuickNoteSettings): Promise<QuickNoteSettings>;
+  getQuickNoteRuntimeStatus(): Promise<QuickNoteRuntimeStatus>;
+  pickQuickNoteFolder(): Promise<AuthorizedPath | null>;
+  useOpenFolderQuickNotes(folderPath: string): Promise<AuthorizedPath>;
+  saveQuickNote(title: string, body: string): Promise<QuickNoteSaved>;
+  getQuickNoteDraft(): Promise<QuickNoteDraft | null>;
+  saveQuickNoteDraft(title: string, body: string): Promise<void>;
+  clearQuickNoteDraft(): Promise<void>;
+  showQuickNoteWindow(): Promise<void>;
+  hideQuickNoteWindow(): Promise<void>;
+  beginQuickNoteDrag(): Promise<void>;
+  onQuickNoteSettingsChanged(
+    listener: (settings: QuickNoteSettings) => void,
+  ): Promise<UnlistenFn>;
+  onQuickNoteRuntimeStatusChanged(
+    listener: (status: QuickNoteRuntimeStatus) => void,
+  ): Promise<UnlistenFn>;
+  onQuickNoteSaved(listener: (saved: QuickNoteSaved) => void): Promise<UnlistenFn>;
+  onQuickNoteShow(listener: () => void): Promise<UnlistenFn>;
+}
 
 export interface CommentRecord {
   id: string;
@@ -333,7 +390,7 @@ export interface CopiedImagePayload {
   clipboardSeq: number | null;
 }
 
-export interface NotevaIpcClient {
+export interface NotevaIpcClient extends QuickNoteIpc {
   readonly isDesktopRuntime: boolean;
 
   // Editor-first file access (no workspace required)
