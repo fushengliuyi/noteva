@@ -13,7 +13,11 @@ import {
   type CustomThemeFileInfo,
   type ThemeChangedPayload,
 } from "../core/theme";
-import { CUSTOM_STYLE_ELEMENT_ID } from "../core/themeDom";
+import {
+  CUSTOM_STYLE_ELEMENT_ID,
+  applyAppearanceToDocument,
+  setCustomStyle,
+} from "../core/themeDom";
 import { APPEARANCE_DESKTOP_ONLY, useAppearance, type UseAppearanceResult } from "./useAppearance";
 
 const mocks = vi.hoisted(() => ({
@@ -308,6 +312,64 @@ describe("boot reconciliation", () => {
     expect(mocks.ipc.listCustomThemes).not.toHaveBeenCalled();
     expect(mocks.ipc.onThemeChanged).not.toHaveBeenCalled();
     expect(attrs()).toEqual({ theme: "mist", scheme: "dark", mode: "system" });
+  });
+
+  it("keeps the bootstrap mirror state, cache and injected style when listing themes fails", async () => {
+    setMirror({ preset: "demo", colorScheme: "light" });
+    const parsed = parseThemeCss(VALID_THEME_CSS, "demo");
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    applyAppearanceToDocument({ preset: "demo", colorScheme: "light" }, false);
+    setCustomStyle(parsed.css);
+    localStorage.setItem(
+      CUSTOM_THEME_CACHE_KEY,
+      JSON.stringify({ id: "demo", sha256: "sha-demo", css: parsed.css }),
+    );
+    mocks.ipc.getAppearanceSettings.mockResolvedValue({
+      preset: "demo",
+      colorScheme: "light",
+    });
+    mocks.ipc.listCustomThemes.mockRejectedValueOnce(new Error("list boom"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const result = await mountAppearance();
+    expect(mocks.ipc.getAppearanceSettings).toHaveBeenCalledTimes(1);
+    expect(mocks.ipc.listCustomThemes).toHaveBeenCalledTimes(1);
+    expect(result.settings).toEqual({ preset: "demo", colorScheme: "light" });
+    expect(result.effectivePreset).toBe("demo");
+    expect(result.fallbackReason).toBeNull();
+    expect(attrs()).toEqual({ theme: "demo", scheme: "light", mode: "light" });
+    expect(customStyle()?.textContent).toBe(parsed.css);
+    expect(localStorage.getItem(CUSTOM_THEME_CACHE_KEY)).not.toBeNull();
+    expect(mocks.ipc.setAppearanceSettings).not.toHaveBeenCalled();
+    expect(mocks.showToast).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it("keeps the bootstrap mirror state and cache when reading stored settings fails", async () => {
+    setMirror({ preset: "demo", colorScheme: "light" });
+    const parsed = parseThemeCss(VALID_THEME_CSS, "demo");
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    applyAppearanceToDocument({ preset: "demo", colorScheme: "light" }, false);
+    setCustomStyle(parsed.css);
+    localStorage.setItem(
+      CUSTOM_THEME_CACHE_KEY,
+      JSON.stringify({ id: "demo", sha256: "sha-demo", css: parsed.css }),
+    );
+    mocks.ipc.getAppearanceSettings.mockRejectedValueOnce(new Error("get boom"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const result = await mountAppearance();
+    expect(result.settings).toEqual({ preset: "demo", colorScheme: "light" });
+    expect(result.effectivePreset).toBe("demo");
+    expect(attrs()).toEqual({ theme: "demo", scheme: "light", mode: "light" });
+    expect(customStyle()?.textContent).toBe(parsed.css);
+    expect(localStorage.getItem(CUSTOM_THEME_CACHE_KEY)).not.toBeNull();
+    expect(mocks.ipc.setAppearanceSettings).not.toHaveBeenCalled();
+    expect(mocks.ipc.listCustomThemes).not.toHaveBeenCalled();
+    expect(mocks.showToast).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
   });
 
   it("self-heals a stored custom preset that no longer exists", async () => {
@@ -620,6 +682,32 @@ describe("focus-triggered refresh", () => {
     });
     expect(mocks.ipc.listCustomThemes).toHaveBeenCalledTimes(3);
     expect(mocks.ipc.readCustomTheme).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the existing custom theme list when a refresh fails", async () => {
+    mocks.ipc.getAppearanceSettings.mockResolvedValue({
+      preset: "my-theme",
+      colorScheme: "light",
+    });
+    setThemeFiles(setSelected("my-theme", VALID_THEME_CSS, "sha-1"));
+    await mountAppearance();
+    expect(api().customThemes).toHaveLength(1);
+    expect(api().parsed.get("my-theme")?.ok).toBe(true);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.ipc.listCustomThemes.mockRejectedValueOnce(new Error("list boom"));
+    let refreshed = true;
+    await act(async () => {
+      refreshed = await api().refreshCustomThemes();
+      await flush();
+    });
+    expect(refreshed).toBe(false);
+    expect(api().customThemes).toEqual([fileInfo("my-theme", "sha-1")]);
+    expect(api().parsed.get("my-theme")?.ok).toBe(true);
+    expect(api().effectivePreset).toBe("my-theme");
+    expect(customStyle()?.textContent).not.toBe("");
+    expect(mocks.showToast).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
   });
 
   it("re-reads when sha256 changes and updates the injected style and cache", async () => {

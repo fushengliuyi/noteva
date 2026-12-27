@@ -680,30 +680,33 @@ export function useAppearance(showToast: AppearanceToast) {
         console.warn("读取外观设置失败", err);
       }
       if (cancelled) return;
-      if (gotStored) {
-        const desired =
-          stored ?? normalizeAppearance(readMirroredAppearance());
-        if (stored === null) {
-          try {
-            await ipc.setAppearanceSettings(desired);
-          } catch (err) {
-            console.warn("写入迁移外观设置失败", err);
-          }
-          if (cancelled) return;
+      // PRD §7.3 step 6: on any IPC failure stay on the bootstrap mirror /
+      // default state — never applyState, clear the valid theme cache, write
+      // settings or show a fallback toast.
+      if (!gotStored) return;
+      const desired = stored ?? normalizeAppearance(readMirroredAppearance());
+      if (stored === null) {
+        try {
+          await ipc.setAppearanceSettings(desired);
+        } catch (err) {
+          console.warn("写入迁移外观设置失败", err);
         }
-        settingsRef.current = desired;
-        if (ipc.isDesktopRuntime) {
-          await refreshThemes({ missingMessage: "not-exist" });
-          if (cancelled) return;
-        }
-        applyState(settingsRef.current, { mirror: true });
-      } else {
-        if (ipc.isDesktopRuntime) {
-          await refreshThemes({ missingMessage: "removed" });
-          if (cancelled) return;
-        }
-        applyState(settingsRef.current, { mirror: true });
+        if (cancelled) return;
       }
+      const priorSettings = settingsRef.current;
+      settingsRef.current = desired;
+      if (ipc.isDesktopRuntime) {
+        const refreshed = await refreshThemes({ missingMessage: "not-exist" });
+        if (cancelled) return;
+        if (!refreshed) {
+          // Keep the bootstrap mirror state untouched: no applyState, no
+          // cache removal, no fallback toast, no settings self-heal write.
+          settingsRef.current = priorSettings;
+          console.warn("刷新自定义主题失败，保持启动镜像状态");
+          return;
+        }
+      }
+      applyState(settingsRef.current, { mirror: true });
     };
     void boot();
     return () => {

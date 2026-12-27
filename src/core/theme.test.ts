@@ -781,7 +781,7 @@ describe("shared accept fixtures P-01..P-11", () => {
     expect(result.issues.length).toBeGreaterThanOrEqual(1);
     expect(result.issues[0].kind).toBe("unsupported-at-rule");
     expect(result.issues[0].message).toBe(
-      '@media 不支持；深色请使用 :root[data-color-scheme="dark"]',
+      '@media 不支持；深色请用 :root[data-color-scheme="dark"]',
     );
     expect(result.css).toBe("");
     expect(result.ruleCount).toBe(0);
@@ -1219,6 +1219,78 @@ describe("parseThemeCss ignored categories", () => {
     if (noRoot.ok) expect(noRoot.previewColors).toBeUndefined();
   });
 
+  it("merges previewColors from every top-level :root block in source order (later wins)", () => {
+    const split = parseThemeCss(
+      ":root { --bg-canvas: #111111; }\n:root { --accent: #222222; }",
+      DEMO_ID,
+    );
+    expect(split.ok).toBe(true);
+    if (!split.ok) return;
+    expect(split.previewColors).toEqual({
+      canvas: "#111111",
+      accent: "#222222",
+    });
+    // Every :root rule is still emitted in the normalized CSS.
+    expect(split.ruleCount).toBe(2);
+    expect(split.css.split("\n")).toHaveLength(2);
+
+    const emptyFirst = parseThemeCss(
+      ":root {}\n:root { --accent: #2563eb; }",
+      DEMO_ID,
+    );
+    expect(emptyFirst.ok).toBe(true);
+    if (!emptyFirst.ok) return;
+    expect(emptyFirst.previewColors).toEqual({ accent: "#2563eb" });
+
+    const laterWins = parseThemeCss(
+      ":root { --accent: #111111; --bg-canvas: #ffffff; }\n:root { --accent: #222222; }",
+      DEMO_ID,
+    );
+    expect(laterWins.ok).toBe(true);
+    if (!laterWins.ok) return;
+    expect(laterWins.previewColors).toEqual({
+      canvas: "#ffffff",
+      accent: "#222222",
+    });
+
+    const darkOnly = parseThemeCss(
+      ':root[data-color-scheme="dark"] { --bg-canvas: #1c1c1e; --accent: #7aa7ff; }',
+      DEMO_ID,
+    );
+    expect(darkOnly.ok).toBe(true);
+    if (!darkOnly.ok) return;
+    expect(darkOnly.previewColors).toBeUndefined();
+  });
+
+  it("keeps the final character and reports an issue for unclosed rule blocks", () => {
+    const doc = parseThemeCss("h1 { color: red", DEMO_ID);
+    expect(doc.ok).toBe(true);
+    if (!doc.ok) return;
+    expect(doc.css).toContain("color: red;");
+    expect(doc.issues.some((issue) => issue.kind === "invalid-declaration")).toBe(true);
+    expect(doc.issues.find((issue) => issue.kind === "invalid-declaration")?.message).toBe(
+      "规则块缺少闭合的 }",
+    );
+
+    const root = parseThemeCss(":root { --accent: #123456", DEMO_ID);
+    expect(root.ok).toBe(true);
+    if (!root.ok) return;
+    expect(root.previewColors?.accent).toBe("#123456");
+    expect(root.issues.filter((issue) => issue.kind === "invalid-declaration")).toHaveLength(1);
+    expect(root.issues.find((issue) => issue.kind === "invalid-declaration")?.message).toBe(
+      "规则块缺少闭合的 }",
+    );
+
+    const dark = parseThemeCss(
+      ':root[data-color-scheme="dark"] { --accent: #123456',
+      DEMO_ID,
+    );
+    expect(dark.ok).toBe(true);
+    if (!dark.ok) return;
+    expect(dark.css).toContain("--accent: #123456;");
+    expect(dark.issues.some((issue) => issue.kind === "invalid-declaration")).toBe(true);
+  });
+
   it("reports original line numbers across multiline comments", () => {
     const result = parseThemeCss(
       "/* line1\nline2 */\nh1 {\n  color: red;\n  position: fixed;\n}",
@@ -1286,9 +1358,9 @@ describe("formatThemeIssue", () => {
       formatThemeIssue({
         line: 1,
         kind: "unsupported-at-rule",
-        message: "@media 不支持；深色请使用 :root[data-color-scheme=\"dark\"]",
+        message: "@media 不支持；深色请用 :root[data-color-scheme=\"dark\"]",
       }),
-    ).toBe('第 1 行：@media 不支持；深色请使用 :root[data-color-scheme="dark"]');
+    ).toBe('第 1 行：@media 不支持；深色请用 :root[data-color-scheme="dark"]');
   });
 });
 

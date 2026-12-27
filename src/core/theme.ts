@@ -860,7 +860,12 @@ interface BlockParseOutcome {
   next: number;
 }
 
-function findBlockEnd(text: string, openIndex: number): number {
+interface BlockEnd {
+  end: number;
+  closed: boolean;
+}
+
+function findBlockEnd(text: string, openIndex: number): BlockEnd {
   let depth = 0;
   let quote: string | null = null;
   let i = openIndex;
@@ -880,11 +885,11 @@ function findBlockEnd(text: string, openIndex: number): number {
     if (ch === "{") depth += 1;
     else if (ch === "}") {
       depth -= 1;
-      if (depth === 0) return i + 1;
+      if (depth === 0) return { end: i + 1, closed: true };
     }
     i += 1;
   }
-  return text.length;
+  return { end: text.length, closed: false };
 }
 
 function parseDeclarations(
@@ -922,7 +927,7 @@ function parseDeclarations(
     }
     if (j < end && text[j] === "{") {
       // Nested rule / CSS Nesting: ignore the inner rule and report it.
-      const nestedEnd = findBlockEnd(text, j);
+      const nestedEnd = findBlockEnd(text, j).end;
       const nestedSel = text.slice(declStart, j).trim();
       addIssue({
         pos: declStart,
@@ -1049,13 +1054,13 @@ export function parseThemeCss(source: string, id: string): ThemeParseResult {
   };
 
   const rules: string[] = [];
-  let lightRootProps = new Map<string, string>();
-  let previewProps: Map<string, string> | null = null;
+  // Merge all top-level `:root` blocks in source order (later values win);
+  // `:root[data-color-scheme="dark"]` does not contribute to previewColors.
+  const lightRootProps = new Map<string, string>();
 
   const parseRootBlock = (
     blockStart: number,
     blockEnd: number,
-    target: Map<string, string> | null,
   ): Map<string, string> => {
     const props = new Map<string, string>();
     const outcome = parseDeclarations(text, blockStart, blockEnd, (issue) => pushIssue(issue));
@@ -1089,10 +1094,6 @@ export function parseThemeCss(source: string, id: string): ThemeParseResult {
         continue;
       }
       props.set(prop, value);
-    }
-    if (target) {
-      target = props;
-      previewProps = props;
     }
     return props;
   };
@@ -1129,7 +1130,7 @@ export function parseThemeCss(source: string, id: string): ThemeParseResult {
         j += 1;
       }
       if (j < text.length && text[j] === "{") {
-        i = findBlockEnd(text, j);
+        i = findBlockEnd(text, j).end;
       } else {
         i = j < text.length ? j + 1 : j;
       }
@@ -1138,7 +1139,7 @@ export function parseThemeCss(source: string, id: string): ThemeParseResult {
       if (name === "font-face") {
         message = "@font-face 不支持；自定义主题不能加载字体";
       } else if (name === "media") {
-        message = '@media 不支持；深色请使用 :root[data-color-scheme="dark"]';
+        message = '@media 不支持；深色请用 :root[data-color-scheme="dark"]';
       } else if (name === "keyframes" || name === "-webkit-keyframes" || name === "-moz-keyframes") {
         message = "不支持的 @ 规则：@keyframes";
       } else {
@@ -1189,19 +1190,27 @@ export function parseThemeCss(source: string, id: string): ThemeParseResult {
     }
     const selector = text.slice(ruleStart, j).trim();
     const blockStart = j + 1;
-    const next = findBlockEnd(text, j);
-    const blockEnd = next > blockStart ? next - 1 : blockStart;
+    const block = findBlockEnd(text, j);
+    // An unclosed block runs to EOF; keep every character instead of dropping
+    // the last one, and report the missing `}` in the issue summary.
+    const blockEnd = block.closed ? block.end - 1 : block.end;
+    if (!block.closed) {
+      pushIssue({
+        pos: ruleStart,
+        kind: "invalid-declaration",
+        selector: selector.slice(0, 80),
+        message: "规则块缺少闭合的 }",
+      });
+    }
 
     if (selector === ":root") {
-      const props = parseRootBlock(blockStart, blockEnd, null);
+      const props = parseRootBlock(blockStart, blockEnd);
       if (props.size > 0) {
         rules.push(formatRule(rootScopeSelector(id), Array.from(props.entries())));
       }
-      // Keep the light :root map for previewColors (last :root block wins).
-      lightRootProps = props;
-      if (previewProps === null) previewProps = props;
+      for (const [prop, value] of props) lightRootProps.set(prop, value);
     } else if (selector === ':root[data-color-scheme="dark"]') {
-      const props = parseRootBlock(blockStart, blockEnd, null);
+      const props = parseRootBlock(blockStart, blockEnd);
       if (props.size > 0) {
         rules.push(`@media screen { ${formatRule(darkRootSelector(id), Array.from(props.entries()))} }`);
       }
@@ -1261,11 +1270,11 @@ export function parseThemeCss(source: string, id: string): ThemeParseResult {
         rules.push(formatRule(scoped, Array.from(props.entries())));
       }
     }
-    i = next;
+    i = block.end;
   }
 
   const css = rules.join("\n");
-  const sourceForPreview = previewProps ?? lightRootProps;
+  const sourceForPreview = lightRootProps;
   const previewColors: ThemePreviewColors = {};
   const takeColor = (token: string): string | undefined => {
     const value = sourceForPreview.get(token);

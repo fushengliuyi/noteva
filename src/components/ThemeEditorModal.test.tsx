@@ -180,22 +180,23 @@ describe("ThemeEditorModal new mode", () => {
     expect(card.querySelector(".theme-editor-summary")?.textContent).toBe("");
   });
 
-  it("debounces parsing for 200 ms, enables save for a valid id, and saves with apply", async () => {
+  it("enables save synchronously for a valid id while the summary parse stays debounced", async () => {
     const props = await renderEditor();
     await advance(200);
 
     await typeInto(idInput(), "my-theme");
     expect(idInput().getAttribute("aria-invalid")).toBeNull();
     expect(dialog().querySelector(".theme-editor-hint")).toBeNull();
-    expect(buttonByText("保存").disabled).toBe(true);
 
-    // The previous parse result (for id "custom") is invalid.
+    // Save eligibility follows the current source immediately; the displayed
+    // summary still shows the previous debounced parse (for invalid id "custom").
+    expect(buttonByText("保存").disabled).toBe(false);
     expect(dialog().querySelector(".theme-editor-summary")?.textContent).toContain(
       "无法保存：",
     );
 
     await advance(199);
-    expect(buttonByText("保存").disabled).toBe(true);
+    expect(buttonByText("保存").disabled).toBe(false);
 
     await advance(1);
     const summary = dialog().querySelector(".theme-editor-summary")?.textContent;
@@ -221,6 +222,30 @@ describe("ThemeEditorModal new mode", () => {
     expect(summary?.querySelector(".is-error")).not.toBeNull();
     expect(buttonByText("保存").disabled).toBe(true);
     expect(props.onSave).not.toHaveBeenCalled();
+  });
+
+  it("disables save immediately when valid CSS becomes forbidden or oversized (no debounce window)", async () => {
+    const props = await renderEditor();
+    await typeInto(idInput(), "my-theme");
+    await advance(200);
+    expect(buttonByText("保存").disabled).toBe(false);
+
+    // Switch to hard-forbidden CSS and try to save without advancing timers.
+    await typeInto(textarea(), '@import "x.css";');
+    expect(buttonByText("保存").disabled).toBe(true);
+    await click(buttonByText("保存"));
+    expect(props.onSave).not.toHaveBeenCalled();
+
+    await typeInto(textarea(), "h1 { background: url(https://example.com/x.png); }");
+    expect(buttonByText("保存").disabled).toBe(true);
+    await click(buttonByText("保存"));
+    expect(props.onSave).not.toHaveBeenCalled();
+
+    await typeInto(textarea(), "a".repeat(64 * 1024 + 1));
+    expect(buttonByText("保存").disabled).toBe(true);
+    await click(buttonByText("保存"));
+    expect(props.onSave).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
   });
 
   it("lists non-effective issues and caps the list with a remaining count", async () => {
@@ -340,7 +365,9 @@ describe("ThemeEditorModal edit mode", () => {
     expect(hint?.textContent).toBe("标识创建后不可修改");
     expect(input.getAttribute("aria-describedby")).toBe(hint?.id);
     expect(textarea().value).toBe("h1 { color: red; }");
-    expect(buttonByText("保存").disabled).toBe(true);
+    // Valid id + valid source are evaluated synchronously; the 200 ms debounce
+    // only delays the summary text.
+    expect(buttonByText("保存").disabled).toBe(false);
 
     await advance(200);
     expect(dialog().querySelector(".theme-editor-summary")?.textContent).toContain(

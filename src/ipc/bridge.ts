@@ -60,6 +60,7 @@ import type {
 import { APPEARANCE_MIRROR_KEY, LEGACY_THEME_KEY } from "../app/appSupport";
 import {
   legacyThemeFromAppearance,
+  isValidThemeId,
   normalizeAppearance,
   resolveColorScheme,
   type AppearanceSettings,
@@ -2543,7 +2544,15 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         if (!raw) return null;
         const parsed = JSON.parse(raw) as unknown;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-        return normalizeAppearance(parsed);
+        const record = parsed as Record<string, unknown>;
+        const colorOk =
+          record.colorScheme === "light" ||
+          record.colorScheme === "dark" ||
+          record.colorScheme === "system";
+        const presetOk =
+          typeof record.preset === "string" && isValidThemeId(record.preset);
+        if (!colorOk || !presetOk) return null;
+        return normalizeAppearance(record);
       } catch {
         return null;
       }

@@ -12,6 +12,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { Monitor, Moon, Sun, X } from "lucide-react";
@@ -62,6 +63,13 @@ export interface AppearanceModalProps {
   fallbackReason: string | null;
   isDesktop: boolean;
   themeDisplayName: (id: string) => string;
+  /** Immediate custom-theme refresh when the modal opens (PRD §6.4). */
+  onOpened?: () => void | Promise<unknown>;
+  /**
+   * Fallback entry button when the element focused before opening (e.g. an
+   * overflow menu item unmounted by runAndClose) is already gone.
+   */
+  returnFocusRef?: RefObject<HTMLElement>;
   onClose: () => void;
   onSelectPreset: (preset: string) => void | Promise<unknown>;
   onSelectColorMode: (mode: ColorMode) => void | Promise<unknown>;
@@ -154,6 +162,8 @@ export function AppearanceModal(props: AppearanceModalProps) {
     fallbackReason,
     isDesktop,
     themeDisplayName,
+    onOpened,
+    returnFocusRef,
     onClose,
     onSelectPreset,
     onSelectColorMode,
@@ -174,18 +184,31 @@ export function AppearanceModal(props: AppearanceModalProps) {
   const [editor, setEditor] = useState<EditorState | null>(null);
   editorOpenRef.current = editor !== null;
 
-  // Initial focus + restore the trigger on close.
+  // Initial focus + immediate theme refresh + restore the trigger on close.
   useEffect(() => {
+    const active = document.activeElement;
     previousFocusRef.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+        ? active
         : null;
+    void onOpened?.();
     const timer = window.setTimeout(() => cardRef.current?.focus(), 0);
     return () => {
       window.clearTimeout(timer);
       const previous = previousFocusRef.current;
-      if (previous && previous.isConnected) previous.focus();
+      if (previous && previous.isConnected) {
+        previous.focus();
+        return;
+      }
+      // The opener (e.g. an overflow menu item) was unmounted before mount:
+      // fall back to the entry button.
+      const fallback = returnFocusRef?.current;
+      if (fallback && fallback.isConnected) fallback.focus();
     };
+    // Mount-only: onOpened/returnFocusRef are stable for a given open cycle.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Keyboard: Esc close (unless the editor or a confirm dialog is on top),

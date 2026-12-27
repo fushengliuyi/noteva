@@ -1011,9 +1011,27 @@ describe("browser mock appearance themes", () => {
       "noteva-appearance",
       JSON.stringify({ preset: "NOPE", colorScheme: "nope" }),
     );
+    expect(await ipc.getAppearanceSettings()).toBeNull();
+  });
+
+  it("returns null for mirrored settings with invalid fields so legacy migration runs", async () => {
+    localStorage.clear();
+    for (const invalid of [
+      { preset: "NOPE", colorScheme: "nope" },
+      { preset: "night", colorScheme: "light" },
+      { preset: "paper", colorScheme: "nope" },
+      { preset: 42, colorScheme: "light" },
+    ]) {
+      localStorage.setItem("noteva-appearance", JSON.stringify(invalid));
+      expect(await ipc.getAppearanceSettings()).toBeNull();
+    }
+    localStorage.setItem(
+      "noteva-appearance",
+      JSON.stringify({ v: 1, preset: "mist", colorScheme: "system" }),
+    );
     expect(await ipc.getAppearanceSettings()).toEqual({
-      preset: "paper",
-      colorScheme: "light",
+      preset: "mist",
+      colorScheme: "system",
     });
   });
 

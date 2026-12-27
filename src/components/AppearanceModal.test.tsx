@@ -210,6 +210,60 @@ describe("AppearanceModal shell and footer", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
+  it("calls onOpened once on mount for an immediate theme refresh", async () => {
+    const onOpened = vi.fn();
+    await renderModal({ onOpened });
+    expect(onOpened).toHaveBeenCalledTimes(1);
+    expect(dialog()).not.toBeNull();
+  });
+
+  it("falls back to returnFocusRef when the opener is unmounted before mount", async () => {
+    const opener = document.createElement("button");
+    opener.textContent = "overflow menu item";
+    document.body.appendChild(opener);
+    opener.focus();
+    opener.remove();
+    expect(document.activeElement).toBe(document.body);
+
+    const fallback = document.createElement("button");
+    fallback.textContent = "overflow button";
+    document.body.appendChild(fallback);
+
+    await renderModal({ returnFocusRef: { current: fallback } });
+    await advance(0);
+    expect(document.activeElement).toBe(dialog());
+
+    const mounted = root as Root;
+    root = null;
+    await act(async () => {
+      mounted.unmount();
+      await flush();
+    });
+    expect(document.activeElement).toBe(fallback);
+  });
+
+  it("prefers the still-connected previous element over returnFocusRef", async () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "status appearance";
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const fallback = document.createElement("button");
+    fallback.textContent = "overflow button";
+    document.body.appendChild(fallback);
+
+    await renderModal({ returnFocusRef: { current: fallback } });
+    await advance(0);
+    expect(document.activeElement).toBe(dialog());
+
+    const mounted = root as Root;
+    root = null;
+    await act(async () => {
+      mounted.unmount();
+      await flush();
+    });
+    expect(document.activeElement).toBe(trigger);
+  });
+
   it("shows the fallback banner only when a fallback reason exists", async () => {
     await renderModal({ fallbackReason: "主题文件无法加载" });
     const banner = dialog().querySelector('[role="alert"]');

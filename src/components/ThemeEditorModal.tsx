@@ -1,12 +1,12 @@
 /**
  * Custom CSS theme editor modal (PRD §8.4). Create mode asks for a theme id
  * (default `custom`) and starts from the built-in template; edit mode keeps
- * the id read-only. Parsing runs through the pure `parseThemeCss` after a
- * 200 ms debounce; save is disabled whenever parsing fails, the id is invalid
- * or the source exceeds 64 KiB.
+ * the id read-only. The 200 ms debounce only drives the displayed parse
+ * summary; save eligibility is evaluated synchronously against the current
+ * source/id, so forbidden CSS cannot be saved inside a debounce window.
  */
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { confirmAction } from "./ConfirmDialog";
@@ -112,10 +112,16 @@ export function ThemeEditorModal({
   const [saveError, setSaveError] = useState<string | null>(null);
 
   const id = mode === "new" ? idValue : (themeId ?? "");
+  const targetId = id;
   const idValid = mode === "edit" ? isValidThemeId(id) : isValidThemeId(idValue);
   const dirty =
     css !== initialSource || (mode === "new" && idValue !== initialId);
   const tooLarge = utf8Length(css) > THEME_CSS_MAX_BYTES;
+  // Synchronous gate for canSave / handleSave; never debounced.
+  const currentParse = useMemo(
+    () => parseThemeCss(css, targetId),
+    [css, targetId],
+  );
 
   // Debounced parse of the current id + source.
   useEffect(() => {
@@ -163,10 +169,12 @@ export function ThemeEditorModal({
 
   const handleSave = useCallback(async () => {
     if (savingRef.current) return;
-    const targetId = mode === "new" ? idValue : (themeId ?? "");
     if (!isValidThemeId(targetId)) return;
-    if (tooLarge) return;
-    if (!parseResult || !parseResult.ok) return;
+    if (utf8Length(css) > THEME_CSS_MAX_BYTES) return;
+    // Re-validate synchronously right before saving; the debounced summary
+    // must never widen the save gate.
+    const check = parseThemeCss(css, targetId);
+    if (!check.ok) return;
     savingRef.current = true;
     setSaving(true);
     setSaveError(null);
@@ -185,7 +193,7 @@ export function ThemeEditorModal({
       savingRef.current = false;
       setSaving(false);
     }
-  }, [css, idValue, mode, onSave, onClose, parseResult, themeId, tooLarge]);
+  }, [css, mode, onSave, onClose, targetId]);
 
   // Window-level keyboard: IME guard, Esc, focus loop inside the card.
   useEffect(() => {
@@ -232,8 +240,7 @@ export function ThemeEditorModal({
     idValid &&
     !tooLarge &&
     !saving &&
-    parseResult !== null &&
-    parseResult.ok;
+    currentParse.ok;
 
   const renderSummary = () => {
     if (saveError) {

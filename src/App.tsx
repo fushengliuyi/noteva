@@ -1806,6 +1806,8 @@ export function App() {
           fallbackReason={appearance.fallbackReason}
           isDesktop={appearance.isDesktop}
           themeDisplayName={appearance.themeDisplayName}
+          onOpened={appearance.refreshCustomThemes}
+          returnFocusRef={statusOverflowButtonRef}
           onClose={closeAppearance}
           onSelectPreset={(preset) => appearance.setPreset(preset)}
           onSelectColorMode={(mode) => appearance.setColorScheme(mode)}
