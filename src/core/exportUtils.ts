@@ -4,6 +4,8 @@ import { footnoteNumberMap } from "./footnotes";
 import { isLocalImageSrc } from "./imagePath";
 import { assignHeadingSlugs, resolveHeadingIndex } from "./headingAnchor";
 import { markdownToHtml } from "./markdownCodec";
+import { isValidThemeId } from "./theme";
+import { collectThemeTokensFromDocument } from "./themeDom";
 
 function escapeHtml(text: string): string {
   return text
@@ -396,37 +398,60 @@ export async function inlineLocalImages(
   return doc.body.innerHTML;
 }
 
-function composeStandaloneHtml(title: string, bodyHtml: string): string {
+function exportAppearanceForDocument(override?: {
+  preset?: string;
+  resolved?: "light" | "dark";
+}): { preset: string; resolved: "light" | "dark" } {
+  const root =
+    typeof document !== "undefined" ? document.documentElement : null;
+  const rawPreset = override?.preset ?? root?.getAttribute("data-theme") ?? "";
+  const preset = isValidThemeId(rawPreset) ? rawPreset : "paper";
+  const rawResolved =
+    override?.resolved ??
+    (root?.getAttribute("data-color-scheme") === "dark" ? "dark" : "light");
+  return { preset, resolved: rawResolved === "dark" ? "dark" : "light" };
+}
+
+export function composeStandaloneHtml(
+  title: string,
+  bodyHtml: string,
+  themeStyle?: string,
+  appearance?: { preset?: string; resolved?: "light" | "dark" },
+): string {
+  const { preset, resolved } = exportAppearanceForDocument(appearance);
+  const themeBlock = typeof themeStyle === "string" ? themeStyle : "";
+  const colorSchemeMeta =
+    resolved === "dark" ? '  <meta name="color-scheme" content="dark" />\n' : "";
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="${preset}" data-color-scheme="${resolved}">
 <head>
   <meta charset="UTF-8" />
-  <title>${title}</title>
-  <style>
+${colorSchemeMeta}  <title>${title}</title>
+  <style id="noteva-theme-export">${themeBlock ? `\n${themeBlock}\n` : ""}
     body {
       max-width: 780px;
       margin: 48px auto;
       padding: 0 24px 72px;
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-      color: #1f1e1b;
+      font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif);
+      color: var(--text-primary, #1f1e1b);
       line-height: 1.8;
-      background: #ffffff;
+      background: var(--bg-canvas, #ffffff);
     }
     h1, h2, h3 { line-height: 1.35; margin-top: 1.6em; }
     blockquote {
       margin: 16px 0;
       padding: 8px 16px;
-      border-left: 3px solid #cbd5e1;
-      background: #f8fafc;
-      color: #475569;
+      border-left: 3px solid var(--border-subtle, #cbd5e1);
+      background: var(--bg-sidebar, #f8fafc);
+      color: var(--text-secondary, #475569);
     }
     /* Callouts: mirror the editor's five palettes. */
     blockquote[data-callout] {
       padding: 10px 14px;
-      border: 1px solid #d8dee6;
+      border: 1px solid var(--border-subtle, #d8dee6);
       border-left-width: 3px;
       border-radius: 8px;
-      color: #1f1e1b;
+      color: var(--text-primary, #1f1e1b);
     }
     blockquote[data-callout] > :first-child { margin-top: 0; }
     blockquote[data-callout] > :last-child { margin-bottom: 0; }
@@ -439,54 +464,66 @@ function composeStandaloneHtml(title: string, bodyHtml: string): string {
       letter-spacing: 0.02em;
     }
     blockquote[data-callout="info"] {
-      background: rgba(47, 111, 208, 0.07);
-      border-color: rgba(47, 111, 208, 0.24);
-      border-left-color: #2f6fd0;
+      background: var(--callout-info-bg, rgba(47, 111, 208, 0.07));
+      border-color: var(--callout-info-border, rgba(47, 111, 208, 0.24));
+      border-left-color: var(--callout-info-accent, #2f6fd0);
     }
-    blockquote[data-callout="info"]::before { content: "提示"; color: #2f6fd0; }
+    blockquote[data-callout="info"]::before { content: "提示"; color: var(--callout-info-accent, #2f6fd0); }
     blockquote[data-callout="tip"] {
-      background: rgba(15, 118, 110, 0.07);
-      border-color: rgba(15, 118, 110, 0.24);
-      border-left-color: #0f766e;
+      background: var(--callout-tip-bg, rgba(15, 118, 110, 0.07));
+      border-color: var(--callout-tip-border, rgba(15, 118, 110, 0.24));
+      border-left-color: var(--callout-tip-accent, #0f766e);
     }
-    blockquote[data-callout="tip"]::before { content: "想法"; color: #0f766e; }
+    blockquote[data-callout="tip"]::before { content: "想法"; color: var(--callout-tip-accent, #0f766e); }
     blockquote[data-callout="success"] {
-      background: rgba(47, 125, 79, 0.08);
-      border-color: rgba(47, 125, 79, 0.26);
-      border-left-color: #2f7d4f;
+      background: var(--callout-success-bg, rgba(47, 125, 79, 0.08));
+      border-color: var(--callout-success-border, rgba(47, 125, 79, 0.26));
+      border-left-color: var(--callout-success-accent, #2f7d4f);
     }
-    blockquote[data-callout="success"]::before { content: "成功"; color: #2f7d4f; }
+    blockquote[data-callout="success"]::before { content: "成功"; color: var(--callout-success-accent, #2f7d4f); }
     blockquote[data-callout="warning"] {
-      background: rgba(180, 83, 9, 0.08);
-      border-color: rgba(180, 83, 9, 0.26);
-      border-left-color: #b45309;
+      background: var(--callout-warning-bg, rgba(180, 83, 9, 0.08));
+      border-color: var(--callout-warning-border, rgba(180, 83, 9, 0.26));
+      border-left-color: var(--callout-warning-accent, #b45309);
     }
-    blockquote[data-callout="warning"]::before { content: "注意"; color: #b45309; }
+    blockquote[data-callout="warning"]::before { content: "注意"; color: var(--callout-warning-accent, #b45309); }
     blockquote[data-callout="danger"] {
-      background: rgba(185, 28, 28, 0.07);
-      border-color: rgba(185, 28, 28, 0.24);
-      border-left-color: #b91c1c;
+      background: var(--callout-danger-bg, rgba(185, 28, 28, 0.07));
+      border-color: var(--callout-danger-border, rgba(185, 28, 28, 0.24));
+      border-left-color: var(--callout-danger-accent, #b91c1c);
     }
-    blockquote[data-callout="danger"]::before { content: "危险"; color: #b91c1c; }
+    blockquote[data-callout="danger"]::before { content: "危险"; color: var(--callout-danger-accent, #b91c1c); }
     pre {
-      background: #f5f4f0;
+      background: var(--bg-code, #f5f4f0);
+      color: var(--text-primary, #1f1e1b);
       padding: 14px 16px;
       border-radius: 8px;
       overflow-x: auto;
-      font-family: "JetBrains Mono", Consolas, monospace;
+      font-family: var(--font-mono, "JetBrains Mono", Consolas, monospace);
       font-size: 13.5px;
       break-inside: avoid;
     }
     code {
-      font-family: "JetBrains Mono", Consolas, monospace;
-      background: #f1f0ec;
+      font-family: var(--font-mono, "JetBrains Mono", Consolas, monospace);
+      background: var(--bg-code, #f1f0ec);
+      color: var(--inline-code-fg, #c2410c);
       padding: 2px 5px;
       border-radius: 4px;
     }
-    pre code { background: transparent; padding: 0; }
-    table { border-collapse: collapse; width: 100%; margin: 16px 0; }
-    th, td { border: 1px solid #e2e8f0; padding: 8px 12px; text-align: left; }
-    th { background: #f8fafc; }
+    pre code { background: transparent; padding: 0; color: var(--text-primary, #1f1e1b); }
+    .hljs-keyword, .hljs-selector-tag, .hljs-literal { color: var(--syn-keyword, #9b3d8c); }
+    .hljs-string, .hljs-regexp, .hljs-addition { color: var(--syn-string, #2e7d5b); }
+    .hljs-number { color: var(--syn-number, #b45309); }
+    .hljs-comment, .hljs-quote { color: var(--syn-comment, #99968f); }
+    .hljs-title, .hljs-title.function_, .hljs-section { color: var(--syn-function, #2f5db3); }
+    .hljs-type, .hljs-built_in, .hljs-class .hljs-title { color: var(--syn-type, #0e7490); }
+    .hljs-variable, .hljs-attr, .hljs-params { color: var(--syn-variable, #374151); }
+    .hljs-operator, .hljs-punctuation { color: var(--syn-operator, #7c7a74); }
+    .hljs-meta { color: var(--syn-meta, #b45309); }
+    table { border-collapse: collapse; width: 100%; margin: 16px 0; color: var(--text-primary, #1f1e1b); }
+    th, td { border: 1px solid var(--border-subtle, #e2e8f0); padding: 8px 12px; text-align: left; }
+    th { background: var(--bg-hover, #f8fafc); }
+    tbody tr:nth-child(even) { background: var(--bg-elevated, #ffffff); }
     th[data-align="center"], td[data-align="center"] { text-align: center; }
     th[data-align="right"], td[data-align="right"] { text-align: right; }
     /* Task lists: the editor removes the real checkboxes, so draw them. */
@@ -506,77 +543,83 @@ function composeStandaloneHtml(title: string, bodyHtml: string): string {
       top: 5px;
       width: 14px;
       height: 14px;
-      border: 1.5px solid #94a3b8;
+      border: 1.5px solid var(--text-muted, #94a3b8);
       border-radius: 4px;
-      background: #ffffff;
+      background: var(--bg-elevated, #ffffff);
     }
     ul[data-type="taskList"] li[data-checked="true"]::before {
-      background: #3b82f6;
-      border-color: #3b82f6;
+      background: var(--accent, #3b82f6);
+      border-color: var(--accent, #3b82f6);
     }
     ul[data-type="taskList"] li[data-checked="true"]::after {
       content: "✓";
       position: absolute;
       left: 3px;
       top: 2px;
-      color: #ffffff;
+      color: var(--text-on-accent, #ffffff);
       font-size: 11px;
       font-weight: 700;
       line-height: 1;
     }
     ul[data-type="taskList"] li[data-checked="true"] {
-      color: #64748b;
+      color: var(--text-muted, #64748b);
       text-decoration: line-through;
     }
     img { max-width: 100%; border-radius: 6px; }
-    mark { background: #fef08a; padding: 0 3px; border-radius: 3px; }
+    mark { background: var(--search-hit-bg, #fef08a); padding: 0 3px; border-radius: 3px; }
     /* Table of contents expanded from [TOC]. */
     nav.toc {
       margin: 16px 0;
       padding: 12px 16px;
-      border: 1px solid #e2e8f0;
+      border: 1px solid var(--border-subtle, #e2e8f0);
       border-radius: 8px;
-      background: #f8fafc;
+      background: var(--bg-sidebar, #f8fafc);
     }
     nav.toc .toc-list { list-style: none; margin: 0; padding: 0; }
     nav.toc .toc-item { margin: 4px 0; }
-    nav.toc a { color: #1f1e1b; text-decoration: none; }
+    nav.toc a { color: var(--text-primary, #1f1e1b); text-decoration: none; }
     nav.toc a:hover { text-decoration: underline; }
-    nav.toc .toc-empty { margin: 0; color: #64748b; }
+    nav.toc .toc-empty { margin: 0; color: var(--text-muted, #64748b); }
     /* Math is exported as native MathML, so no web fonts are required. */
     .math-block { margin: 14px 0; text-align: center; overflow-x: auto; }
     .math-inline { display: inline-block; vertical-align: middle; }
-    .katex-error { color: #b91c1c; }
+    .katex-error { color: var(--danger, #b91c1c); }
     /* Footnotes expanded from [^id] references and definitions. */
     .footnote-ref a {
-      color: #1d4ed8;
+      color: var(--accent, #1d4ed8);
       text-decoration: none;
       font-size: 0.78em;
     }
     .footnotes {
       margin-top: 40px;
       padding-top: 16px;
-      border-top: 1px solid #e2e8f0;
-      color: #475569;
+      border-top: 1px solid var(--border-subtle, #e2e8f0);
+      color: var(--text-muted, #475569);
       font-size: 0.9em;
     }
     .footnotes-list { margin: 0; padding-left: 1.4em; }
     .footnote-item { margin: 8px 0; }
     .footnote-body p { margin: 0 0 6px; }
     .footnote-body > :last-child { margin-bottom: 0; }
-    .footnote-backref { color: #1d4ed8; text-decoration: none; margin-left: 4px; }
+    .footnote-backref { color: var(--accent, #1d4ed8); text-decoration: none; margin-left: 4px; }
   </style>
 </head>
-<body>
+<body class="noteva-prose">
 ${bodyHtml}
 </body>
 </html>`;
 }
 
-export function buildStandaloneHtml(session: DocumentSession): string {
+export function buildStandaloneHtml(
+  session: DocumentSession,
+  themeStyle?: string,
+  appearance?: { preset?: string; resolved?: "light" | "dark" },
+): string {
   return composeStandaloneHtml(
     escapeHtml(session.fileName),
     buildRenderedBodyHtml(session),
+    themeStyle,
+    appearance,
   );
 }
 
@@ -608,12 +651,19 @@ export type HtmlExportResult = "saved" | "cancelled";
 export async function exportStandaloneHtml(
   session: DocumentSession,
   readImageData?: (docPath: string, relPath: string) => Promise<string>,
+  themeStyle?: string,
 ): Promise<HtmlExportResult> {
   let bodyHtml = await renderMathInHtml(buildRenderedBodyHtml(session));
   if (session.path && session.editorKind === "md" && readImageData) {
     bodyHtml = await inlineLocalImages(bodyHtml, session.path, readImageData);
   }
-  const html = composeStandaloneHtml(escapeHtml(session.fileName), bodyHtml);
+  const resolvedThemeStyle =
+    themeStyle !== undefined ? themeStyle : collectThemeTokensFromDocument();
+  const html = composeStandaloneHtml(
+    escapeHtml(session.fileName),
+    bodyHtml,
+    resolvedThemeStyle,
+  );
   const desktop =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   if (desktop) {

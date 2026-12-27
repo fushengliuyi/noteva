@@ -33,6 +33,9 @@ interface StatusBarOverrides {
   folderName?: string | null;
   exportingFolder?: boolean;
   folderZipJob?: FolderZipJobState | null;
+  appearancePresetLabel?: string;
+  appearanceResolved?: "light" | "dark";
+  appearanceColorMode?: "light" | "dark" | "system";
 }
 
 function renderStatusBar(
@@ -47,6 +50,8 @@ function renderStatusBar(
   const onOpenImportWizard = vi.fn();
   const onExportFolderZip = vi.fn();
   const onCancelFolderZip = vi.fn();
+  const onOpenAppearance = vi.fn();
+  const onSetColorScheme = vi.fn();
   act(() => {
     root!.render(
       createElement(StatusBar, {
@@ -54,7 +59,9 @@ function renderStatusBar(
         session: null,
         markdownSourceMode: false,
         htmlPreviewMode: false,
-        theme: "paper",
+        appearancePresetLabel: overrides.appearancePresetLabel ?? "宣纸白",
+        appearanceResolved: overrides.appearanceResolved ?? "light",
+        appearanceColorMode: overrides.appearanceColorMode ?? "light",
         focusMode: false,
         paragraphFocus: false,
         typewriterMode: false,
@@ -76,7 +83,8 @@ function renderStatusBar(
         onSaveAs: noop,
         onCycleEncoding: noop,
         onToggleEol: noop,
-        onCycleTheme: noop,
+        onOpenAppearance,
+        onSetColorScheme,
         onToggleFocusMode: noop,
         onToggleParagraphFocus: noop,
         onToggleTypewriterMode: noop,
@@ -104,7 +112,14 @@ function renderStatusBar(
       }),
     );
   });
-  return { onOpenTemplates, onOpenImportWizard, onExportFolderZip, onCancelFolderZip };
+  return {
+    onOpenTemplates,
+    onOpenImportWizard,
+    onExportFolderZip,
+    onCancelFolderZip,
+    onOpenAppearance,
+    onSetColorScheme,
+  };
 }
 
 function openOverflowMenu() {
@@ -306,5 +321,101 @@ describe("StatusBar folder ZIP progress", () => {
     expect(cancel).toBeTruthy();
     expect(cancel!.disabled).toBe(true);
     expect(cancel!.textContent).toBe("正在取消…");
+  });
+});
+
+describe("StatusBar appearance entry", () => {
+  it("renders the appearance button with preset label, title and aria-label", () => {
+    const { onOpenAppearance } = renderStatusBar();
+    const button = container!.querySelector<HTMLButtonElement>(
+      'button[title="外观"]',
+    );
+    expect(button).toBeTruthy();
+    expect(button!.getAttribute("aria-label")).toBe("外观设置");
+    expect(button!.textContent).toContain("宣纸白");
+    expect(button!.textContent).not.toContain("深色");
+    act(() => {
+      button!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onOpenAppearance).toHaveBeenCalledTimes(1);
+  });
+
+  it("appends the dark marker only for a resolved dark scheme", () => {
+    renderStatusBar(undefined, {
+      appearancePresetLabel: "雾灰青",
+      appearanceResolved: "dark",
+      appearanceColorMode: "system",
+    });
+    const button = container!.querySelector<HTMLButtonElement>(
+      'button[title="外观"]',
+    );
+    expect(button!.textContent).toContain("雾灰青 · 深色");
+  });
+
+  it("lists the 外观 section between 界面 and 导航 with current-state badges", () => {
+    renderStatusBar(undefined, {
+      appearancePresetLabel: "纸感",
+      appearanceResolved: "dark",
+      appearanceColorMode: "dark",
+    });
+    const menu = openOverflowMenu();
+    expect(menu).toBeTruthy();
+    const sections = Array.from(
+      menu!.querySelectorAll(".status-menu-section"),
+    ).map((node) => node.textContent?.trim());
+    const uiIndex = sections.indexOf("界面");
+    const appearanceIndex = sections.indexOf("外观");
+    const navIndex = sections.indexOf("导航");
+    expect(uiIndex).toBeGreaterThanOrEqual(0);
+    expect(appearanceIndex).toBe(uiIndex + 1);
+    expect(navIndex).toBe(appearanceIndex + 1);
+
+    const buttons = Array.from(menu!.querySelectorAll("button"));
+    const appearanceRow = buttons.find((button) =>
+      button.textContent?.includes("外观设置…"),
+    );
+    expect(appearanceRow?.textContent).toContain("纸感 · 深色");
+    const darkRow = buttons.find((button) =>
+      button.textContent?.trim().startsWith("深色"),
+    );
+    const lightRow = buttons.find((button) =>
+      button.textContent?.trim().startsWith("浅色"),
+    );
+    const systemRow = buttons.find((button) =>
+      button.textContent?.trim().startsWith("跟随系统"),
+    );
+    expect(darkRow?.textContent).toContain("当前");
+    expect(lightRow?.textContent).not.toContain("当前");
+    expect(systemRow?.textContent).not.toContain("当前");
+  });
+
+  it("opens the appearance modal and sets color schemes from the menu", () => {
+    const { onOpenAppearance, onSetColorScheme } = renderStatusBar();
+    const clickScheme = (menu: HTMLElement, label: string) => {
+      const button = Array.from(
+        menu.querySelectorAll<HTMLButtonElement>("button"),
+      ).find((candidate) =>
+        candidate.textContent?.trim().startsWith(label),
+      );
+      expect(button).toBeTruthy();
+      act(() => {
+        button!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+    };
+    let menu = openOverflowMenu();
+    clickText(menu!, "外观设置…");
+    expect(onOpenAppearance).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+
+    menu = openOverflowMenu();
+    clickScheme(menu!, "浅色");
+    expect(onSetColorScheme).toHaveBeenCalledWith("light");
+    menu = openOverflowMenu();
+    clickScheme(menu!, "深色");
+    expect(onSetColorScheme).toHaveBeenCalledWith("dark");
+    menu = openOverflowMenu();
+    clickScheme(menu!, "跟随系统");
+    expect(onSetColorScheme).toHaveBeenCalledWith("system");
+    expect(onOpenAppearance).toHaveBeenCalledTimes(1);
   });
 });

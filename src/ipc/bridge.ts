@@ -57,6 +57,18 @@ import type {
   TrashRetentionDays,
   TrashSettings,
 } from "./commands";
+import { APPEARANCE_MIRROR_KEY, LEGACY_THEME_KEY } from "../app/appSupport";
+import {
+  legacyThemeFromAppearance,
+  normalizeAppearance,
+  resolveColorScheme,
+  type AppearanceSettings,
+  type CustomThemeFileInfo,
+  type CustomThemeListing,
+  type CustomThemeSource,
+  type ThemeChangedPayload,
+} from "../core/theme";
+import { getSystemPrefersDark } from "../core/themeDom";
 import { docPathKey } from "../core/paths";
 import { validateImportFolderName } from "../core/importWizard";
 import { validateTemplateTitle } from "../core/template";
@@ -416,6 +428,51 @@ const tauriClient: NotevaIpcClient = {
 
   openNewWindow() {
     return invoke<void>("open_new_window");
+  },
+
+  getAppearanceSettings() {
+    return invoke<AppearanceSettings | null>("get_appearance_settings");
+  },
+
+  setAppearanceSettings(settings) {
+    return invoke<AppearanceSettings>("set_appearance_settings", { settings });
+  },
+
+  listCustomThemes() {
+    return invoke<CustomThemeListing>("list_custom_themes");
+  },
+
+  readCustomTheme(id) {
+    return invoke<CustomThemeSource>("read_custom_theme", { id });
+  },
+
+  saveCustomTheme(id, css) {
+    return invoke<CustomThemeFileInfo>("save_custom_theme", { id, css });
+  },
+
+  importThemeCss(sourcePath, id) {
+    return invoke<CustomThemeFileInfo>("import_theme_css", { sourcePath, id });
+  },
+
+  pickThemeCssFile() {
+    return invoke<string | null>("pick_theme_css_file");
+  },
+
+  deleteCustomTheme(id) {
+    return invoke<void>("delete_custom_theme", { id });
+  },
+
+  openThemesDir() {
+    return invoke<void>("open_themes_dir");
+  },
+
+  async onThemeChanged(handler) {
+    const { listen } = await import("@tauri-apps/api/event");
+    const unlisten = await listen<ThemeChangedPayload>(
+      "app:theme-changed",
+      (event) => handler(event.payload),
+    );
+    return unlisten;
   },
 };
 
@@ -2478,6 +2535,71 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async openNewWindow() {
       window.open(window.location.href, "_blank");
+    },
+
+    async getAppearanceSettings() {
+      try {
+        const raw = localStorage.getItem(APPEARANCE_MIRROR_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        return normalizeAppearance(parsed);
+      } catch {
+        return null;
+      }
+    },
+
+    async setAppearanceSettings(settings) {
+      const normalized = normalizeAppearance(settings);
+      try {
+        localStorage.setItem(
+          APPEARANCE_MIRROR_KEY,
+          JSON.stringify({ v: 1, ...normalized }),
+        );
+        const resolved = resolveColorScheme(
+          normalized.colorScheme,
+          getSystemPrefersDark(),
+        );
+        localStorage.setItem(
+          LEGACY_THEME_KEY,
+          legacyThemeFromAppearance(normalized, resolved),
+        );
+      } catch {
+        // localStorage may be unavailable; preview still works in-memory.
+      }
+      return normalized;
+    },
+
+    async listCustomThemes() {
+      return { themes: [], ignored: [] };
+    },
+
+    async readCustomTheme() {
+      throw new Error("仅在桌面版可用");
+    },
+
+    async saveCustomTheme() {
+      throw new Error("仅在桌面版可用");
+    },
+
+    async importThemeCss() {
+      throw new Error("仅在桌面版可用");
+    },
+
+    async pickThemeCssFile() {
+      throw new Error("仅在桌面版可用");
+    },
+
+    async deleteCustomTheme() {
+      throw new Error("仅在桌面版可用");
+    },
+
+    async openThemesDir() {
+      throw new Error("仅在桌面版可用");
+    },
+
+    async onThemeChanged() {
+      return () => {};
     },
   };
 }

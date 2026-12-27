@@ -11,7 +11,7 @@
     display: block !important;
     height: auto !important;
     overflow: visible !important;
-    background: #ffffff !important;
+    background: var(--bg-canvas, #ffffff) !important;
   }
 
   .split-pane.focus-hidden {

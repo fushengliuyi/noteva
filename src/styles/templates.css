@@ -525,7 +525,7 @@
 .template-footer-actions .primary-btn {
   border: none;
   background: var(--accent);
-  color: #fff;
+  color: var(--text-on-accent);
 }
 
 .template-footer-actions .primary-btn:hover:not(:disabled) {

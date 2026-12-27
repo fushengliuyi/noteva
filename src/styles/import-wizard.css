@@ -113,7 +113,7 @@
 .import-step-item.is-current .import-step-index {
   border-color: var(--accent);
   background: var(--accent);
-  color: #fff;
+  color: var(--text-on-accent);
 }
 
 .import-step-item.is-done {
@@ -846,7 +846,7 @@
   border: none;
   border-radius: 7px;
   background: var(--accent);
-  color: #fff;
+  color: var(--text-on-accent);
   font-size: 12.5px;
   line-height: 1.35;
   cursor: pointer;

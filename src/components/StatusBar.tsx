@@ -25,12 +25,15 @@ import {
   Keyboard,
   Maximize2,
   MessageSquare,
+  Monitor,
+  Moon,
   MoreHorizontal,
   Palette,
   Pilcrow,
   Printer,
   RefreshCw,
   Save,
+  Sun,
   Trash2,
   Type,
 } from "lucide-react";
@@ -45,8 +48,8 @@ import type {
   FileEncoding,
   FileEol,
   PageWidthMode,
-  ThemeMode,
 } from "../types/document";
+import type { ColorMode, ResolvedColorScheme } from "../core/theme";
 
 interface StatusBarProps {
   session: DocumentSession | null;
@@ -54,7 +57,12 @@ interface StatusBarProps {
   selectedText?: string;
   markdownSourceMode: boolean;
   htmlPreviewMode: boolean;
-  theme: ThemeMode;
+  /** Display name of the active preset (e.g. 宣纸白). */
+  appearancePresetLabel: string;
+  /** Resolved light/dark scheme (never "system"). */
+  appearanceResolved: ResolvedColorScheme;
+  /** Persisted color mode (light / dark / system). */
+  appearanceColorMode: ColorMode;
   focusMode: boolean;
   paragraphFocus: boolean;
   typewriterMode: boolean;
@@ -83,7 +91,8 @@ interface StatusBarProps {
   onSaveAs: () => void;
   onCycleEncoding: (next: FileEncoding) => void;
   onToggleEol: (next: FileEol) => void;
-  onCycleTheme: () => void;
+  onOpenAppearance: () => void;
+  onSetColorScheme: (mode: ColorMode) => void;
   onToggleFocusMode: () => void;
   onToggleParagraphFocus: () => void;
   onToggleTypewriterMode: () => void;
@@ -114,12 +123,6 @@ interface StatusBarProps {
   /** Optional handle to the overflow-menu trigger (focus-return fallback). */
   menuButtonRef?: RefObject<HTMLButtonElement>;
 }
-
-const THEME_LABELS: Record<ThemeMode, string> = {
-  paper: "宣纸白",
-  mist: "雾灰青",
-  night: "深夜暗",
-};
 
 const PAGE_WIDTH_LABELS: Record<PageWidthMode, string> = {
   standard: "标准",
@@ -168,7 +171,9 @@ export function StatusBar({
   selectedText = "",
   markdownSourceMode,
   htmlPreviewMode,
-  theme,
+  appearancePresetLabel,
+  appearanceResolved,
+  appearanceColorMode,
   focusMode,
   paragraphFocus,
   typewriterMode,
@@ -194,7 +199,8 @@ export function StatusBar({
   onSaveAs,
   onCycleEncoding,
   onToggleEol,
-  onCycleTheme,
+  onOpenAppearance,
+  onSetColorScheme,
   onToggleFocusMode,
   onToggleParagraphFocus,
   onToggleTypewriterMode,
@@ -408,11 +414,15 @@ export function StatusBar({
         <button
           type="button"
           className="status-toggle-btn"
-          onClick={onCycleTheme}
-          title="切换主题"
+          onClick={onOpenAppearance}
+          title="外观"
+          aria-label="外观设置"
         >
           <Palette size={13} />
-          <span>{THEME_LABELS[theme]}</span>
+          <span>
+            {appearancePresetLabel}
+            {appearanceResolved === "dark" ? " · 深色" : ""}
+          </span>
         </button>
 
         <div className="status-menu-wrap" ref={menuRef}>
@@ -644,6 +654,46 @@ export function StatusBar({
               <button type="button" onClick={runAndClose(onOpenShortcuts)}>
                 <Keyboard size={13} />
                 <span>快捷键速查</span>
+              </button>
+              <div className="status-menu-divider" />
+              <div className="status-menu-section">外观</div>
+              <button type="button" onClick={runAndClose(onOpenAppearance)}>
+                <Palette size={13} />
+                <span>外观设置…</span>
+                <span className="status-menu-value">
+                  {appearancePresetLabel} ·{" "}
+                  {appearanceResolved === "dark" ? "深色" : "浅色"}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={runAndClose(() => onSetColorScheme("light"))}
+              >
+                <Sun size={13} />
+                <span>浅色</span>
+                {appearanceColorMode === "light" && (
+                  <span className="status-menu-value">当前</span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={runAndClose(() => onSetColorScheme("dark"))}
+              >
+                <Moon size={13} />
+                <span>深色</span>
+                {appearanceColorMode === "dark" && (
+                  <span className="status-menu-value">当前</span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={runAndClose(() => onSetColorScheme("system"))}
+              >
+                <Monitor size={13} />
+                <span>跟随系统</span>
+                {appearanceColorMode === "system" && (
+                  <span className="status-menu-value">当前</span>
+                )}
               </button>
               <div className="status-menu-divider" />
               <div className="status-menu-section">导航</div>

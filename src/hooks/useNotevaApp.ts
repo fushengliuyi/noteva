@@ -136,7 +136,6 @@ import type {
   PageWidthMode,
   RelocatedFile,
   SessionSnapshot,
-  ThemeMode,
 } from "../types/document";
 import type {
   AuthorizedPath,
@@ -164,7 +163,6 @@ import {
   PAGE_WIDTH_KEY,
   PAGE_WIDTH_LABELS,
   PAGE_WIDTH_ORDER,
-  THEME_CYCLE,
   createUntitledSession,
   loadDocInfoRow,
   loadEditorZoom,
@@ -393,10 +391,6 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   const [editorZoom, setEditorZoom] = useState<number>(loadEditorZoom);
   const [imagePlacement, setImagePlacementState] =
     useState<ImagePlacement>(loadImagePlacement);
-  const [theme, setTheme] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem("noteva-theme") as ThemeMode | null;
-    return saved && THEME_CYCLE.includes(saved) ? saved : "paper";
-  });
 
   const [folder, setFolder] = useState<AuthorizedPath | null>(null);
   const [tree, setTree] = useState<FileNode[]>([]);
@@ -708,11 +702,6 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     handleCloseUpdate,
     handleToggleAutoCheckUpdates,
   } = useAppUpdater(showToast);
-
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("noteva-theme", theme);
-  }, [theme]);
 
   // Reading width and text zoom are CSS variables, so changing them re-flows
   // the current editor without remounting TipTap/CodeMirror or losing the caret.
@@ -3882,8 +3871,6 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     setPageWidth,
     editorZoom,
     setEditorZoom,
-    theme,
-    setTheme,
     folder,
     setFolder,
     tree,

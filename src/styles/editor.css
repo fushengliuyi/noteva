@@ -186,7 +186,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #fff;
+  color: var(--text-on-accent);
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 
@@ -393,7 +393,7 @@
 .fm-add-confirm {
   border: 1px solid var(--accent);
   background: var(--accent);
-  color: #fff;
+  color: var(--text-on-accent);
 }
 
 .fm-add-cancel {
@@ -611,13 +611,13 @@
 
 /* Find highlights painted by the ProseMirror decoration plugin. */
 .noteva-prose .noteva-find-match {
-  background: rgba(250, 204, 21, 0.35);
+  background: var(--search-hit-bg);
   border-radius: 2px;
 }
 
 .noteva-prose .noteva-find-match-active {
-  background: rgba(249, 115, 22, 0.55);
-  box-shadow: 0 0 0 1px rgba(249, 115, 22, 0.65);
+  background: var(--search-hit-active-bg);
+  box-shadow: 0 0 0 1px var(--search-hit-active-ring);
 }
 
 /* ---- CodeMirror search panel (source view / plain text files) ---- */
@@ -684,12 +684,12 @@
 }
 
 .cm-searchMatch {
-  background: rgba(250, 204, 21, 0.4);
+  background: var(--search-hit-bg);
   border-radius: 2px;
 }
 
 .cm-searchMatch-selected {
-  background: rgba(249, 115, 22, 0.55);
+  background: var(--search-hit-active-bg);
 }
 
 /* ---- highlight.js tokens mapped onto the shared syntax palette ---- */
@@ -852,7 +852,7 @@
 }
 
 .noteva-prose mark {
-  background: rgba(250, 204, 21, 0.38);
+  background: var(--search-hit-bg);
   color: inherit;
   padding: 0 3px;
   border-radius: 3px;
@@ -964,63 +964,33 @@
 }
 
 .callout-info {
-  --callout-accent: #2f6fd0;
-  --callout-bg: rgba(47, 111, 208, 0.07);
-  --callout-border: rgba(47, 111, 208, 0.24);
+  --callout-accent: var(--callout-info-accent);
+  --callout-bg: var(--callout-info-bg);
+  --callout-border: var(--callout-info-border);
 }
 
 .callout-tip {
-  --callout-accent: #0f766e;
-  --callout-bg: rgba(15, 118, 110, 0.07);
-  --callout-border: rgba(15, 118, 110, 0.24);
+  --callout-accent: var(--callout-tip-accent);
+  --callout-bg: var(--callout-tip-bg);
+  --callout-border: var(--callout-tip-border);
 }
 
 .callout-success {
-  --callout-accent: #2f7d4f;
-  --callout-bg: rgba(47, 125, 79, 0.08);
-  --callout-border: rgba(47, 125, 79, 0.26);
+  --callout-accent: var(--callout-success-accent);
+  --callout-bg: var(--callout-success-bg);
+  --callout-border: var(--callout-success-border);
 }
 
 .callout-warning {
-  --callout-accent: #b45309;
-  --callout-bg: rgba(180, 83, 9, 0.08);
-  --callout-border: rgba(180, 83, 9, 0.26);
+  --callout-accent: var(--callout-warning-accent);
+  --callout-bg: var(--callout-warning-bg);
+  --callout-border: var(--callout-warning-border);
 }
 
 .callout-danger {
-  --callout-accent: #b91c1c;
-  --callout-bg: rgba(185, 28, 28, 0.07);
-  --callout-border: rgba(185, 28, 28, 0.24);
-}
-
-[data-theme="night"] .callout-info {
-  --callout-accent: #7dd3fc;
-  --callout-bg: rgba(96, 165, 250, 0.12);
-  --callout-border: rgba(96, 165, 250, 0.3);
-}
-
-[data-theme="night"] .callout-tip {
-  --callout-accent: #5eead4;
-  --callout-bg: rgba(45, 212, 191, 0.12);
-  --callout-border: rgba(45, 212, 191, 0.3);
-}
-
-[data-theme="night"] .callout-success {
-  --callout-accent: #6ee7b7;
-  --callout-bg: rgba(52, 211, 153, 0.12);
-  --callout-border: rgba(52, 211, 153, 0.3);
-}
-
-[data-theme="night"] .callout-warning {
-  --callout-accent: #fcd34d;
-  --callout-bg: rgba(251, 191, 36, 0.12);
-  --callout-border: rgba(251, 191, 36, 0.3);
-}
-
-[data-theme="night"] .callout-danger {
-  --callout-accent: #fca5a5;
-  --callout-bg: rgba(248, 113, 113, 0.12);
-  --callout-border: rgba(248, 113, 113, 0.3);
+  --callout-accent: var(--callout-danger-accent);
+  --callout-bg: var(--callout-danger-bg);
+  --callout-border: var(--callout-danger-border);
 }
 
 .noteva-prose blockquote.noteva-callout p {
@@ -1033,11 +1003,7 @@
   background: var(--bg-code);
   padding: 2px 5px;
   border-radius: 4px;
-  color: #c2410c;
-}
-
-[data-theme="night"] .noteva-prose code {
-  color: #fb923c;
+  color: var(--inline-code-fg);
 }
 
 .noteva-prose pre {

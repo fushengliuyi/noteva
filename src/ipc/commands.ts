@@ -25,6 +25,13 @@ import type {
   SidebarSortPrefs,
 } from "../core/fileTreeSort";
 import type { CommentAnchor, CommentKind } from "../core/commentAnchor";
+import type {
+  AppearanceSettings,
+  CustomThemeFileInfo,
+  CustomThemeListing,
+  CustomThemeSource,
+  ThemeChangedPayload,
+} from "../core/theme";
 
 export type { CommentAnchor, CommentKind } from "../core/commentAnchor";
 
@@ -531,6 +538,19 @@ export interface NotevaIpcClient {
   clearCrashDraft(path: string): Promise<void>;
 
   openNewWindow(): Promise<void>;
+
+  // Appearance & custom CSS themes (AppData themes/ folder)
+  getAppearanceSettings(): Promise<AppearanceSettings | null>;
+  setAppearanceSettings(settings: AppearanceSettings): Promise<AppearanceSettings>;
+  listCustomThemes(): Promise<CustomThemeListing>;
+  readCustomTheme(id: string): Promise<CustomThemeSource>;
+  saveCustomTheme(id: string, css: string): Promise<CustomThemeFileInfo>;
+  importThemeCss(sourcePath: string, id: string): Promise<CustomThemeFileInfo>;
+  pickThemeCssFile(): Promise<string | null>;
+  deleteCustomTheme(id: string): Promise<void>;
+  openThemesDir(): Promise<void>;
+  /** Subscribe to `app:theme-changed`; call the returned function to stop. */
+  onThemeChanged(handler: (payload: ThemeChangedPayload) => void): Promise<() => void>;
 
   // Local document comments (AppData sidecar)
   saveComment(input: SaveCommentInput): Promise<CommentRecord>;

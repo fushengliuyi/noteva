@@ -113,8 +113,8 @@
   bottom: 0;
 }
 
-[data-theme="night"] .tree-row-wrap.external-drop-before::before,
-[data-theme="night"] .tree-row-wrap.external-drop-after::after {
+[data-color-scheme="dark"] .tree-row-wrap.external-drop-before::before,
+[data-color-scheme="dark"] .tree-row-wrap.external-drop-after::after {
   background: color-mix(in srgb, var(--text-secondary) 80%, var(--text-primary));
 }
 

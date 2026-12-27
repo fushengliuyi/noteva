@@ -56,8 +56,8 @@
   .md-editor-scroll {
     height: auto !important;
     overflow: visible !important;
-    background: #ffffff !important;
-    color: #000000 !important;
+    background: var(--bg-canvas, #ffffff) !important;
+    color: var(--text-primary, #000000) !important;
     padding: 0 !important;
   }
 
@@ -65,13 +65,14 @@
     max-width: 100% !important;
     box-shadow: none !important;
     border: none !important;
-    background: #ffffff !important;
+    background: var(--bg-canvas, #ffffff) !important;
   }
 
-  /* Printing is always light-on-white, whichever theme is active. */
+  /* Printing replays the active preset's light token block (tokens.css
+     @media print), so output stays light-on-white in either color scheme. */
   .noteva-prose,
   .noteva-prose * {
-    color: #1f1e1b !important;
+    color: var(--text-primary, #1f1e1b) !important;
   }
 
   .noteva-prose {
@@ -124,25 +125,25 @@
   }
 
   .noteva-prose a {
-    color: #1d4ed8 !important;
+    color: var(--accent, #1d4ed8) !important;
   }
 
   .noteva-prose code {
-    background: #f1f0ec !important;
-    color: #1f1e1b !important;
+    background: var(--bg-code, #f1f0ec) !important;
+    color: var(--inline-code-fg, #1f1e1b) !important;
   }
 
   .noteva-prose pre,
   .noteva-prose .noteva-codeblock,
   .noteva-prose .noteva-codeblock pre {
-    background: #f5f4f0 !important;
-    border-color: #e2e8f0 !important;
-    color: #1f1e1b !important;
+    background: var(--bg-code, #f5f4f0) !important;
+    border-color: var(--border-subtle, #e2e8f0) !important;
+    color: var(--text-primary, #1f1e1b) !important;
   }
 
   .noteva-codeblock-header {
     background: transparent !important;
-    border-color: #e2e8f0 !important;
+    border-color: var(--border-subtle, #e2e8f0) !important;
   }
 
   .noteva-codeblock-lang {
@@ -150,61 +151,61 @@
     -webkit-appearance: none !important;
     background: transparent !important;
     border: none !important;
-    color: #64748b !important;
+    color: var(--text-muted, #64748b) !important;
     pointer-events: none !important;
   }
 
   .noteva-prose blockquote {
-    background: #f8fafc !important;
-    border-left-color: #94a3b8 !important;
-    color: #475569 !important;
+    background: var(--bg-sidebar, #f8fafc) !important;
+    border-left-color: var(--text-muted, #94a3b8) !important;
+    color: var(--text-secondary, #475569) !important;
   }
 
   .noteva-prose blockquote.noteva-callout,
   .noteva-prose blockquote[data-callout] {
-    background: #f8fafc !important;
-    border-color: #cbd5e1 !important;
-    border-left-color: #64748b !important;
-    color: #1f1e1b !important;
+    background: var(--callout-bg, #f8fafc) !important;
+    border-color: var(--callout-border, #cbd5e1) !important;
+    border-left-color: var(--callout-accent, #64748b) !important;
+    color: var(--text-primary, #1f1e1b) !important;
   }
 
   .noteva-prose .callout-header {
-    color: #334155 !important;
+    color: var(--text-secondary, #334155) !important;
   }
 
   .noteva-prose table th,
   .noteva-prose table td {
-    border-color: #d8dee6 !important;
-    color: #1f1e1b !important;
-    background: #ffffff !important;
+    border-color: var(--border-subtle, #d8dee6) !important;
+    color: var(--text-primary, #1f1e1b) !important;
+    background: var(--bg-elevated, #ffffff) !important;
   }
 
   .noteva-prose table th {
-    background: #f8fafc !important;
+    background: var(--bg-sidebar, #f8fafc) !important;
   }
 
   .noteva-prose mark {
-    background: #fef08a !important;
+    background: var(--search-hit-bg, #fef08a) !important;
   }
 
   .noteva-prose .noteva-toc {
-    background: #ffffff !important;
-    border-color: #e2e8f0 !important;
+    background: var(--bg-elevated, #ffffff) !important;
+    border-color: var(--border-subtle, #e2e8f0) !important;
   }
 
   .noteva-footnote-ref {
-    color: #1d4ed8 !important;
+    color: var(--accent, #1d4ed8) !important;
   }
 
   .noteva-footnote-def {
-    background: #ffffff !important;
-    border-left-color: #cbd5e1 !important;
-    color: #1f1e1b !important;
+    background: var(--bg-elevated, #ffffff) !important;
+    border-left-color: var(--border-subtle, #cbd5e1) !important;
+    color: var(--text-primary, #1f1e1b) !important;
   }
 
   .noteva-toc-title,
   .noteva-toc-item {
-    color: #1f1e1b !important;
+    color: var(--text-primary, #1f1e1b) !important;
   }
 
   img,

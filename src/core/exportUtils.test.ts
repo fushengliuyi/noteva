@@ -1,10 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { DocumentSession } from "../types/document";
 import {
   applyHeadingIdsAndAnchors,
   buildRenderedBodyHtmlFromMarkdown,
   buildStandaloneHtml,
+  composeStandaloneHtml,
   expandTocHtml,
+  exportStandaloneHtml,
   htmlExportFileName,
   inlineLocalImages,
   preloadMathRenderer,
@@ -400,5 +402,166 @@ describe("renderMathInHtml", () => {
     expect(renderMathInHtmlSync(withMath)).toContain("<math");
     const plain = markdownToHtml("普通文本 $100");
     expect(renderMathInHtmlSync(plain)).toBe(plain);
+  });
+});
+
+describe("standalone theme export (PRD §9.1)", () => {
+  it("keeps original hex fallbacks inside var() and wraps the body with noteva-prose", () => {
+    const out = buildStandaloneHtml(
+      session("# 标题\n\n> [!TIP]\n> 提示\n"),
+      undefined,
+      { preset: "paper", resolved: "light" },
+    );
+    expect(out).toContain(
+      '<html lang="zh-CN" data-theme="paper" data-color-scheme="light">',
+    );
+    expect(out).not.toContain('name="color-scheme"');
+    expect(out).toContain('<body class="noteva-prose">');
+    expect(out).toContain("var(--bg-canvas, #ffffff)");
+    expect(out).toContain("var(--text-primary, #1f1e1b)");
+    expect(out).toContain("var(--callout-tip-accent, #0f766e)");
+    expect(out).toContain("var(--callout-tip-bg, rgba(15, 118, 110, 0.07))");
+    expect(out).toContain("var(--inline-code-fg, #c2410c)");
+    expect(out).toContain("var(--syn-keyword, #9b3d8c)");
+    expect(out).toContain('var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC"');
+    expect(out).toContain('var(--font-mono, "JetBrains Mono", Consolas, monospace)');
+  });
+
+  it("uses document attributes when no override is passed and emits color-scheme meta only for dark", () => {
+    document.documentElement.setAttribute("data-theme", "mist");
+    document.documentElement.setAttribute("data-color-scheme", "dark");
+    try {
+      const out = composeStandaloneHtml(
+        "标题",
+        "<p>正文</p>",
+        ":root{--bg-canvas:#111;}",
+      );
+      expect(out).toContain(
+        '<html lang="zh-CN" data-theme="mist" data-color-scheme="dark">',
+      );
+      expect(out).toContain('  <meta name="color-scheme" content="dark" />\n');
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+      document.documentElement.removeAttribute("data-color-scheme");
+    }
+
+    const dark = composeStandaloneHtml("标题", "<p>正文</p>", undefined, {
+      preset: "craft",
+      resolved: "dark",
+    });
+    expect(dark).toContain(
+      '<html lang="zh-CN" data-theme="craft" data-color-scheme="dark">',
+    );
+    expect(dark).toContain('<meta name="color-scheme" content="dark" />');
+
+    const light = composeStandaloneHtml("标题", "<p>正文</p>", undefined, {
+      preset: "plain",
+      resolved: "light",
+    });
+    expect(light).toContain(
+      '<html lang="zh-CN" data-theme="plain" data-color-scheme="light">',
+    );
+    expect(light).not.toContain('name="color-scheme"');
+  });
+
+  it("inserts themeStyle (including custom CSS) at the start of the export style block", () => {
+    const themeStyle =
+      ':root{--bg-canvas:#010203;}\n[data-theme="my-theme"] .noteva-prose h1{color:#123456;}';
+    const out = composeStandaloneHtml("标题", "<h1>正文</h1>", themeStyle, {
+      preset: "my-theme",
+      resolved: "light",
+    });
+    expect(out).toContain(
+      `<style id="noteva-theme-export">\n${themeStyle}\n`,
+    );
+    const styleStart = out.indexOf(":root{--bg-canvas:#010203;}");
+    const templateStart = out.indexOf("body {", styleStart);
+    expect(styleStart).toBeGreaterThan(-1);
+    expect(templateStart).toBeGreaterThan(styleStart);
+    expect(out).toContain('data-theme="my-theme"');
+    expect(out).toContain(
+      '[data-theme="my-theme"] .noteva-prose h1{color:#123456;}',
+    );
+    expect(out).toContain('<body class="noteva-prose">');
+  });
+
+  it("passes buildStandaloneHtml's themeStyle through to the export style block", () => {
+    const out = buildStandaloneHtml(
+      session("# 标题"),
+      ":root{--bg-canvas:#fbfaf7;}",
+      { preset: "paper", resolved: "light" },
+    );
+    const styleIndex = out.indexOf('<style id="noteva-theme-export">');
+    expect(styleIndex).toBeGreaterThan(-1);
+    expect(out.slice(styleIndex)).toMatch(
+      /^<style id="noteva-theme-export">\n:root\{--bg-canvas:#fbfaf7;\}\n/,
+    );
+  });
+
+  it("falls back to paper/light when document attributes are invalid", () => {
+    document.documentElement.setAttribute("data-theme", "night");
+    document.documentElement.setAttribute("data-color-scheme", "nope");
+    try {
+      const out = composeStandaloneHtml("标题", "<p>正文</p>");
+      expect(out).toContain(
+        '<html lang="zh-CN" data-theme="paper" data-color-scheme="light">',
+      );
+      expect(out).not.toContain('name="color-scheme"');
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+      document.documentElement.removeAttribute("data-color-scheme");
+    }
+  });
+
+  it("collects computed theme tokens for exportStandaloneHtml when no themeStyle is passed", async () => {
+    const tokens: Record<string, string> = {
+      "--bg-canvas": "#fbfaf7",
+      "--text-primary": "#1f1e1b",
+      "--accent": "#2563eb",
+      "--callout-info-bg": "rgba(47, 111, 208, 0.07)",
+      "--syn-keyword": "#9b3d8c",
+      "--font-sans": "Inter, sans-serif",
+    };
+    const getComputedStyleSpy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockReturnValue({
+        getPropertyValue: (name: string) => tokens[name] ?? "",
+      } as unknown as CSSStyleDeclaration);
+    const captured: BlobPart[][] = [];
+    class CapturingBlob {
+      constructor(parts: BlobPart[], public options?: BlobPropertyBag) {
+        captured.push(parts);
+      }
+    }
+    vi.stubGlobal("Blob", CapturingBlob);
+    vi.stubGlobal("URL", {
+      createObjectURL: vi.fn(() => "blob:noteva-export"),
+      revokeObjectURL: vi.fn(),
+    });
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+    try {
+      const result = await exportStandaloneHtml(session("# 标题"));
+      expect(result).toBe("saved");
+      expect(getComputedStyleSpy).toHaveBeenCalledWith(document.documentElement);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      const html = String(captured[0][0]);
+      expect(html).toContain('<style id="noteva-theme-export">\n:root{');
+      expect(html).toContain("--bg-canvas:#fbfaf7;");
+      expect(html).toContain("--text-primary:#1f1e1b;");
+      expect(html).toContain("--accent:#2563eb;");
+      expect(html).toContain("--callout-info-bg:rgba(47, 111, 208, 0.07);");
+      expect(html).toContain("--syn-keyword:#9b3d8c;");
+      expect(html).toContain("--font-sans:Inter, sans-serif;");
+      const rootIndex = html.indexOf(":root{");
+      const templateIndex = html.indexOf("body {", rootIndex);
+      expect(rootIndex).toBeGreaterThan(-1);
+      expect(templateIndex).toBeGreaterThan(rootIndex);
+    } finally {
+      getComputedStyleSpy.mockRestore();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
   });
 });

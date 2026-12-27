@@ -2,6 +2,7 @@ import type { NodeViewRendererProps } from "@tiptap/core";
 import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import type { NodeView, ViewMutationRecord } from "@tiptap/pm/view";
+import { resolveMermaidTheme, type MermaidTheme } from "../../core/theme";
 import { CODE_LANGUAGES } from "./lowlight";
 
 const COPY_LABEL = "复制";
@@ -20,7 +21,6 @@ interface CodeBlockParts {
 }
 
 type MermaidModule = (typeof import("mermaid"))["default"];
-type MermaidTheme = "default" | "neutral" | "dark";
 
 let mermaidPromise: Promise<MermaidModule> | null = null;
 let mermaidIdCounter = 0;
@@ -39,10 +39,11 @@ function loadMermaid(): Promise<MermaidModule> {
 
 function currentMermaidTheme(): MermaidTheme {
   if (typeof document === "undefined") return "default";
-  const theme = document.documentElement.getAttribute("data-theme");
-  if (theme === "night") return "dark";
-  if (theme === "mist") return "neutral";
-  return "default";
+  const root = document.documentElement;
+  return resolveMermaidTheme(
+    root.dataset.theme,
+    root.dataset.colorScheme,
+  );
 }
 
 function renderMermaidSvg(code: string, theme: MermaidTheme): Promise<string> {
@@ -437,7 +438,7 @@ function createCodeBlockNodeView({
     enterCodeMode();
   });
 
-  // Re-render the diagram when the app switches between paper / mist / night.
+  // Re-render the diagram when the preset or the resolved color scheme changes.
   let themeObserver: MutationObserver | null = null;
   if (typeof MutationObserver !== "undefined") {
     themeObserver = new MutationObserver(() => {
@@ -447,7 +448,7 @@ function createCodeBlockNodeView({
     });
     themeObserver.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-theme"],
+      attributeFilter: ["data-theme", "data-color-scheme"],
     });
   }
 

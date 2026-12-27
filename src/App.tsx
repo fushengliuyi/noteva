@@ -7,6 +7,7 @@ import {
   Search,
   X,
 } from "lucide-react";
+import { AppearanceModal } from "./components/AppearanceModal";
 import { CleanupUnusedModal } from "./components/CleanupUnusedModal";
 import {
   CommandPalette,
@@ -68,12 +69,13 @@ import {
   IMAGE_PLACEMENT_LABELS,
   PANEL_MAX,
   PANEL_MIN,
-  THEME_CYCLE,
   pathIsUnder,
   type RightPanelTab,
 } from "./app/appSupport";
 import { getToastsSnapshot, pushToast } from "./core/toastStore";
+import { PRESET_ORDER, presetLabel } from "./core/theme";
 import { useNotevaApp, type CommentsPathChange } from "./hooks/useNotevaApp";
+import { useAppearance } from "./hooks/useAppearance";
 import { useTrashCleanup } from "./hooks/useTrashCleanup";
 import {
   getCommentCreationBlockReason,
@@ -101,6 +103,9 @@ export function App() {
   const [importWizardOpen, setImportWizardOpen] = useState(false);
   const openImportWizard = useCallback(() => setImportWizardOpen(true), []);
   const closeImportWizard = useCallback(() => setImportWizardOpen(false), []);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const openAppearance = useCallback(() => setAppearanceOpen(true), []);
+  const closeAppearance = useCallback(() => setAppearanceOpen(false), []);
   const statusOverflowButtonRef = useRef<HTMLButtonElement | null>(null);
   const handleTrashChanged = useCallback(
     () => setTrashVersion((value) => value + 1),
@@ -141,8 +146,6 @@ export function App() {
     setDocInfoRow,
     pageWidth,
     editorZoom,
-    theme,
-    setTheme,
     imagePlacement,
     cycleImagePlacement,
     folder,
@@ -265,6 +268,7 @@ export function App() {
   });
 
   useTrashCleanup(handleTrashChanged);
+  const appearance = useAppearance(showToast);
 
   const comments = useComments({
     activeSession,
@@ -827,19 +831,27 @@ export function App() {
     );
   };
 
-  const cycleThemeMode = () =>
-    setTheme(
-      (prev) =>
-        THEME_CYCLE[(THEME_CYCLE.indexOf(prev) + 1) % THEME_CYCLE.length],
-    );
+  const nextPresetCycle = (() => {
+    const index = PRESET_ORDER.indexOf(appearance.settings.preset);
+    return PRESET_ORDER[(index + 1) % PRESET_ORDER.length];
+  })();
+
+  const cycleThemePreset = () => {
+    const next = nextPresetCycle;
+    void appearance.setPreset(next).then((ok) => {
+      if (ok) showToast(`已切换主题：${presetLabel(next)}`);
+    });
+  };
 
   const runExportHtml = () => {
     const session = getActiveSessionLive();
     if (!session) return;
     void import("./core/exportUtils")
       .then(async ({ exportStandaloneHtml }) => {
-        const result = await exportStandaloneHtml(session, (docPath, relPath) =>
-          ipc.readImageDataUrl(docPath, relPath),
+        const result = await exportStandaloneHtml(
+          session,
+          (docPath, relPath) => ipc.readImageDataUrl(docPath, relPath),
+          appearance.getActiveExportThemeStyle(),
         );
         if (result === "saved") showToast("已导出 HTML");
       })
@@ -966,11 +978,51 @@ export function App() {
       run: () => setSearchModal("content"),
     },
     {
+      id: "palette.appearance",
+      title: "外观设置…",
+      keywords: [
+        "外观",
+        "主题",
+        "配色",
+        "浅色",
+        "深色",
+        "跟随系统",
+        "自定义",
+        "theme",
+        "appearance",
+      ],
+      state: `${presetLabel(appearance.effectivePreset)} · ${
+        appearance.resolved === "dark" ? "深色" : "浅色"
+      }`,
+      run: openAppearance,
+    },
+    {
       id: "palette.theme",
-      title: "切换主题",
-      keywords: ["theme", "zhuti", "qiehuan zhuti"],
-      state: theme === "paper" ? "宣纸白" : theme === "mist" ? "雾灰青" : "深夜暗",
-      run: cycleThemeMode,
+      title: "切换主题预设",
+      keywords: ["主题", "预设", "循环", "theme", "cycle"],
+      state: `${presetLabel(appearance.settings.preset)} → ${presetLabel(nextPresetCycle)}`,
+      run: cycleThemePreset,
+    },
+    {
+      id: "palette.scheme-light",
+      title: "外观：浅色",
+      keywords: ["外观", "浅色", "亮色", "light"],
+      state: appearance.settings.colorScheme === "light" ? "当前" : undefined,
+      run: () => void appearance.setColorScheme("light"),
+    },
+    {
+      id: "palette.scheme-dark",
+      title: "外观：深色",
+      keywords: ["外观", "深色", "暗色", "night", "dark"],
+      state: appearance.settings.colorScheme === "dark" ? "当前" : undefined,
+      run: () => void appearance.setColorScheme("dark"),
+    },
+    {
+      id: "palette.scheme-system",
+      title: "外观：跟随系统",
+      keywords: ["外观", "跟随系统", "自动", "系统", "auto", "system"],
+      state: appearance.settings.colorScheme === "system" ? "当前" : undefined,
+      run: () => void appearance.setColorScheme("system"),
     },
     {
       id: "palette.image-placement",
@@ -1558,7 +1610,9 @@ export function App() {
           htmlPreviewMode={htmlPreviewKeys.has(
             `${paneLayout.activePane}::${activeKey}`,
           )}
-          theme={theme}
+          appearancePresetLabel={presetLabel(appearance.effectivePreset)}
+          appearanceResolved={appearance.resolved}
+          appearanceColorMode={appearance.settings.colorScheme}
           focusMode={focusMode}
           paragraphFocus={paragraphFocus}
           typewriterMode={typewriterMode}
@@ -1595,7 +1649,8 @@ export function App() {
           }}
           onCycleEncoding={(next) => void handleEncodingChange(next)}
           onToggleEol={(next) => void handleEolChange(next)}
-          onCycleTheme={cycleThemeMode}
+          onOpenAppearance={openAppearance}
+          onSetColorScheme={(mode) => void appearance.setColorScheme(mode)}
           onToggleFocusMode={() => setFocusMode((v) => !v)}
           onToggleParagraphFocus={() => setParagraphFocus((v) => !v)}
           onToggleTypewriterMode={() => setTypewriterMode((v) => !v)}
@@ -1735,6 +1790,32 @@ export function App() {
             if (!unusedTrashing) setUnusedScan(null);
           }}
           onConfirm={(relPaths) => void handleTrashUnusedAssets(relPaths)}
+        />
+      )}
+
+      {appearanceOpen && (
+        <AppearanceModal
+          settings={appearance.settings}
+          effectivePreset={appearance.effectivePreset}
+          resolved={appearance.resolved}
+          customThemes={appearance.customThemes}
+          ignored={appearance.ignored}
+          parsed={appearance.parsed}
+          activeIssues={appearance.activeIssues}
+          activeIssueTotal={appearance.activeIssueTotal}
+          fallbackReason={appearance.fallbackReason}
+          isDesktop={appearance.isDesktop}
+          themeDisplayName={appearance.themeDisplayName}
+          onClose={closeAppearance}
+          onSelectPreset={(preset) => appearance.setPreset(preset)}
+          onSelectColorMode={(mode) => appearance.setColorScheme(mode)}
+          onResetAppearance={appearance.resetAppearance}
+          onReloadThemes={appearance.reloadThemes}
+          onImportTheme={appearance.importTheme}
+          onOpenThemesDir={appearance.openThemesDir}
+          onDeleteTheme={appearance.deleteTheme}
+          onReadThemeSource={appearance.readThemeSource}
+          onSaveTheme={appearance.saveTheme}
         />
       )}
 

@@ -1,6 +1,5 @@
 export type FileEncoding = "utf-8" | "utf-8-bom" | "gb18030" | "utf-16le" | "utf-16be";
 export type FileEol = "lf" | "crlf";
-export type ThemeMode = "paper" | "mist" | "night";
 /** Reading column width: standard 780px, wide 980px, or the full stage. */
 export type PageWidthMode = "standard" | "wide" | "full";
 

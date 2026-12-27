@@ -2,14 +2,15 @@ import type {
   DocumentSession,
   ImagePlacement,
   PageWidthMode,
-  ThemeMode,
 } from "../types/document";
 
 export const CRASH_WAL_DEBOUNCE_MS = 400;
 export const AUTO_SAVE_DEBOUNCE_MS = 1500;
 export const SESSION_SAVE_DEBOUNCE_MS = 800;
 export const CLOSED_TAB_STACK_LIMIT = 20;
-export const THEME_CYCLE: ThemeMode[] = ["paper", "mist", "night"];
+export const APPEARANCE_MIRROR_KEY = "noteva-appearance";
+export const CUSTOM_THEME_CACHE_KEY = "noteva-custom-theme-cache";
+export const LEGACY_THEME_KEY = "noteva-theme";
 
 export const PANEL_WIDTH_KEY = "noteva-panel-widths";
 export const AUTO_CHECK_UPDATES_KEY = "noteva-auto-check-updates";
