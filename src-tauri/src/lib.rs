@@ -30,6 +30,10 @@ pub struct AppState {
     pub import_jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Cancel flags for in-flight folder ZIP export jobs, keyed by `jobId`.
     pub export_jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Runtime state for the global quick-note shortcut and singleton window.
+    pub quick_note: Mutex<commands::quick_note::QuickNoteRuntime>,
+    /// Process-wide serialization lock for quick-note file writes.
+    pub quick_note_write: Mutex<()>,
 }
 
 /// Runs in the running instance when another Noteva process starts
@@ -84,6 +88,11 @@ pub fn run() {
         ));
     }
     builder
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(commands::quick_note::on_global_shortcut)
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -115,7 +124,12 @@ pub fn run() {
                 pending_open_paths: Mutex::new(pending),
                 import_jobs: Mutex::new(HashMap::new()),
                 export_jobs: Mutex::new(HashMap::new()),
+                quick_note: Mutex::new(commands::quick_note::QuickNoteRuntime::default()),
+                quick_note_write: Mutex::new(()),
             });
+            // Register the persisted quick-note target/shortcut on the main
+            // thread, before the UI makes its first IPC call.
+            commands::quick_note::startup_load(app.handle());
             // Sweep expired entries, orphan payloads, and stale `.staging/`
             // contents off the UI thread. Errors are logged, never fatal.
             let cleanup_handle = app.handle().clone();
@@ -150,8 +164,30 @@ pub fn run() {
                         }
                     };
                 }
-                WindowEvent::CloseRequested { .. } => {
-                    window_state::save(window, window.app_handle());
+                WindowEvent::CloseRequested { api, .. } => {
+                    let app = window.app_handle();
+                    let label = window.label();
+                    if label == "quick-note" {
+                        if !commands::quick_note::is_exiting() {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                        return;
+                    }
+                    if label == "main" || label.starts_with("noteva-") {
+                        window_state::save(window, app);
+                        let other_primary = app
+                            .webview_windows()
+                            .keys()
+                            .any(|other| {
+                                other != label
+                                    && (other == "main" || other.starts_with("noteva-"))
+                            });
+                        if !other_primary && !commands::quick_note::is_exiting() {
+                            commands::quick_note::mark_exiting();
+                            app.exit(0);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -238,7 +274,24 @@ pub fn run() {
             commands::themes::open_themes_dir,
             commands::keybindings::get_keybindings_overrides,
             commands::keybindings::set_keybindings_overrides,
+            commands::quick_note::get_quick_note_settings,
+            commands::quick_note::set_quick_note_settings,
+            commands::quick_note::get_quick_note_runtime_status,
+            commands::quick_note::pick_quick_note_folder,
+            commands::quick_note::use_open_folder_quick_notes,
+            commands::quick_note::save_quick_note,
+            commands::quick_note::get_quick_note_draft,
+            commands::quick_note::save_quick_note_draft,
+            commands::quick_note::clear_quick_note_draft,
+            commands::quick_note::show_quick_note_window,
+            commands::quick_note::hide_quick_note_window,
+            commands::quick_note::begin_quick_note_drag,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Noteva desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Noteva desktop application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                commands::quick_note::shutdown(app);
+            }
+        });
 }

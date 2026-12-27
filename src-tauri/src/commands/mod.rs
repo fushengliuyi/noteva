@@ -4,6 +4,7 @@ pub mod import;
 pub mod keybindings;
 pub mod paths;
 pub mod picker;
+pub mod quick_note;
 pub mod session;
 pub mod templates;
 pub mod themes;

@@ -118,7 +118,7 @@ fn authorize_regular_request(
 /// Run a blocking native dialog on a blocking-pool thread. Called directly
 /// inside an async command, the dialog would park one of Tauri's Tokio worker
 /// threads for as long as the user keeps the window open.
-async fn run_dialog<T, F>(work: F) -> Result<Option<T>, AppError>
+pub(crate) async fn run_dialog<T, F>(work: F) -> Result<Option<T>, AppError>
 where
     T: Send + 'static,
     F: FnOnce() -> Option<T> + Send + 'static,
@@ -131,7 +131,7 @@ where
 /// Grant the dialog's OS-verified choice and optionally record it as recently
 /// opened. HTML block source picking reads a file without opening a tab, so it
 /// does not pollute the recent-files list.
-fn grant_chosen_with(
+pub(crate) fn grant_chosen_with(
     state: &State<'_, AppState>,
     chosen: Option<PathBuf>,
     record_recent: bool,

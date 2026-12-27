@@ -33,6 +33,8 @@ pub const TRASH_RETENTION_KEY: &str = "trash.retentionDays";
 pub const TRASH_RETENTION_DEFAULT_DAYS: u32 = 30;
 pub const APPEARANCE_KEY: &str = "appearance.theme";
 pub const KEYBINDINGS_KEY: &str = "keybindings.overrides";
+pub const QUICK_NOTE_SETTINGS_KEY: &str = "quickNote.settings";
+pub const QUICK_NOTE_DRAFT_KEY: &str = "quickNote.draft";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrashEntryRecord {
@@ -657,6 +659,60 @@ impl AppDb {
                 updated_at = excluded.updated_at",
             params![KEYBINDINGS_KEY, json, now_ms()],
         )?;
+        Ok(())
+    }
+
+    pub fn get_quick_note_settings(&self) -> Result<Option<String>, AppError> {
+        self.get_app_setting_raw(QUICK_NOTE_SETTINGS_KEY)
+    }
+
+    pub fn set_quick_note_settings(&self, json: &str) -> Result<(), AppError> {
+        self.set_app_setting_raw(QUICK_NOTE_SETTINGS_KEY, json)
+    }
+
+    pub fn delete_quick_note_settings(&self) -> Result<(), AppError> {
+        self.delete_app_setting_raw(QUICK_NOTE_SETTINGS_KEY)
+    }
+
+    pub fn get_quick_note_draft(&self) -> Result<Option<String>, AppError> {
+        self.get_app_setting_raw(QUICK_NOTE_DRAFT_KEY)
+    }
+
+    pub fn set_quick_note_draft(&self, json: &str) -> Result<(), AppError> {
+        self.set_app_setting_raw(QUICK_NOTE_DRAFT_KEY, json)
+    }
+
+    pub fn delete_quick_note_draft(&self) -> Result<(), AppError> {
+        self.delete_app_setting_raw(QUICK_NOTE_DRAFT_KEY)
+    }
+
+    fn get_app_setting_raw(&self, key: &str) -> Result<Option<String>, AppError> {
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw)
+    }
+
+    fn set_app_setting_raw(&self, key: &str, value: &str) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at",
+            params![key, value, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    fn delete_app_setting_raw(&self, key: &str) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
         Ok(())
     }
 
@@ -2562,6 +2618,65 @@ mod tests {
         drop(db);
         let reopened = AppDb::open(&dir).unwrap();
         assert_eq!(reopened.get_keybindings().unwrap().as_deref(), Some(second));
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quick_note_settings_and_draft_wrappers_persist_and_delete() {
+        let (dir, db) = temp_db();
+        assert_eq!(db.get_quick_note_settings().unwrap(), None);
+        assert_eq!(db.get_quick_note_draft().unwrap(), None);
+
+        let settings = r#"{"v":1,"enabled":false,"shortcut":"Mod+Alt+N","targetDir":null,"saveMode":"newFile"}"#;
+        db.set_quick_note_settings(settings).unwrap();
+        assert_eq!(
+            db.get_quick_note_settings().unwrap().as_deref(),
+            Some(settings)
+        );
+        let draft = r#"{"v":1,"title":"T","body":"B","updatedAt":1730000000000}"#;
+        db.set_quick_note_draft(draft).unwrap();
+        assert_eq!(db.get_quick_note_draft().unwrap().as_deref(), Some(draft));
+
+        // Upsert keeps one row per key and updates the timestamp.
+        db.set_quick_note_settings(r#"{"v":1}"#).unwrap();
+        assert_eq!(db.get_quick_note_settings().unwrap().as_deref(), Some(r#"{"v":1}"#));
+        {
+            let conn = db.lock().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM app_settings WHERE key = ?1",
+                    params![QUICK_NOTE_SETTINGS_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+            let updated_at: i64 = conn
+                .query_row(
+                    "SELECT updated_at FROM app_settings WHERE key = ?1",
+                    params![QUICK_NOTE_SETTINGS_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(updated_at > 0);
+        }
+
+        db.delete_quick_note_settings().unwrap();
+        db.delete_quick_note_draft().unwrap();
+        assert_eq!(db.get_quick_note_settings().unwrap(), None);
+        assert_eq!(db.get_quick_note_draft().unwrap(), None);
+        // Deleting a missing row is idempotent.
+        db.delete_quick_note_draft().unwrap();
+
+        db.set_quick_note_settings(settings).unwrap();
+        db.set_quick_note_draft(draft).unwrap();
+        drop(db);
+        let reopened = AppDb::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_quick_note_settings().unwrap().as_deref(),
+            Some(settings)
+        );
+        assert_eq!(reopened.get_quick_note_draft().unwrap().as_deref(), Some(draft));
         drop(reopened);
         std::fs::remove_dir_all(&dir).unwrap();
     }

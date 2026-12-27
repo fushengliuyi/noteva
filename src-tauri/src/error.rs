@@ -74,6 +74,34 @@ pub enum AppError {
     ThemeInvalidSetting,
     #[error("快捷键设置无效")]
     KeybindingInvalidSettings,
+    #[error("速记设置无效")]
+    QuickNoteInvalidSettings,
+    #[error("快捷键已被其他应用占用，请换一个组合键")]
+    QuickNoteShortcutTaken,
+    #[error("该快捷键无法注册为全局快捷键，请换一个组合键")]
+    QuickNoteShortcutUnsupported,
+    #[error("尚未选择速记保存文件夹，请先选择保存位置")]
+    QuickNoteNoTarget,
+    #[error("{0}")]
+    QuickNoteTargetInvalid(String),
+    #[error("速记保存文件夹不存在或已被移走，请重新选择")]
+    QuickNoteTargetMissing,
+    #[error("尚未授权该文件夹，请重新选择速记保存位置")]
+    QuickNoteTargetNotAuthorized,
+    #[error("没有可保存的内容")]
+    QuickNoteEmpty,
+    #[error("速记内容过长（正文上限 1 MiB）")]
+    QuickNoteContentTooLarge,
+    #[error("当日日志文件过大，无法追加；请改用「新建速记文件」或手动归档当日日志")]
+    QuickNoteDailyTooLarge,
+    #[error("当日日志无法识别为文本，已停止追加")]
+    QuickNoteDailyUnreadable,
+    #[error("没有写入权限，请检查文件夹权限")]
+    QuickNotePermissionDenied,
+    #[error("磁盘空间不足，保存失败")]
+    QuickNoteDiskFull,
+    #[error("文件正被其他程序占用，请关闭后重试")]
+    QuickNoteFileBusy,
     #[error("{0}")]
     Import(String),
     #[error("{0}")]
@@ -132,6 +160,22 @@ impl Serialize for AppError {
             AppError::ThemeUnsafePath => ("THEME_UNSAFE_PATH", None),
             AppError::ThemeInvalidSetting => ("THEME_INVALID_SETTING", None),
             AppError::KeybindingInvalidSettings => ("KEYBINDING_INVALID_SETTINGS", None),
+            AppError::QuickNoteInvalidSettings => ("QUICK_NOTE_INVALID_SETTINGS", None),
+            AppError::QuickNoteShortcutTaken => ("QUICK_NOTE_SHORTCUT_TAKEN", None),
+            AppError::QuickNoteShortcutUnsupported => {
+                ("QUICK_NOTE_SHORTCUT_UNSUPPORTED", None)
+            }
+            AppError::QuickNoteNoTarget => ("QUICK_NOTE_NO_TARGET", None),
+            AppError::QuickNoteTargetInvalid(_) => ("QUICK_NOTE_TARGET_INVALID", None),
+            AppError::QuickNoteTargetMissing => ("QUICK_NOTE_TARGET_MISSING", None),
+            AppError::QuickNoteTargetNotAuthorized => ("QUICK_NOTE_TARGET_NOT_AUTHORIZED", None),
+            AppError::QuickNoteEmpty => ("QUICK_NOTE_EMPTY", None),
+            AppError::QuickNoteContentTooLarge => ("QUICK_NOTE_CONTENT_TOO_LARGE", None),
+            AppError::QuickNoteDailyTooLarge => ("QUICK_NOTE_DAILY_TOO_LARGE", None),
+            AppError::QuickNoteDailyUnreadable => ("QUICK_NOTE_DAILY_UNREADABLE", None),
+            AppError::QuickNotePermissionDenied => ("QUICK_NOTE_PERMISSION_DENIED", None),
+            AppError::QuickNoteDiskFull => ("QUICK_NOTE_DISK_FULL", None),
+            AppError::QuickNoteFileBusy => ("QUICK_NOTE_FILE_BUSY", None),
             AppError::Import(_) => ("IMPORT_ERROR", None),
             AppError::Export(_) => ("EXPORT_ERROR", None),
         };
@@ -289,5 +333,89 @@ mod tests {
         assert_eq!(value["code"], "IMPORT_ERROR");
         assert_eq!(value["message"], "来源文件夹不存在或已被移除");
         assert!(value["diskSha256"].is_null());
+    }
+
+    #[test]
+    fn quick_note_errors_serialize_with_stable_codes_and_messages() {
+        let cases: Vec<(AppError, &str, &str)> = vec![
+            (
+                AppError::QuickNoteInvalidSettings,
+                "QUICK_NOTE_INVALID_SETTINGS",
+                "速记设置无效",
+            ),
+            (
+                AppError::QuickNoteShortcutTaken,
+                "QUICK_NOTE_SHORTCUT_TAKEN",
+                "快捷键已被其他应用占用，请换一个组合键",
+            ),
+            (
+                AppError::QuickNoteShortcutUnsupported,
+                "QUICK_NOTE_SHORTCUT_UNSUPPORTED",
+                "该快捷键无法注册为全局快捷键，请换一个组合键",
+            ),
+            (
+                AppError::QuickNoteNoTarget,
+                "QUICK_NOTE_NO_TARGET",
+                "尚未选择速记保存文件夹，请先选择保存位置",
+            ),
+            (
+                AppError::QuickNoteTargetInvalid(
+                    "不能把磁盘根目录设为速记保存位置，请选择其下的文件夹".into(),
+                ),
+                "QUICK_NOTE_TARGET_INVALID",
+                "不能把磁盘根目录设为速记保存位置，请选择其下的文件夹",
+            ),
+            (
+                AppError::QuickNoteTargetMissing,
+                "QUICK_NOTE_TARGET_MISSING",
+                "速记保存文件夹不存在或已被移走，请重新选择",
+            ),
+            (
+                AppError::QuickNoteTargetNotAuthorized,
+                "QUICK_NOTE_TARGET_NOT_AUTHORIZED",
+                "尚未授权该文件夹，请重新选择速记保存位置",
+            ),
+            (
+                AppError::QuickNoteEmpty,
+                "QUICK_NOTE_EMPTY",
+                "没有可保存的内容",
+            ),
+            (
+                AppError::QuickNoteContentTooLarge,
+                "QUICK_NOTE_CONTENT_TOO_LARGE",
+                "速记内容过长（正文上限 1 MiB）",
+            ),
+            (
+                AppError::QuickNoteDailyTooLarge,
+                "QUICK_NOTE_DAILY_TOO_LARGE",
+                "当日日志文件过大，无法追加；请改用「新建速记文件」或手动归档当日日志",
+            ),
+            (
+                AppError::QuickNoteDailyUnreadable,
+                "QUICK_NOTE_DAILY_UNREADABLE",
+                "当日日志无法识别为文本，已停止追加",
+            ),
+            (
+                AppError::QuickNotePermissionDenied,
+                "QUICK_NOTE_PERMISSION_DENIED",
+                "没有写入权限，请检查文件夹权限",
+            ),
+            (
+                AppError::QuickNoteDiskFull,
+                "QUICK_NOTE_DISK_FULL",
+                "磁盘空间不足，保存失败",
+            ),
+            (
+                AppError::QuickNoteFileBusy,
+                "QUICK_NOTE_FILE_BUSY",
+                "文件正被其他程序占用，请关闭后重试",
+            ),
+        ];
+        for (error, code, message) in cases {
+            let value = serde_json::to_value(error).unwrap();
+            assert_eq!(value["code"], code);
+            assert_eq!(value["message"], message);
+            assert!(value["diskSha256"].is_null());
+        }
     }
 }

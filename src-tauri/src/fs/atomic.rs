@@ -91,7 +91,7 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
 /// Decode text from raw bytes and report the detected encoding. Shared by the
 /// editor reader (which also hashes and normalizes) and the lighter search
 /// reader used by the folder walker.
-fn decode_text(raw: &[u8], path: &Path) -> Result<(String, &'static str), AppError> {
+pub(crate) fn decode_text(raw: &[u8], path: &Path) -> Result<(String, &'static str), AppError> {
     // UTF-16 text is full of zero bytes, so the BOM must be recognised before
     // the binary probe. UTF-32 (FF FE 00 00) is not supported and still falls
     // through to the probe, which rejects it as binary.
