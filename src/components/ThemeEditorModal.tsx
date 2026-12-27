@@ -6,6 +6,7 @@
  * source/id, so forbidden CSS cannot be saved inside a debounce window.
  */
 
+import { isKeyRecording } from "../core/keyRecording";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
@@ -198,6 +199,7 @@ export function ThemeEditorModal({
   // Window-level keyboard: IME guard, Esc, focus loop inside the card.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Tab") {
         if (confirmOpenRef.current) return;

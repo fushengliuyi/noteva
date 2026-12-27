@@ -1,3 +1,4 @@
+import { isKeyRecording } from "../core/keyRecording";
 import {
   useEffect,
   useLayoutEffect,
@@ -100,6 +101,9 @@ interface StatusBarProps {
   onCyclePageWidth: () => void;
   onResetEditorZoom: () => void;
   onOpenShortcuts: () => void;
+  readingShortcut?: string | null;
+  paragraphFocusShortcut?: string | null;
+  focusShortcut?: string | null;
   onCopyRichText: () => void;
   onExportHtml: () => void;
   onExportMarkdown: () => void;
@@ -208,6 +212,9 @@ export function StatusBar({
   onCyclePageWidth,
   onResetEditorZoom,
   onOpenShortcuts,
+  readingShortcut = null,
+  paragraphFocusShortcut = null,
+  focusShortcut = null,
   onCopyRichText,
   onExportHtml,
   onExportMarkdown,
@@ -298,6 +305,7 @@ export function StatusBar({
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (e.key === "Escape") setMenuOpen(false);
     };
     window.addEventListener("mousedown", onPointerDown);
@@ -597,7 +605,9 @@ export function StatusBar({
                 {readingMode ? (
                   <span className="status-menu-value">开</span>
                 ) : (
-                  <span className="status-menu-value">Ctrl+Shift+R</span>
+                  readingShortcut && (
+                    <span className="status-menu-value">{readingShortcut}</span>
+                  )
                 )}
               </button>
               <button
@@ -609,7 +619,11 @@ export function StatusBar({
                 {paragraphFocus ? (
                   <span className="status-menu-value">开</span>
                 ) : (
-                  <span className="status-menu-value">F8</span>
+                  paragraphFocusShortcut && (
+                    <span className="status-menu-value">
+                      {paragraphFocusShortcut}
+                    </span>
+                  )
                 )}
               </button>
               <button type="button" onClick={runAndClose(onToggleFocusMode)}>
@@ -618,7 +632,9 @@ export function StatusBar({
                 {focusMode ? (
                   <span className="status-menu-value">开</span>
                 ) : (
-                  <span className="status-menu-value">Ctrl+\</span>
+                  focusShortcut && (
+                    <span className="status-menu-value">{focusShortcut}</span>
+                  )
                 )}
               </button>
               <div className="status-menu-divider" />

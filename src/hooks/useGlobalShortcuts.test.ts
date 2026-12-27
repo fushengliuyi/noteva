@@ -1,5 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { hasBlockingOverlay } from "./useGlobalShortcuts";
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildResolvedKeymap, DEFAULT_KEYMAP } from "../core/keybindings";
+import {
+  beginKeyRecording,
+  endKeyRecording,
+  resetKeyRecordingForTests,
+} from "../core/keyRecording";
+import type { AuthorizedPath } from "../types/workspace";
+import type { DocumentSession } from "../types/document";
+import { hasBlockingOverlay, useGlobalShortcuts } from "./useGlobalShortcuts";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("hasBlockingOverlay", () => {
   let root: HTMLElement;
@@ -49,5 +61,450 @@ describe("hasBlockingOverlay", () => {
     overlay.className = className;
     root.appendChild(overlay);
     expect(hasBlockingOverlay(root)).toBe(true);
+  });
+});
+
+type Deps = Parameters<typeof useGlobalShortcuts>[0];
+
+function makeDeps(keymap = DEFAULT_KEYMAP) {
+  const activeSession = {
+    key: "a",
+    path: "F:/a.md",
+    editorKind: "md",
+  } as unknown as DocumentSession;
+  const handleCloseTab = vi.fn();
+  const deps = {
+    keymap,
+    setParagraphFocus: vi.fn(),
+    focusMode: false,
+    setFocusMode: vi.fn(),
+    paneLayoutRef: {
+      current: {
+        left: { keys: ["a", "b", "c"], active: "a" },
+        right: { keys: [], active: null },
+        activePane: "left" as const,
+        ratio: 0.5,
+      },
+    },
+    tabsRef: {
+      current: [{ key: "a" }, { key: "b" }, { key: "c" }] as DocumentSession[],
+    },
+    handleSelectPaneTab: vi.fn(),
+    handleNavigateBack: vi.fn(),
+    handleNavigateForward: vi.fn(),
+    adjustEditorZoom: vi.fn(),
+    resetEditorZoom: vi.fn(),
+    activeSessionRef: { current: activeSession },
+    saveAsSession: vi.fn(async () => null),
+    flushActiveSave: vi.fn(async () => ({ status: "saved" as const })),
+    showToast: vi.fn(),
+    handleOpenFolderDialog: vi.fn(async () => {}),
+    handleOpenFileDialog: vi.fn(async () => {}),
+    handleNewUntitled: vi.fn(),
+    folderRef: { current: { path: "F:/Notes" } as AuthorizedPath },
+    setSearchModal: vi.fn(),
+    setCommandPaletteOpen: vi.fn(),
+    handleCloseTabRef: { current: handleCloseTab },
+    activeKeyRef: { current: "a" },
+    cycleTab: vi.fn(),
+    reopenClosedTab: vi.fn(),
+    setMarkdownSourceMode: vi.fn(),
+    readingMode: false,
+    setReadingMode: vi.fn(),
+  };
+  return deps;
+}
+
+type TestDeps = ReturnType<typeof makeDeps>;
+
+let hookRoot: Root | null = null;
+let hookContainer: HTMLDivElement | null = null;
+
+async function mountShortcuts(
+  keymap = DEFAULT_KEYMAP,
+  overrides: Partial<TestDeps> = {},
+): Promise<TestDeps> {
+  const deps = { ...makeDeps(keymap), ...overrides };
+  hookContainer = document.createElement("div");
+  document.body.appendChild(hookContainer);
+  hookRoot = createRoot(hookContainer);
+  function Harness() {
+    useGlobalShortcuts(deps as unknown as Deps);
+    return null;
+  }
+  await act(async () => {
+    hookRoot!.render(createElement(Harness));
+  });
+  return deps;
+}
+
+function unmountShortcuts(): void {
+  act(() => hookRoot?.unmount());
+  hookRoot = null;
+  hookContainer?.remove();
+  hookContainer = null;
+}
+
+function press(
+  init: KeyboardEventInit & { keyCode?: number },
+  target: EventTarget = window,
+): KeyboardEvent {
+  const { keyCode, ...rest } = init;
+  const event = new KeyboardEvent("keydown", {
+    bubbles: true,
+    cancelable: true,
+    ...rest,
+  });
+  if (keyCode !== undefined) {
+    Object.defineProperty(event, "keyCode", { value: keyCode });
+  }
+  target.dispatchEvent(event);
+  return event;
+}
+
+async function flushAsync(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+}
+
+function clearMocks(deps: TestDeps): void {
+  for (const value of Object.values(deps)) {
+    if (typeof value === "function" && "mockClear" in value) {
+      (value as ReturnType<typeof vi.fn>).mockClear();
+    }
+  }
+  deps.handleCloseTabRef.current.mockClear();
+}
+
+describe("useGlobalShortcuts keybinding runtime", () => {
+  beforeEach(() => {
+    resetKeyRecordingForTests();
+  });
+
+  afterEach(() => {
+    unmountShortcuts();
+    resetKeyRecordingForTests();
+    document.body.innerHTML = "";
+  });
+
+  it("dispatches all 18 default bubble actions and 2 navigation actions", async () => {
+    const deps = await mountShortcuts();
+    const activeSession = deps.activeSessionRef.current;
+    const cases: Array<{
+      name: string;
+      init: KeyboardEventInit;
+      verify: () => void;
+    }> = [
+      { name: "file.new", init: { key: "n", code: "KeyN", ctrlKey: true }, verify: () => expect(deps.handleNewUntitled).toHaveBeenCalledTimes(1) },
+      { name: "file.open", init: { key: "o", code: "KeyO", ctrlKey: true }, verify: () => expect(deps.handleOpenFileDialog).toHaveBeenCalledTimes(1) },
+      { name: "file.openFolder", init: { key: "o", code: "KeyO", ctrlKey: true, shiftKey: true }, verify: () => expect(deps.handleOpenFolderDialog).toHaveBeenCalledTimes(1) },
+      { name: "file.save", init: { key: "s", code: "KeyS", ctrlKey: true }, verify: () => expect(deps.flushActiveSave).toHaveBeenCalledTimes(1) },
+      { name: "file.saveAs", init: { key: "s", code: "KeyS", ctrlKey: true, shiftKey: true }, verify: () => expect(deps.saveAsSession).toHaveBeenCalledWith(activeSession) },
+      { name: "tabs.close", init: { key: "w", code: "KeyW", ctrlKey: true }, verify: () => expect(deps.handleCloseTabRef.current).toHaveBeenCalledWith("a") },
+      { name: "tabs.cycle", init: { key: "Tab", code: "Tab", ctrlKey: true }, verify: () => expect(deps.cycleTab).toHaveBeenCalledWith(1) },
+      { name: "tabs.reopen", init: { key: "t", code: "KeyT", ctrlKey: true, shiftKey: true }, verify: () => expect(deps.reopenClosedTab).toHaveBeenCalledTimes(1) },
+      { name: "view.commandPalette", init: { key: "p", code: "KeyP", ctrlKey: true, shiftKey: true }, verify: () => expect(deps.setCommandPaletteOpen).toHaveBeenCalledWith(true) },
+      { name: "view.quickOpen", init: { key: "p", code: "KeyP", ctrlKey: true }, verify: () => expect(deps.setSearchModal).toHaveBeenCalledWith("files") },
+      { name: "view.fullTextSearch", init: { key: "f", code: "KeyF", ctrlKey: true, shiftKey: true }, verify: () => expect(deps.setSearchModal).toHaveBeenCalledWith("content") },
+      { name: "view.toggleSource", init: { key: "/", code: "Slash", ctrlKey: true }, verify: () => expect(deps.setMarkdownSourceMode).toHaveBeenCalledTimes(1) },
+      { name: "view.toggleFocus", init: { key: "\\", code: "Backslash", ctrlKey: true }, verify: () => expect(deps.setFocusMode).toHaveBeenCalledTimes(1) },
+      { name: "view.toggleReading", init: { key: "r", code: "KeyR", ctrlKey: true, shiftKey: true }, verify: () => expect(deps.setReadingMode).toHaveBeenCalledTimes(1) },
+      { name: "view.paragraphFocus", init: { key: "F8", code: "F8" }, verify: () => expect(deps.setParagraphFocus).toHaveBeenCalledTimes(1) },
+      { name: "view.zoomIn", init: { key: "=", code: "Equal", ctrlKey: true }, verify: () => expect(deps.adjustEditorZoom).toHaveBeenCalledWith(0.05) },
+      { name: "view.zoomOut", init: { key: "-", code: "Minus", ctrlKey: true }, verify: () => expect(deps.adjustEditorZoom).toHaveBeenCalledWith(-0.05) },
+      { name: "view.resetZoom", init: { key: "0", code: "Digit0", ctrlKey: true, altKey: true }, verify: () => expect(deps.resetEditorZoom).toHaveBeenCalledTimes(1) },
+      { name: "nav.back", init: { key: "ArrowLeft", code: "ArrowLeft", altKey: true }, verify: () => expect(deps.handleNavigateBack).toHaveBeenCalledTimes(1) },
+      { name: "nav.forward", init: { key: "ArrowRight", code: "ArrowRight", altKey: true }, verify: () => expect(deps.handleNavigateForward).toHaveBeenCalledTimes(1) },
+    ];
+    for (const entry of cases) {
+      clearMocks(deps);
+      const event = press(entry.init);
+      await flushAsync();
+      expect(event.defaultPrevented, entry.name).toBe(true);
+      entry.verify();
+    }
+  });
+
+  it("keeps fixed aliases working (cycle reverse, zoom shift, Mod+[ / Mod+])", async () => {
+    const deps = await mountShortcuts();
+    press({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true });
+    expect(deps.cycleTab).toHaveBeenCalledWith(-1);
+    clearMocks(deps);
+    press({ key: "+", code: "Equal", ctrlKey: true, shiftKey: true });
+    expect(deps.adjustEditorZoom).toHaveBeenCalledWith(0.05);
+    clearMocks(deps);
+    press({ key: "_", code: "Minus", ctrlKey: true, shiftKey: true });
+    expect(deps.adjustEditorZoom).toHaveBeenCalledWith(-0.05);
+    clearMocks(deps);
+    press({ key: "[", code: "BracketLeft", ctrlKey: true });
+    expect(deps.handleNavigateBack).toHaveBeenCalledTimes(1);
+    clearMocks(deps);
+    press({ key: "]", code: "BracketRight", ctrlKey: true });
+    expect(deps.handleNavigateForward).toHaveBeenCalledTimes(1);
+  });
+
+  it("rebinding file.save makes the old key ghost-blocked and the new key work, surviving remount", async () => {
+    const keymap = buildResolvedKeymap({ "file.save": "Mod+Alt+S" });
+    let deps = await mountShortcuts(keymap);
+    let oldEvent = press({ key: "s", code: "KeyS", ctrlKey: true });
+    await flushAsync();
+    expect(oldEvent.defaultPrevented).toBe(true);
+    expect(deps.flushActiveSave).not.toHaveBeenCalled();
+
+    const newEvent = press({ key: "s", code: "KeyS", ctrlKey: true, altKey: true });
+    await flushAsync();
+    expect(newEvent.defaultPrevented).toBe(true);
+    expect(deps.flushActiveSave).toHaveBeenCalledTimes(1);
+    expect(deps.showToast).toHaveBeenCalledWith("已保存");
+
+    const repeat = press({
+      key: "s",
+      code: "KeyS",
+      ctrlKey: true,
+      altKey: true,
+      repeat: true,
+    });
+    await flushAsync();
+    expect(repeat.defaultPrevented).toBe(true);
+    expect(deps.flushActiveSave).toHaveBeenCalledTimes(1);
+
+    unmountShortcuts();
+    deps = await mountShortcuts(keymap);
+    press({ key: "s", code: "KeyS", ctrlKey: true, altKey: true });
+    await flushAsync();
+    expect(deps.flushActiveSave).toHaveBeenCalledTimes(1);
+
+    unmountShortcuts();
+    deps = await mountShortcuts(DEFAULT_KEYMAP);
+    press({ key: "s", code: "KeyS", ctrlKey: true });
+    await flushAsync();
+    expect(deps.flushActiveSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports clear + reassignment and command-palette rebinding with ghost blocking", async () => {
+    let deps = await mountShortcuts(buildResolvedKeymap({ "tabs.close": null }));
+    let event = press({ key: "w", code: "KeyW", ctrlKey: true });
+    expect(event.defaultPrevented).toBe(true);
+    expect(deps.handleCloseTabRef.current).not.toHaveBeenCalled();
+    unmountShortcuts();
+
+    deps = await mountShortcuts(
+      buildResolvedKeymap({
+        "tabs.close": null,
+        "view.toggleFocus": "Mod+W",
+        "view.commandPalette": "Mod+Alt+P",
+      }),
+    );
+    press({ key: "w", code: "KeyW", ctrlKey: true });
+    expect(deps.setFocusMode).toHaveBeenCalledTimes(1);
+    expect(deps.handleCloseTabRef.current).not.toHaveBeenCalled();
+
+    press({ key: "p", code: "KeyP", ctrlKey: true, shiftKey: true });
+    expect(deps.setCommandPaletteOpen).not.toHaveBeenCalled();
+    press({ key: "p", code: "KeyP", ctrlKey: true, altKey: true });
+    expect(deps.setCommandPaletteOpen).toHaveBeenCalledWith(true);
+  });
+
+  it("guards IME composition and defaultPrevented events", async () => {
+    const deps = await mountShortcuts();
+    const composing = press({
+      key: "s",
+      code: "KeyS",
+      ctrlKey: true,
+      isComposing: true,
+    });
+    await flushAsync();
+    expect(composing.defaultPrevented).toBe(false);
+    expect(deps.flushActiveSave).not.toHaveBeenCalled();
+
+    const keyCode229 = press({
+      key: "s",
+      code: "KeyS",
+      ctrlKey: true,
+      keyCode: 229,
+    });
+    await flushAsync();
+    expect(keyCode229.defaultPrevented).toBe(false);
+    expect(deps.flushActiveSave).not.toHaveBeenCalled();
+
+    const pre = new KeyboardEvent("keydown", {
+      key: "s",
+      code: "KeyS",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    pre.preventDefault();
+    window.dispatchEvent(pre);
+    await flushAsync();
+    expect(deps.flushActiveSave).not.toHaveBeenCalled();
+  });
+
+  it("lets F8 pass in form fields while Mod chords still fire, and typing does nothing", async () => {
+    const deps = await mountShortcuts();
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    const tagInput = document.createElement("textarea");
+    document.body.appendChild(tagInput);
+    const select = document.createElement("select");
+    document.body.appendChild(select);
+
+    for (const field of [input, tagInput, select]) {
+      clearMocks(deps);
+      const f8 = press({ key: "F8", code: "F8" }, field);
+      expect(f8.defaultPrevented).toBe(false);
+      expect(deps.setParagraphFocus).not.toHaveBeenCalled();
+
+      const save = press({ key: "s", code: "KeyS", ctrlKey: true }, field);
+      await flushAsync();
+      expect(save.defaultPrevented).toBe(true);
+      expect(deps.flushActiveSave).toHaveBeenCalledTimes(1);
+
+      clearMocks(deps);
+      const find = press({ key: "f", code: "KeyF", ctrlKey: true }, field);
+      expect(find.defaultPrevented).toBe(false);
+      const plain = press({ key: "a", code: "KeyA" }, field);
+      expect(plain.defaultPrevented).toBe(false);
+    }
+  });
+
+  it("pauses all listeners while recording and resumes afterwards", async () => {
+    const deps = await mountShortcuts();
+    beginKeyRecording();
+    try {
+      const events = [
+        press({ key: "s", code: "KeyS", ctrlKey: true }),
+        press({ key: "p", code: "KeyP", ctrlKey: true }),
+        press({ key: "f", code: "KeyF", ctrlKey: true, shiftKey: true }),
+        press({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }),
+        press({ key: "[", code: "BracketLeft", ctrlKey: true }),
+        press({ key: "f", code: "KeyF", ctrlKey: true }),
+        press({ key: "F8", code: "F8" }),
+      ];
+      await flushAsync();
+      for (const event of events) expect(event.defaultPrevented).toBe(false);
+      expect(deps.flushActiveSave).not.toHaveBeenCalled();
+      expect(deps.setSearchModal).not.toHaveBeenCalled();
+      expect(deps.handleNavigateBack).not.toHaveBeenCalled();
+      expect(deps.setParagraphFocus).not.toHaveBeenCalled();
+    } finally {
+      endKeyRecording();
+    }
+    press({ key: "s", code: "KeyS", ctrlKey: true });
+    await flushAsync();
+    expect(deps.flushActiveSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles Alt-only chords: tab jumping, swallowing misses, and mapped Alt actions", async () => {
+    const deps = await mountShortcuts();
+    let event = press({ key: "1", code: "Digit1", altKey: true });
+    expect(event.defaultPrevented).toBe(true);
+    expect(deps.handleSelectPaneTab).toHaveBeenCalledWith("left", "a");
+
+    clearMocks(deps);
+    event = press({ key: "5", code: "Digit5", altKey: true });
+    expect(event.defaultPrevented).toBe(false);
+    event = press({ key: "q", code: "KeyQ", altKey: true });
+    expect(event.defaultPrevented).toBe(false);
+    expect(deps.handleSelectPaneTab).not.toHaveBeenCalled();
+    unmountShortcuts();
+
+    const mapped = await mountShortcuts(buildResolvedKeymap({ "file.save": "Alt+Q" }));
+    event = press({ key: "q", code: "KeyQ", altKey: true });
+    await flushAsync();
+    expect(event.defaultPrevented).toBe(true);
+    expect(mapped.flushActiveSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the fixed Escape branch for focus/reading and respects overlays and IME", async () => {
+    const deps = await mountShortcuts(DEFAULT_KEYMAP, {
+      focusMode: true,
+      readingMode: true,
+    });
+    const escape = press({ key: "Escape", code: "Escape" });
+    expect(escape.defaultPrevented).toBe(true);
+    expect(deps.setFocusMode).toHaveBeenCalledWith(false);
+    expect(deps.setReadingMode).toHaveBeenCalledWith(false);
+
+    clearMocks(deps);
+    const overlay = document.createElement("div");
+    overlay.className = "modal-backdrop";
+    document.body.appendChild(overlay);
+    const blocked = press({ key: "Escape", code: "Escape" });
+    expect(blocked.defaultPrevented).toBe(false);
+    expect(deps.setFocusMode).not.toHaveBeenCalled();
+    overlay.remove();
+
+    clearMocks(deps);
+    const composing = press({ key: "Escape", code: "Escape", isComposing: true });
+    expect(composing.defaultPrevented).toBe(false);
+    expect(deps.setFocusMode).not.toHaveBeenCalled();
+  });
+
+  it("yields capture navigation for overlays, editable table cells and Markdown chords", async () => {
+    const deps = await mountShortcuts();
+    const overlay = document.createElement("div");
+    overlay.className = "modal-backdrop";
+    document.body.appendChild(overlay);
+    let event = press({ key: "ArrowLeft", code: "ArrowLeft", altKey: true });
+    expect(event.defaultPrevented).toBe(false);
+    expect(deps.handleNavigateBack).not.toHaveBeenCalled();
+    overlay.remove();
+
+    const editable = document.createElement("div");
+    editable.setAttribute("contenteditable", "true");
+    const table = document.createElement("table");
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    tr.appendChild(td);
+    table.appendChild(tr);
+    editable.appendChild(table);
+    document.body.appendChild(editable);
+    event = press({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }, td);
+    expect(event.defaultPrevented).toBe(false);
+    expect(deps.handleNavigateBack).not.toHaveBeenCalled();
+    event = press({ key: "[", code: "BracketLeft", ctrlKey: true }, td);
+    expect(event.defaultPrevented).toBe(true);
+    expect(deps.handleNavigateBack).toHaveBeenCalledTimes(1);
+    unmountShortcuts();
+
+    const md = await mountShortcuts(
+      buildResolvedKeymap({ "md.blockquote": "Alt+ArrowLeft" }),
+    );
+    const prose = document.createElement("div");
+    prose.className = "ProseMirror";
+    const p = document.createElement("p");
+    prose.appendChild(p);
+    document.body.appendChild(prose);
+    event = press({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }, p);
+    expect(event.defaultPrevented).toBe(false);
+    expect(md.handleNavigateBack).not.toHaveBeenCalled();
+    event = press({ key: "ArrowLeft", code: "ArrowLeft", altKey: true });
+    expect(event.defaultPrevented).toBe(true);
+    expect(md.handleNavigateBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("ghost-blocks old navigation chords and skips ghost blocking inside .cm-editor", async () => {
+    let deps = await mountShortcuts(
+      buildResolvedKeymap({ "nav.back": "Mod+Alt+B" }),
+    );
+    let event = press({ key: "ArrowLeft", code: "ArrowLeft", altKey: true });
+    expect(event.defaultPrevented).toBe(true);
+    expect(deps.handleNavigateBack).not.toHaveBeenCalled();
+    event = press({ key: "b", code: "KeyB", ctrlKey: true, altKey: true });
+    expect(event.defaultPrevented).toBe(true);
+    expect(deps.handleNavigateBack).toHaveBeenCalledTimes(1);
+    unmountShortcuts();
+
+    deps = await mountShortcuts(buildResolvedKeymap({ "file.save": "Mod+Alt+S" }));
+    const cm = document.createElement("div");
+    cm.className = "cm-editor";
+    const child = document.createElement("span");
+    cm.appendChild(child);
+    document.body.appendChild(cm);
+    event = press({ key: "s", code: "KeyS", ctrlKey: true }, child);
+    expect(event.defaultPrevented).toBe(false);
+    expect(deps.flushActiveSave).not.toHaveBeenCalled();
+    event = press({ key: "s", code: "KeyS", ctrlKey: true });
+    expect(event.defaultPrevented).toBe(true);
   });
 });

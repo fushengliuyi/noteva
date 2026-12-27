@@ -57,7 +57,11 @@ import type {
   TrashRetentionDays,
   TrashSettings,
 } from "./commands";
-import { APPEARANCE_MIRROR_KEY, LEGACY_THEME_KEY } from "../app/appSupport";
+import { APPEARANCE_MIRROR_KEY, KEYBINDINGS_MIRROR_KEY, LEGACY_THEME_KEY } from "../app/appSupport";
+import {
+  sanitizeOverrides,
+  type KeybindingSettings,
+} from "../core/keybindings";
 import {
   legacyThemeFromAppearance,
   isValidThemeId,
@@ -474,6 +478,25 @@ const tauriClient: NotevaIpcClient = {
       (event) => handler(event.payload),
     );
     return unlisten;
+  },
+
+  getKeybindingsOverrides() {
+    return invoke<KeybindingSettings | null>("get_keybindings_overrides");
+  },
+
+  setKeybindingsOverrides(settings) {
+    return invoke<KeybindingSettings>("set_keybindings_overrides", { settings });
+  },
+
+  async onKeybindingsChanged(handler) {
+    const { listen } = await import("@tauri-apps/api/event");
+    const unlisten = await listen<KeybindingSettings>(
+      "app:keybindings-changed",
+      (event) => handler(event.payload),
+    );
+    return () => {
+      void unlisten();
+    };
   },
 };
 
@@ -2608,6 +2631,40 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async onThemeChanged() {
+      return () => {};
+    },
+
+    async getKeybindingsOverrides() {
+      try {
+        const raw = localStorage.getItem(KEYBINDINGS_MIRROR_KEY);
+        if (!raw) return null;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw) as unknown;
+        } catch (error) {
+          console.warn("[keybindings] ignoring malformed browser-preview mirror", error);
+          return null;
+        }
+        return { v: 1, overrides: sanitizeOverrides(parsed) };
+      } catch {
+        return null;
+      }
+    },
+
+    async setKeybindingsOverrides(settings) {
+      const overrides = sanitizeOverrides(settings);
+      try {
+        localStorage.setItem(
+          KEYBINDINGS_MIRROR_KEY,
+          JSON.stringify({ v: 1, overrides }),
+        );
+      } catch {
+        throw new Error("快捷键保存失败");
+      }
+      return { v: 1, overrides };
+    },
+
+    async onKeybindingsChanged() {
       return () => {};
     },
   };

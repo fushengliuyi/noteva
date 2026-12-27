@@ -1,3 +1,4 @@
+import { isKeyRecording } from "../core/keyRecording";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { ImageOff, Trash2, X } from "lucide-react";
@@ -39,6 +40,7 @@ export function CleanupUnusedModal({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.key === "Escape" && !busy) {
         event.preventDefault();
         onClose();

@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { TextSelection, type Transaction } from "@tiptap/pm/state";
 import { DecorationSet } from "@tiptap/pm/view";
@@ -31,6 +37,8 @@ import {
   extractFrontmatter,
 } from "../core/frontmatter";
 import { tiptapJsonToMarkdown } from "../core/markdownCodec";
+import type { ResolvedKeymap } from "../core/keybindings";
+import { isKeyRecording } from "../core/keyRecording";
 import {
   isOutlinePanelVisible,
   OUTLINE_PANEL_EVENT,
@@ -260,6 +268,8 @@ interface MarkdownEditorProps {
   ) => Promise<boolean> | boolean;
   onOpenComment?: (id: string) => void;
   onResolutionsReported?: (resolutions: Map<string, AnchorResolution>) => void;
+  /** Shared resolved keymap for the markdown action registry. */
+  keybindingsRef?: MutableRefObject<ResolvedKeymap>;
   onChange: (markdown: string) => void;
 }
 
@@ -312,6 +322,7 @@ export function MarkdownEditor({
   onResolveComment,
   onOpenComment,
   onResolutionsReported,
+  keybindingsRef,
   onChange,
 }: MarkdownEditorProps) {
   const initialSplit = useMemo(
@@ -511,7 +522,7 @@ export function MarkdownEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [addFrontmatterSeq]);
 
-  const find = useFindReplace(editorRef, readOnly);
+  const find = useFindReplace(editorRef, readOnly, keybindingsRef);
   const slash = useSlashMenuState();
   const wiki = useWikiMenu(editorRef, workspaceNotes, slash.closeSlash);
   const image = useImageOverlay(editorRef, docPath);
@@ -710,6 +721,7 @@ export function MarkdownEditor({
       plainPasteRef,
       blockSelectionRef,
       handleTableKeyDownRef: tableKeyDownRef,
+      keybindingsRef,
       commentsEnabledRef,
       commentShortcutRef,
       lastInputRef,
@@ -924,6 +936,7 @@ export function MarkdownEditor({
   useEffect(() => {
     if (!readingMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (e.isComposing || e.keyCode === 229) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (document.querySelector(".modal-backdrop")) return;
@@ -1619,6 +1632,7 @@ export function MarkdownEditor({
   useEffect(() => {
     if (!hoverComment) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.key !== "Escape" || event.isComposing) return;
       const target = event.target instanceof Element ? event.target : null;
       if (

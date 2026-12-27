@@ -1,3 +1,4 @@
+import { isKeyRecording } from "../core/keyRecording";
 import {
   useCallback,
   useEffect,
@@ -146,6 +147,7 @@ export function TrashPanel({
   useEffect(() => {
     if (!open) return;
     const onKey = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) {
         return;
       }

@@ -8,6 +8,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import { labelWithShortcut } from "../app/keybindingHints";
 import {
   ChevronDown,
   ChevronRight,
@@ -79,6 +80,8 @@ interface SidebarProps {
   width?: number;
   onOpenFile: () => void;
   onOpenFolder: () => void;
+  openFileShortcut?: string | null;
+  openFolderShortcut?: string | null;
   onCloseFolder: () => void;
   /** Re-scan the open folder so external additions/removals show up. */
   onRefreshFolder: () => void;
@@ -245,6 +248,8 @@ function SidebarComponent({
   width,
   onOpenFile,
   onOpenFolder,
+  openFileShortcut = null,
+  openFolderShortcut = null,
   onCloseFolder,
   onRefreshFolder,
   onSelectFile,
@@ -1170,7 +1175,7 @@ function SidebarComponent({
           <button
             type="button"
             className="icon-btn subtle"
-            title="打开文件 (Ctrl+O)"
+            title={labelWithShortcut("打开文件", openFileShortcut)}
             onClick={onOpenFile}
           >
             <FilePlus2 size={14} />
@@ -1178,7 +1183,7 @@ function SidebarComponent({
           <button
             type="button"
             className="icon-btn subtle"
-            title="打开文件夹 (Ctrl+Shift+O)"
+            title={labelWithShortcut("打开文件夹", openFolderShortcut)}
             onClick={onOpenFolder}
           >
             <FolderOpen size={14} />

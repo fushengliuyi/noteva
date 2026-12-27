@@ -4,6 +4,7 @@ import {
   useState,
   type MutableRefObject,
 } from "react";
+import { isKeyRecording } from "../../core/keyRecording";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import { TextSelection, type Transaction } from "@tiptap/pm/state";
 import type { EditorView } from "@tiptap/pm/view";
@@ -1534,6 +1535,7 @@ export function useTableControls({
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (!dragRef.current) return;
       if (event.key !== "Escape") return;
       event.preventDefault();

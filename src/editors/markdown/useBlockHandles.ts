@@ -1,3 +1,4 @@
+import { isKeyRecording } from "../../core/keyRecording";
 import {
   useEffect,
   useRef,
@@ -607,6 +608,7 @@ export function useBlockHandles({
       setBlockMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (e.key !== "Escape") return;
       const hadSelection = blockSelection.selectionRef.current !== null;
       setBlockMenu(null);

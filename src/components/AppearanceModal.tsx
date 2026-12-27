@@ -4,6 +4,7 @@
  * issue / ignored-file disclosure panels. All selections persist immediately.
  */
 
+import { isKeyRecording } from "../core/keyRecording";
 import {
   useCallback,
   useEffect,
@@ -215,6 +216,7 @@ export function AppearanceModal(props: AppearanceModalProps) {
   // Tab focus loop inside the card. IME composition is ignored.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (editorOpenRef.current) return;
       if (document.querySelector(".confirm-dialog")) return;

@@ -7,6 +7,7 @@ import {
   type MutableRefObject,
   type SetStateAction,
 } from "react";
+import { isKeyRecording } from "../../core/keyRecording";
 import {
   loadRecentSlash,
   loadSlashPinyin,
@@ -226,6 +227,7 @@ export function useSlashCommands(
   useEffect(() => {
     if (!slashState.open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (e.key === "Escape") {
         e.preventDefault();
         setSlashState((prev) => ({ ...prev, open: false }));

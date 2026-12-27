@@ -288,11 +288,6 @@ export const CalloutBlockquote = TiptapNode.create({
           }),
     };
   },
-  addKeyboardShortcuts() {
-    return {
-      "Mod-Shift-b": () => this.editor.commands.toggleBlockquote(),
-    };
-  },
   addNodeView() {
     return (props: NodeViewRendererProps) => createCalloutNodeView(props);
   },

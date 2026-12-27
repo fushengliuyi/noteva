@@ -5,6 +5,14 @@ import {
   type PaneLayout,
 } from "../core/paneLayout";
 import { EDITOR_ZOOM_STEP } from "../app/appSupport";
+import {
+  chordFromEvent,
+  chordHasModifier,
+  getAction,
+  lookupAction,
+  type ResolvedKeymap,
+} from "../core/keybindings";
+import { isKeyRecording } from "../core/keyRecording";
 import type { AuthorizedPath } from "../types/workspace";
 import type { DocumentSession } from "../types/document";
 import type { ToastType } from "../core/toastStore";
@@ -24,7 +32,18 @@ function overlayOpen(): boolean {
   return hasBlockingOverlay(document);
 }
 
+function isFormFieldTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName.toLowerCase();
+  return tag === "input" || tag === "textarea" || tag === "select";
+}
+
+function isAltOnly(e: KeyboardEvent | { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }): boolean {
+  return Boolean(e.altKey) && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+}
+
 interface GlobalShortcutDeps {
+  keymap: ResolvedKeymap;
   setParagraphFocus: React.Dispatch<React.SetStateAction<boolean>>;
   focusMode: boolean;
   setFocusMode: React.Dispatch<React.SetStateAction<boolean>>;
@@ -60,6 +79,7 @@ interface GlobalShortcutDeps {
 
 export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
   const {
+    keymap,
     setParagraphFocus,
     focusMode,
     setFocusMode,
@@ -88,31 +108,117 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
     readingMode,
     setReadingMode,
   } = deps;
-  // Global keyboard shortcuts.
+
+  // Global keyboard shortcuts (bubble phase): global actions and fixed keys.
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      // F8 toggles paragraph focus (写作模式), except while a form field such
-      // as the find/replace input owns the keystroke.
-      if (e.key === "F8") {
-        const target = e.target instanceof HTMLElement ? e.target : null;
-        const tag = target?.tagName.toLowerCase() ?? "";
-        if (tag === "input" || tag === "textarea" || tag === "select") return;
-        e.preventDefault();
-        setParagraphFocus((v) => !v);
-        return;
-      }
-      // Esc leaves immersive focus / reading mode only when no overlay is
-      // consuming it; an open menu finds its own Escape handler first.
-      if (e.key === "Escape" && (focusMode || readingMode)) {
-        if (!overlayOpen()) {
-          e.preventDefault();
-          if (focusMode) setFocusMode(false);
-          if (readingMode) setReadingMode(false);
+    const runGlobalBubbleAction = (actionId: string, e: KeyboardEvent) => {
+      switch (actionId) {
+        case "file.new":
+          handleNewUntitled();
+          break;
+        case "file.open":
+          void handleOpenFileDialog();
+          break;
+        case "file.openFolder":
+          void handleOpenFolderDialog();
+          break;
+        case "file.save": {
+          const current = activeSessionRef.current;
+          if (!current) break;
+          if (!current.path) {
+            void saveAsSession(current);
+          } else {
+            void flushActiveSave().then((result) => {
+              if (result.status === "saved") {
+                showToast("已保存");
+                return;
+              }
+              if (result.status === "skipped") {
+                if (result.reason === "clean") {
+                  showToast("没有需要保存的更改");
+                }
+                return;
+              }
+              if (result.status === "conflict") {
+                showToast(
+                  "保存失败：文件已在外部修改，未覆盖磁盘",
+                  undefined,
+                  { type: "error" },
+                );
+                return;
+              }
+              showToast(`保存失败：${result.message}`, undefined, {
+                type: "error",
+              });
+            });
+          }
+          break;
         }
-        return;
+        case "file.saveAs": {
+          const current = activeSessionRef.current;
+          if (current) void saveAsSession(current);
+          break;
+        }
+        case "tabs.close":
+          handleCloseTabRef.current(activeKeyRef.current);
+          break;
+        case "tabs.cycle":
+          cycleTab(e.shiftKey ? -1 : 1);
+          break;
+        case "tabs.reopen":
+          reopenClosedTab();
+          break;
+        case "view.commandPalette":
+          setCommandPaletteOpen(true);
+          break;
+        case "view.quickOpen":
+          setSearchModal("files");
+          break;
+        case "view.fullTextSearch":
+          if (folderRef.current) setSearchModal("content");
+          break;
+        case "view.toggleSource":
+          if (activeSessionRef.current?.editorKind === "md") {
+            setMarkdownSourceMode((v) => !v);
+          }
+          break;
+        case "view.toggleFocus":
+          setFocusMode((v) => !v);
+          break;
+        case "view.toggleReading":
+          if (activeSessionRef.current?.editorKind === "md") {
+            setReadingMode((prev) => {
+              const next = !prev;
+              if (next) setMarkdownSourceMode(false);
+              return next;
+            });
+          }
+          break;
+        case "view.paragraphFocus":
+          setParagraphFocus((v) => !v);
+          break;
+        case "view.zoomIn":
+          adjustEditorZoom(EDITOR_ZOOM_STEP);
+          break;
+        case "view.zoomOut":
+          adjustEditorZoom(-EDITOR_ZOOM_STEP);
+          break;
+        case "view.resetZoom":
+          resetEditorZoom();
+          break;
+        default:
+          break;
       }
-      // Alt+1…Alt+9 jumps straight to the n-th tab of the active pane.
-      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.defaultPrevented) return;
+
+      // Fixed key: Alt+1…9 jumps straight to the n-th tab of the active pane.
+      // Other Alt-only chords are swallowed unless the effective table maps one.
+      if (isAltOnly(e)) {
         const digit = Number(e.key);
         if (Number.isInteger(digit) && digit >= 1 && digit <= 9) {
           const layout = paneLayoutRef.current;
@@ -122,155 +228,97 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
             e.preventDefault();
             handleSelectPaneTab(layout.activePane, target.key);
           }
+          return;
         }
-        return;
+        const altHit = lookupAction(keymap, e, "global", { stage: "bubble" });
+        if (!altHit || !("actionId" in altHit)) return;
       }
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod) return;
-      const key = e.key.toLowerCase();
-      // Ctrl+=/- scale the reading text only; Ctrl+0 stays "plain paragraph",
-      // so the zoom reset lives on Ctrl+Alt+0 (also in the status menu).
-      if (key === "=" || key === "+") {
-        e.preventDefault();
-        adjustEditorZoom(EDITOR_ZOOM_STEP);
-        return;
-      }
-      if (key === "-" || key === "_") {
-        e.preventDefault();
-        adjustEditorZoom(-EDITOR_ZOOM_STEP);
-        return;
-      }
-      if (e.altKey && key === "0") {
-        e.preventDefault();
-        resetEditorZoom();
-        return;
-      }
-      if (key === "s" && e.shiftKey) {
-        e.preventDefault();
-        const current = activeSessionRef.current;
-        if (current) void saveAsSession(current);
-      } else if (key === "s") {
-        e.preventDefault();
-        const current = activeSessionRef.current;
-        if (!current) return;
-        if (!current.path) {
-          void saveAsSession(current);
-        } else {
-          void flushActiveSave().then((result) => {
-            if (result.status === "saved") {
-              showToast("已保存");
-              return;
-            }
-            if (result.status === "skipped") {
-              if (result.reason === "clean") {
-                showToast("没有需要保存的更改");
-              }
-              return;
-            }
-            if (result.status === "conflict") {
-              showToast(
-                "保存失败：文件已在外部修改，未覆盖磁盘",
-                undefined,
-                { type: "error" },
-              );
-              return;
-            }
-            showToast(`保存失败：${result.message}`, undefined, {
-              type: "error",
-            });
-          });
-        }
-      } else if (key === "o" && e.shiftKey) {
-        e.preventDefault();
-        void handleOpenFolderDialog();
-      } else if (key === "o") {
-        e.preventDefault();
-        void handleOpenFileDialog();
-      } else if (key === "n") {
-        e.preventDefault();
-        handleNewUntitled();
-      } else if (key === "p" && e.shiftKey) {
-        e.preventDefault();
-        setCommandPaletteOpen(true);
-      } else if (key === "p") {
-        e.preventDefault();
-        // Single-file mode can still switch between open tabs and recents.
-        setSearchModal("files");
-      } else if (key === "f" && e.shiftKey) {
-        e.preventDefault();
-        if (folderRef.current) setSearchModal("content");
-      } else if (key === "r" && e.shiftKey) {
-        e.preventDefault();
-        if (activeSessionRef.current?.editorKind === "md") {
-          setReadingMode((prev) => {
-            const next = !prev;
-            if (next) setMarkdownSourceMode(false);
-            return next;
-          });
-        }
-      } else if (key === "w" && !e.shiftKey) {
-        e.preventDefault();
-        handleCloseTabRef.current(activeKeyRef.current);
-      } else if (key === "tab") {
-        e.preventDefault();
-        cycleTab(e.shiftKey ? -1 : 1);
-      } else if (key === "t" && e.shiftKey) {
-        e.preventDefault();
-        reopenClosedTab();
-      } else if (key === "/") {
-        if (activeSessionRef.current?.editorKind === "md") {
+
+      // Fixed key: Esc leaves immersive focus / reading mode only when no
+      // overlay is consuming it; an open menu finds its own Escape handler first.
+      if (e.key === "Escape" && (focusMode || readingMode)) {
+        if (!overlayOpen()) {
           e.preventDefault();
-          setMarkdownSourceMode((v) => !v);
+          if (focusMode) setFocusMode(false);
+          if (readingMode) setReadingMode(false);
         }
-      } else if (key === "\\") {
-        e.preventDefault();
-        setFocusMode((v) => !v);
+        return;
       }
+
+      const hit = lookupAction(keymap, e, "global", { stage: "bubble" });
+      if (!hit || !("actionId" in hit)) return;
+      const chord = chordFromEvent(e);
+      if (!chord) return;
+      if (!chordHasModifier(chord) && isFormFieldTarget(e.target)) return;
+      e.preventDefault();
+      const def = getAction(hit.actionId);
+      if (!def) return;
+      if (e.repeat && !def.allowRepeat) return;
+      runGlobalBubbleAction(hit.actionId, e);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    activeKeyRef,
+    activeSessionRef,
     adjustEditorZoom,
     cycleTab,
     flushActiveSave,
     focusMode,
+    folderRef,
+    handleCloseTabRef,
     handleNewUntitled,
+    handleNavigateForward,
+    handleNavigateBack,
     handleOpenFileDialog,
     handleOpenFolderDialog,
     handleSelectPaneTab,
+    keymap,
+    paneLayoutRef,
     readingMode,
     reopenClosedTab,
     resetEditorZoom,
     saveAsSession,
+    setCommandPaletteOpen,
+    setFocusMode,
+    setMarkdownSourceMode,
+    setParagraphFocus,
+    setReadingMode,
+    setSearchModal,
     showToast,
+    tabsRef,
   ]);
 
-  // Back/forward navigation shortcuts. Registered on the capture phase so the
-  // host WebView's own history navigation is cancelled before it runs:
-  // Alt+←/→ everywhere, Ctrl+[ / Ctrl+] as the Windows fallback, and ⌘[ / ⌘]
-  // for macOS. Ignored while an overlay owns input or an IME composition runs.
+  // Capture-phase shortcuts: ghost blocking, back/forward navigation, and the
+  // host WebView's own history navigation cancelled before it runs.
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+    const onKeyDownCapture = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (e.isComposing || e.keyCode === 229) return;
       if (overlayOpen()) return;
-      let direction: -1 | 1 | null = null;
-      const altOnly = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
-      if (altOnly) {
-        if (e.key === "ArrowLeft") direction = -1;
-        else if (e.key === "ArrowRight") direction = 1;
-      } else if (!e.altKey && !e.shiftKey && e.ctrlKey !== e.metaKey) {
-        if (e.key === "[") direction = -1;
-        else if (e.key === "]") direction = 1;
+      const chord = chordFromEvent(e);
+      if (!chord) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+
+      if (keymap.ghostBlocked.has(chord)) {
+        if (target?.closest(".cm-editor")) return;
+        if (isAltOnly(e) && isEditableTableCellTarget(target)) return;
+        e.preventDefault();
+        return;
       }
-      if (direction === null) return;
-      if (altOnly && isEditableTableCellTarget(e.target)) return;
+
+      const hit = lookupAction(keymap, e, "global", { stage: "capture" });
+      if (!hit || !("actionId" in hit)) return;
+      if (hit.actionId !== "nav.back" && hit.actionId !== "nav.forward") return;
+      if (isAltOnly(e) && isEditableTableCellTarget(e.target)) return;
+      if (target?.closest(".ProseMirror") && keymap.markdownIndex.has(chord)) return;
       e.preventDefault();
-      if (direction < 0) handleNavigateBack();
+      if (hit.actionId === "nav.back") handleNavigateBack();
       else handleNavigateForward();
     };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [handleNavigateBack, handleNavigateForward]);
+    window.addEventListener("keydown", onKeyDownCapture, true);
+    return () => window.removeEventListener("keydown", onKeyDownCapture, true);
+  }, [handleNavigateBack, handleNavigateForward, keymap]);
 
   // Mouse side buttons: X1 (button 3) = back, X2 (button 4) = forward. Both
   // mousedown and mouseup cancel the host's default navigation; only mouseup
@@ -286,7 +334,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
       if (!isSideButton(e.button)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (overlayOpen()) return;
+      if (isKeyRecording() || overlayOpen()) return;
       if (e.button === 3) handleNavigateBack();
       else handleNavigateForward();
     };

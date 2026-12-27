@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, type MutableRefObject } from "react";
 import { AlertTriangle, RotateCcw } from "lucide-react";
 import { EditorErrorBoundary } from "../components/EditorErrorBoundary";
 import { languageFor } from "../core/fileKind";
@@ -11,6 +11,7 @@ import type {
   CommentAnchor,
 } from "../core/commentAnchor";
 import type { CommentRecord } from "../ipc/commands";
+import type { ResolvedKeymap } from "../core/keybindings";
 import type { EditorCommentCreatePayload } from "./MarkdownEditor";
 import { HtmlPreview } from "./HtmlPreview";
 
@@ -124,6 +125,8 @@ interface EditorHostProps {
   ) => Promise<boolean> | boolean;
   onOpenComment?: (id: string) => void;
   onResolutionsReported?: (resolutions: Map<string, AnchorResolution>) => void;
+  /** Shared resolved keymap for markdown actions. */
+  keybindingsRef?: MutableRefObject<ResolvedKeymap>;
 }
 
 /**
@@ -193,6 +196,7 @@ export function EditorHost({
   onResolveComment,
   onOpenComment,
   onResolutionsReported,
+  keybindingsRef,
 }: EditorHostProps) {
   const docKey = editorDocKey(session, markdownSourceMode, paneId);
   const readOnly = session.isLargeFile;
@@ -306,6 +310,7 @@ export function EditorHost({
                 onResolveComment={onResolveComment}
                 onOpenComment={onOpenComment}
                 onResolutionsReported={onResolutionsReported}
+                keybindingsRef={keybindingsRef}
                 onChange={onContentChange}
               />
             ) : (

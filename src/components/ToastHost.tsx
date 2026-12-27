@@ -1,3 +1,4 @@
+import { isKeyRecording } from "../core/keyRecording";
 import { useEffect, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -39,6 +40,7 @@ export function ToastHost() {
   useEffect(() => {
     if (toasts.length === 0) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (e.key !== "Escape") return;
       // A modal open above the toasts owns Escape.
       if (document.querySelector(".modal-backdrop")) return;

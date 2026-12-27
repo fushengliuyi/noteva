@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { isKeyRecording } from "../core/keyRecording";
 import { createPortal } from "react-dom";
 import {
   ChevronsRight,
@@ -37,6 +38,7 @@ interface TabBarProps {
   onCloseRight?: (key: string) => void;
   onRevealTab?: (key: string) => void;
   onCopyTabPath?: (key: string) => void;
+  closeTabHint?: string | null;
   onReorder?: (
     sourceKey: string,
     targetKey: string,
@@ -85,6 +87,7 @@ function TabBarComponent({
   onRevealTab,
   onCopyTabPath,
   onReorder,
+  closeTabHint = null,
 }: TabBarProps) {
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{
@@ -150,6 +153,7 @@ function TabBarComponent({
       setMenu(null);
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
@@ -255,7 +259,7 @@ function TabBarComponent({
         )}
         {item("关闭", <X size={14} />, onCloseTab, {
           disabled: tab.pinned,
-          hint: "Ctrl+W",
+          hint: closeTabHint ?? undefined,
           title: tab.pinned ? "固定标签页需先取消固定才能关闭" : undefined,
           danger: true,
         })}

@@ -6,6 +6,7 @@ import {
   type MutableRefObject,
   type SetStateAction,
 } from "react";
+import { isKeyRecording } from "../../core/keyRecording";
 import type { JSONContent } from "@tiptap/react";
 import { DOMParser as PMDOMParser } from "@tiptap/pm/model";
 import { TextSelection } from "@tiptap/pm/state";
@@ -1176,6 +1177,7 @@ export function useBlockSelection({
   useEffect(() => {
     if (!isReadOnly && !readingMode) return;
     const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (event.defaultPrevented) return;
       const target = event.target;

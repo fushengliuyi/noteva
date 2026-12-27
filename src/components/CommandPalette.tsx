@@ -1,3 +1,4 @@
+import { isKeyRecording } from "../core/keyRecording";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Command, Search } from "lucide-react";
 import {
@@ -88,6 +89,7 @@ export function CommandPalette({ open, commands, onClose }: CommandPaletteProps)
       command.run();
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       // Never let an IME composition commit run a command.
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {

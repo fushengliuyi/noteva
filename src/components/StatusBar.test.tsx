@@ -36,6 +36,9 @@ interface StatusBarOverrides {
   appearancePresetLabel?: string;
   appearanceResolved?: "light" | "dark";
   appearanceColorMode?: "light" | "dark" | "system";
+  readingShortcut?: string | null;
+  paragraphFocusShortcut?: string | null;
+  focusShortcut?: string | null;
 }
 
 function renderStatusBar(
@@ -80,6 +83,9 @@ function renderStatusBar(
         onToggleMarkdownSourceMode: noop,
         onToggleHtmlPreview: noop,
         onToggleReadingMode: noop,
+        readingShortcut: overrides.readingShortcut ?? null,
+        paragraphFocusShortcut: overrides.paragraphFocusShortcut ?? null,
+        focusShortcut: overrides.focusShortcut ?? null,
         onSaveAs: noop,
         onCycleEncoding: noop,
         onToggleEol: noop,
@@ -417,5 +423,41 @@ describe("StatusBar appearance entry", () => {
     clickScheme(menu!, "跟随系统");
     expect(onSetColorScheme).toHaveBeenCalledWith("system");
     expect(onOpenAppearance).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("StatusBar shortcut hints", () => {
+  it("renders reading, paragraph focus and focus mode shortcuts from props", () => {
+    renderStatusBar(undefined, {
+      readingShortcut: "Ctrl+Alt+R",
+      paragraphFocusShortcut: "F9",
+      focusShortcut: null,
+    });
+    const menu = openOverflowMenu();
+    const findButton = (label: string) =>
+      Array.from(menu!.querySelectorAll<HTMLButtonElement>("button")).find(
+        (button) => button.textContent?.trim().startsWith(label),
+      );
+    expect(
+      findButton("阅读模式")?.querySelector(".status-menu-value")?.textContent,
+    ).toBe("Ctrl+Alt+R");
+    expect(
+      findButton("段落专注")?.querySelector(".status-menu-value")?.textContent,
+    ).toBe("F9");
+    expect(
+      findButton("专注模式")?.querySelector(".status-menu-value"),
+    ).toBeNull();
+  });
+
+  it("omits all three values when shortcuts are null or absent", () => {
+    renderStatusBar();
+    const menu = openOverflowMenu();
+    for (const label of ["阅读模式", "段落专注", "专注模式"]) {
+      const button = Array.from(
+        menu!.querySelectorAll<HTMLButtonElement>("button"),
+      ).find((candidate) => candidate.textContent?.trim().startsWith(label));
+      expect(button).toBeTruthy();
+      expect(button!.querySelector(".status-menu-value")).toBeNull();
+    }
   });
 });

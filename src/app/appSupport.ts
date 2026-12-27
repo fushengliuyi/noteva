@@ -9,6 +9,7 @@ export const AUTO_SAVE_DEBOUNCE_MS = 1500;
 export const SESSION_SAVE_DEBOUNCE_MS = 800;
 export const CLOSED_TAB_STACK_LIMIT = 20;
 export const APPEARANCE_MIRROR_KEY = "noteva-appearance";
+export const KEYBINDINGS_MIRROR_KEY = "noteva-keybindings";
 export const CUSTOM_THEME_CACHE_KEY = "noteva-custom-theme-cache";
 export const LEGACY_THEME_KEY = "noteva-theme";
 

@@ -6,6 +6,7 @@ import {
   type MutableRefObject,
   type SetStateAction,
 } from "react";
+import { isKeyRecording } from "../../core/keyRecording";
 import { NodeSelection } from "@tiptap/pm/state";
 import { pushToast } from "../../core/toastStore";
 import { copyDocumentImageToClipboard } from "../../core/imageClipboard";
@@ -92,6 +93,7 @@ export function useImageOverlay(
     };
     el?.addEventListener("wheel", onWheel, { passive: false });
     const onKey = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

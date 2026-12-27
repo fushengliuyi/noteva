@@ -11,7 +11,13 @@ import Highlight from "@tiptap/extension-highlight";
 import Table from "@tiptap/extension-table";
 import TableRow from "@tiptap/extension-table-row";
 import { shouldExitTrailingCodeBlock } from "../../core/editorKeys";
-import { formatShortcutAction } from "../../core/formatPainter";
+import {
+  DEFAULT_KEYMAP,
+  chordFromEvent,
+  getAction,
+  type ResolvedKeymap,
+} from "../../core/keybindings";
+import { isKeyRecording } from "../../core/keyRecording";
 import { isRelativeMarkdownLink } from "../../core/paths";
 import { isSameDocumentAnchorLink } from "../../core/headingAnchor";
 import { looksLikeMarkdown } from "../../core/markdownPaste";
@@ -113,6 +119,8 @@ export interface EditorConfigContext {
   docPath?: string | null;
   readOnly: boolean;
   readingModeRef: MutableRefObject<boolean>;
+  /** Custom markdown keymap snapshot; omitted in unit contexts -> defaults. */
+  keybindingsRef?: MutableRefObject<ResolvedKeymap>;
   /** True in immersive focus or reading mode: Esc exits the mode first. */
   suppressFoldEscapeRef: MutableRefObject<boolean>;
   editorRef: MutableRefObject<EditorInstance | null>;
@@ -195,6 +203,7 @@ export function buildEditorConfig(
     docPath,
     readOnly,
     readingModeRef,
+    keybindingsRef,
     suppressFoldEscapeRef,
     editorRef,
     docPathRef,
@@ -435,6 +444,169 @@ export function buildEditorConfig(
       return true;
     } catch {
       return false;
+    }
+  };
+
+  const getKeymap = (): ResolvedKeymap =>
+    keybindingsRef?.current ?? DEFAULT_KEYMAP;
+
+  const runMarkdownAction = (
+    actionId: string,
+    view: EditorView,
+    event: KeyboardEvent,
+  ): boolean => {
+    const def = getAction(actionId);
+    if (!def) return false;
+    const blocked = readOnly || readingModeRef.current;
+    const accept = (): true => {
+      event.preventDefault();
+      event.stopPropagation();
+      return true;
+    };
+    const { state } = view;
+    // Resolve the caret lazily: lightweight test views only provide selection
+    // offsets and must not power actions whose guards never run.
+    const getFrom = () => {
+      const sel = view.state.selection as unknown as {
+        from: number;
+        $from?: ReturnType<EditorView["state"]["doc"]["resolve"]>;
+      };
+      return sel.$from ?? view.state.doc.resolve(sel.from);
+    };
+    const getContext = () => {
+      const $from = getFrom();
+      const inCodeBlock = $from.parent.type.name === "codeBlock";
+      const parentAbove =
+        $from.depth >= 1 ? $from.node($from.depth - 1).type.name : "";
+      const inTable =
+        $from.parent.type.name === "paragraph" &&
+        (parentAbove === "tableCell" || parentAbove === "tableHeader");
+      return { $from, inCodeBlock, inTable };
+    };
+
+    switch (actionId) {
+      case "md.heading1":
+      case "md.heading2":
+      case "md.heading3":
+      case "md.heading4":
+      case "md.heading5":
+      case "md.heading6":
+      case "md.paragraph": {
+        if (blocked) return false;
+        const { inCodeBlock, inTable } = getContext();
+        if (inCodeBlock || inTable) return false;
+        if (actionId === "md.paragraph") {
+          editorRef.current?.chain().focus().setParagraph().run();
+        } else {
+          const level = Number(actionId.charAt(actionId.length - 1)) as
+            | 1
+            | 2
+            | 3
+            | 4
+            | 5
+            | 6;
+          editorRef.current
+            ?.chain()
+            .focus()
+            .toggleHeading({ level })
+            .run();
+        }
+        return accept();
+      }
+      case "md.link":
+        if (blocked || getContext().inCodeBlock) return false;
+        bubble.openLinkPopover();
+        return accept();
+      case "md.codeBlock":
+        if (blocked) return false;
+        editorRef.current?.chain().focus().toggleCodeBlock().run();
+        return accept();
+      case "md.blockquote":
+        if (blocked || getContext().inCodeBlock) return false;
+        editorRef.current?.chain().focus().toggleBlockquote().run();
+        return accept();
+      case "md.strike":
+        if (blocked) return false;
+        editorRef.current?.chain().focus().toggleStrike().run();
+        return accept();
+      case "md.highlight":
+        if (blocked) return false;
+        editorRef.current?.chain().focus().toggleHighlight().run();
+        return accept();
+      case "md.copyFormat":
+        if (blocked) return false;
+        bubble.copyFormatFromSelection();
+        return accept();
+      case "md.pasteFormat":
+        if (blocked) return false;
+        bubble.applyCopiedFormat();
+        return accept();
+      case "md.comment": {
+        if (blocked) return false;
+        if (event.getModifierState?.("AltGraph")) return false;
+        if (!commentsEnabledRef.current) return false;
+        const commentAction = commentShortcutRef.current;
+        if (!commentAction) return false;
+        const eventTarget = event.target instanceof Element ? event.target : null;
+        if (eventTarget?.closest(COMMENT_SHORTCUT_BLOCKING_SELECTOR)) return false;
+        if (isNonEditorFormTarget(eventTarget, view.dom)) return false;
+        const accepted = accept();
+        const sel = state.selection;
+        if (!sel.empty) {
+          commentAction({
+            kind: "selection",
+            from: sel.from,
+            to: sel.to,
+          });
+        } else {
+          const block = topLevelBlockAtPos(state.doc, sel.from);
+          if (block) {
+            commentAction({ kind: "block", blockOrdinal: block.ordinal });
+          }
+        }
+        return accepted;
+      }
+      case "md.softBreak": {
+        if (blocked) return false;
+        const { $from, inCodeBlock } = getContext();
+        let tableDepth = -1;
+        let quoteDepth = -1;
+        for (let d = $from.depth; d >= 0; d--) {
+          const name = $from.node(d).type.name;
+          if (name === "table" && tableDepth < 0) tableDepth = d;
+          if (name === "blockquote" && quoteDepth < 0) quoteDepth = d;
+        }
+        const inSpecialBlock =
+          inCodeBlock || tableDepth >= 0 || quoteDepth >= 0;
+        if (state.selection.empty && inSpecialBlock) {
+          const depth = inCodeBlock
+            ? $from.depth
+            : tableDepth >= 0
+              ? tableDepth
+              : quoteDepth;
+          if (insertParagraphAfterBlock(view, depth)) return accept();
+          return false;
+        }
+        // Non-collapsed selections outside the escape blocks keep TipTap's
+        // default handling; inside them the registry still applies a hard
+        // break, matching the original extension shortcut.
+        if (!state.selection.empty && !inSpecialBlock) return false;
+        const accepted = accept();
+        editorRef.current?.commands.setHardBreak();
+        return accepted;
+      }
+      case "md.moveBlockUp":
+      case "md.moveBlockDown": {
+        if (blocked) return false;
+        const moved = moveBlockSelection(
+          view,
+          actionId === "md.moveBlockUp" ? -1 : 1,
+        );
+        if (!moved) return false;
+        return accept();
+      }
+      default:
+        return false;
     }
   };
 
@@ -706,49 +878,19 @@ export function buildEditorConfig(
       handleKeyDown: (view, event) => {
         // Let the IME own Enter/arrow keys while composing; never intercept them.
         if (event.isComposing || event.keyCode === 229) return false;
+        // Pause editor shortcuts while the shortcuts panel records a chord.
+        if (isKeyRecording()) return false;
 
         const blockSelection = blockSelectionRef.current;
         if (blockSelection?.handleKeyDown(view, event)) return true;
         const tableKeyDown = handleTableKeyDownRef.current;
         if (tableKeyDown?.(view, event)) return true;
 
-        // Ctrl+Alt+M is the single comment shortcut (will move to the #61
-        // shortcut registry when that lands). It must work while a text
-        // selection shows `.floating-toolbar`, so it uses its own blocking
-        // selector instead of the global overlay helper.
-        if (
-          (event.ctrlKey || event.metaKey) &&
-          event.altKey &&
-          !event.shiftKey &&
-          (event.key ?? "").toLowerCase() === "m"
-        ) {
-          if (event.isComposing || event.keyCode === 229) return false;
-          if (event.getModifierState?.("AltGraph")) return false;
-          if (readOnly || readingModeRef.current) return false;
-          if (!commentsEnabledRef.current) return false;
-          const commentAction = commentShortcutRef.current;
-          if (!commentAction) return false;
-          const eventTarget =
-            event.target instanceof Element ? event.target : null;
-          if (eventTarget?.closest(COMMENT_SHORTCUT_BLOCKING_SELECTOR)) {
-            return false;
-          }
-          if (isNonEditorFormTarget(eventTarget, view.dom)) return false;
-          event.preventDefault();
-          const selection = view.state.selection;
-          if (!selection.empty) {
-            commentAction({
-              kind: "selection",
-              from: selection.from,
-              to: selection.to,
-            });
-          } else {
-            const block = topLevelBlockAtPos(view.state.doc, selection.from);
-            if (block) {
-              commentAction({ kind: "block", blockOrdinal: block.ordinal });
-            }
-          }
-          return true;
+        // Single markdown match point: resolve the effective keymap entry.
+        const chord = chordFromEvent(event);
+        if (chord) {
+          const actionId = getKeymap().markdownIndex.get(chord);
+          if (actionId) return runMarkdownAction(actionId, view, event);
         }
 
         // A real keystroke re-enables typewriter centring after a wheel scroll.
@@ -758,22 +900,6 @@ export function buildEditorConfig(
         // Any real keystroke means the pointer is no longer choosing a block.
         setBlockHandle(null);
 
-        // Format painter keyboard path: Ctrl+Alt+Shift+C/V (Windows/Linux) or
-        // ⌃⌘⇧C/V (macOS). Handled before the plain-paste flag and before the
-        // `!event.altKey` writing shortcuts so it is never mistaken for
-        // Ctrl/Cmd+Shift+V plain-text paste.
-        const formatAction = formatShortcutAction(event);
-        if (formatAction) {
-          if (readOnly || readingModeRef.current) return false;
-          event.preventDefault();
-          if (formatAction === "copy") {
-            bubble.copyFormatFromSelection();
-          } else {
-            bubble.applyCopiedFormat();
-          }
-          return true;
-        }
-
         // Ctrl/Cmd+Shift+V is the explicit plain-text paste escape hatch: flag
         // it so the paste handler inserts the clipboard verbatim even when it
         // looks like Markdown. Any other shortcut path clears the flag first.
@@ -782,7 +908,7 @@ export function buildEditorConfig(
             event.shiftKey &&
             !event.altKey &&
             !(event.ctrlKey && event.metaKey) &&
-            event.key.toLowerCase() === "v"
+            (event.key ?? "").toLowerCase() === "v"
           ) {
             plainPasteRef.current = true;
             // A paste event should follow immediately; don't let a cancelled
@@ -791,96 +917,6 @@ export function buildEditorConfig(
               plainPasteRef.current = false;
             }, 1000);
           }
-        }
-
-        // Document find/replace. Handled before the empty-selection guard so
-        // Ctrl+F also works with text selected.
-        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
-          const key = event.key.toLowerCase();
-          if (key === "f") {
-            event.preventDefault();
-            find.openFind(false);
-            return true;
-          }
-          if (key === "h") {
-            event.preventDefault();
-            find.openFind(true);
-            return true;
-          }
-        }
-
-        const isMod = event.ctrlKey || event.metaKey;
-        const { state } = view;
-        const { $from } = state.selection;
-        const inCodeBlock = $from.parent.type.name === "codeBlock";
-        const parentAbove =
-          $from.depth >= 1 ? $from.node($from.depth - 1).type.name : "";
-        const inTable =
-          $from.parent.type.name === "paragraph" &&
-          (parentAbove === "tableCell" || parentAbove === "tableHeader");
-
-        // Typora/Feishu writing shortcuts. Handled before the empty-selection
-        // guard so they also apply to a selected phrase; IME composition was
-        // filtered at the top. Code blocks ignore marks and headings (nothing
-        // there can carry them), and headings are skipped inside table cells.
-        if (isMod && !event.altKey) {
-          const key = event.key.toLowerCase();
-          if (event.shiftKey) {
-            if (key === "k") {
-              event.preventDefault();
-              editorRef.current?.chain().focus().toggleCodeBlock().run();
-              return true;
-            }
-            if (inCodeBlock) return false;
-            if (key === "q") {
-              event.preventDefault();
-              editorRef.current?.chain().focus().toggleBlockquote().run();
-              return true;
-            }
-            if (key === "x") {
-              event.preventDefault();
-              editorRef.current?.chain().focus().toggleStrike().run();
-              return true;
-            }
-            if (key === "h") {
-              event.preventDefault();
-              editorRef.current?.chain().focus().toggleHighlight().run();
-              return true;
-            }
-          } else if (/^[0-6]$/.test(event.key) && !inCodeBlock && !inTable) {
-            event.preventDefault();
-            const level = Number(event.key);
-            if (level === 0) {
-              editorRef.current?.chain().focus().setParagraph().run();
-            } else {
-              editorRef.current
-                ?.chain()
-                .focus()
-                .toggleHeading({ level: level as 1 | 2 | 3 | 4 | 5 | 6 })
-                .run();
-            }
-            return true;
-          } else if (key === "k" && !inCodeBlock) {
-            event.preventDefault();
-            bubble.openLinkPopover();
-            return true;
-          }
-        }
-
-        // Alt+↑/↓ swaps the current list item or top-level block with its
-        // neighbour; the caret keeps its offset and one undo reverts the move.
-        if (
-          event.altKey &&
-          !isMod &&
-          !event.shiftKey &&
-          (event.key === "ArrowUp" || event.key === "ArrowDown") &&
-          !readOnly
-        ) {
-          if (moveBlockSelection(view, event.key === "ArrowUp" ? -1 : 1)) {
-            event.preventDefault();
-            return true;
-          }
-          return false;
         }
 
         // Tab indents code (two spaces); outside code it keeps its default
@@ -898,37 +934,11 @@ export function buildEditorConfig(
           return false;
         }
 
-        const { empty } = state.selection;
+        const { state } = view;
+        const { $from, empty } = state.selection;
         if (!empty) return false;
 
-        // Locate the nearest enclosing table so we can insert after the whole table,
-        // not after the paragraph inside the cell.
-        let tableDepth = -1;
-        let quoteDepth = -1;
-        for (let d = $from.depth; d >= 0; d--) {
-          const name = $from.node(d).type.name;
-          if (name === "table" && tableDepth < 0) tableDepth = d;
-          if (name === "blockquote" && quoteDepth < 0) quoteDepth = d;
-        }
-
-        // Ctrl/Cmd+Enter inside a code block, table or callout always escapes to a paragraph below.
-        if (
-          isMod &&
-          event.key === "Enter" &&
-          (inCodeBlock || tableDepth >= 0 || quoteDepth >= 0)
-        ) {
-          const depth = inCodeBlock
-            ? $from.depth
-            : tableDepth >= 0
-              ? tableDepth
-              : quoteDepth;
-          if (insertParagraphAfterBlock(view, depth)) {
-            event.preventDefault();
-            return true;
-          }
-          return false;
-        }
-
+        const isMod = event.ctrlKey || event.metaKey;
         if (event.key !== "Enter" || event.shiftKey || isMod) return false;
 
         // Plain Enter inside a code block always inserts a newline so trailing
@@ -936,7 +946,7 @@ export function buildEditorConfig(
         // code block, when the caret sits on a trailing empty line (content
         // ends with "\n" and the caret is at the very end), pressing Enter
         // again exits: drop that empty line and insert a paragraph below.
-        // Ctrl/Cmd+Enter (handled above) always escapes immediately.
+        const inCodeBlock = $from.parent.type.name === "codeBlock";
         if (inCodeBlock) {
           const exit = shouldExitTrailingCodeBlock({
             depth: $from.depth,

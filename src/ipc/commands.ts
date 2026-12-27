@@ -32,6 +32,7 @@ import type {
   CustomThemeSource,
   ThemeChangedPayload,
 } from "../core/theme";
+import type { KeybindingSettings } from "../core/keybindings";
 
 export type { CommentAnchor, CommentKind } from "../core/commentAnchor";
 
@@ -551,6 +552,14 @@ export interface NotevaIpcClient {
   openThemesDir(): Promise<void>;
   /** Subscribe to `app:theme-changed`; call the returned function to stop. */
   onThemeChanged(handler: (payload: ThemeChangedPayload) => void): Promise<() => void>;
+
+  // Keybinding overrides (AppData settings store; no localStorage on desktop)
+  getKeybindingsOverrides(): Promise<KeybindingSettings | null>;
+  setKeybindingsOverrides(settings: KeybindingSettings): Promise<KeybindingSettings>;
+  /** Subscribe to `app:keybindings-changed`; call the returned function to stop. */
+  onKeybindingsChanged(
+    handler: (settings: KeybindingSettings) => void,
+  ): Promise<() => void>;
 
   // Local document comments (AppData sidecar)
   saveComment(input: SaveCommentInput): Promise<CommentRecord>;

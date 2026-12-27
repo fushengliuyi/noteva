@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
+import { isKeyRecording } from "../core/keyRecording";
 import {
   CheckCircle2,
   MessageSquare,
@@ -97,6 +98,7 @@ export function FolderCommentsDialog({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.key === "Escape" && !event.isComposing) {
         event.preventDefault();
         event.stopPropagation();

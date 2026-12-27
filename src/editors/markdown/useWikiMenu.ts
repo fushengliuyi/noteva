@@ -5,6 +5,7 @@ import {
   useState,
   type MutableRefObject,
 } from "react";
+import { isKeyRecording } from "../../core/keyRecording";
 import { TextSelection } from "@tiptap/pm/state";
 import {
   filterWikiNotes,
@@ -234,6 +235,7 @@ export function useWikiMenu(
   useEffect(() => {
     if (!wikiState.open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();

@@ -186,6 +186,7 @@ import { useAutoSave } from "./useAutoSave";
 import { useExternalSync } from "./useExternalSync";
 import { useHotExit } from "./useHotExit";
 import { useGlobalShortcuts } from "./useGlobalShortcuts";
+import { useKeybindings } from "./useKeybindings";
 
 /** Trailing debounce for refreshing the open outline while typing. */
 const OUTLINE_REFRESH_MS = 50;
@@ -2959,10 +2960,13 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     [flushPendingContent],
   );
 
+  const keybindings = useKeybindings(showToast);
+
   useGlobalShortcuts({
     setParagraphFocus,
     focusMode,
     setFocusMode,
+    keymap: keybindings.keymap,
     paneLayoutRef,
     tabsRef,
     handleSelectPaneTab: activatePaneTab,
@@ -3891,6 +3895,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     setSearchModal,
     shortcutsOpen,
     setShortcutsOpen,
+    keybindings,
     commandPaletteOpen,
     setCommandPaletteOpen,
     readingMode,

@@ -558,32 +558,3 @@ export function applyPaintPlan(
 
   return tr;
 }
-
-export type FormatShortcutAction = "copy" | "paste";
-
-export interface FormatShortcutInput {
-  key: string;
-  ctrlKey: boolean;
-  metaKey: boolean;
-  altKey: boolean;
-  shiftKey: boolean;
-}
-
-/**
- * Keyboard format copy/paste: Windows/Linux `Ctrl+Alt+Shift+C/V`, macOS
- * `⌃⌘⇧C/V` (Control+Command+Shift, no Option). `Ctrl/Cmd+Shift+V` plain-text
- * paste never matches.
- */
-export function formatShortcutAction(
-  input: FormatShortcutInput,
-): FormatShortcutAction | null {
-  if (!input.shiftKey) return null;
-  if (!input.ctrlKey && !input.metaKey) return null;
-  const windowsLinux = input.ctrlKey && input.altKey && !input.metaKey;
-  const macOS = input.ctrlKey && input.metaKey && !input.altKey;
-  if (!windowsLinux && !macOS) return null;
-  const key = input.key.toLowerCase();
-  if (key === "c") return "copy";
-  if (key === "v") return "paste";
-  return null;
-}

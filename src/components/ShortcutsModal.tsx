@@ -1,84 +1,1077 @@
-import { Keyboard, X } from "lucide-react";
+/**
+ * Shortcuts panel (#61): searchable registry-driven list of editable actions
+ * plus the read-only fixed-key table. Rebind recording lives here and pauses
+ * every application shortcut listener through `keyRecording`.
+ */
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
+import {
+  Check,
+  Keyboard,
+  Lock,
+  Pencil,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  ACTION_GROUPS,
+  ACTIONS,
+  FIXED_KEYBINDINGS,
+  chordFromEvent,
+  classifyStatic,
+  countCustomizations,
+  findConflict,
+  formatChord,
+  getAction,
+  type CandidateRejection,
+  type Chord,
+  type ConflictInfo,
+  type EditableScope,
+  type KeyGroup,
+  type KeybindingAction,
+  type ResolvedKeymap,
+} from "../core/keybindings";
+import { beginKeyRecording, endKeyRecording } from "../core/keyRecording";
+import { confirmAction } from "./ConfirmDialog";
 
-interface ShortcutsModalProps {
+export const RECORD_AUTO_CONFIRM_MS = 600;
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
+
+export interface ShortcutsModalProps {
   onClose: () => void;
+  keybindings: {
+    keymap: ResolvedKeymap;
+    saving: boolean;
+    setChord(actionId: string, chord: Chord): Promise<boolean>;
+    clear(actionId: string): Promise<boolean>;
+    clearConflictAndSet(
+      actionId: string,
+      chord: Chord,
+      otherId: string,
+    ): Promise<boolean>;
+    resetAction(
+      actionId: string,
+    ):
+      | Promise<
+          { ok: true } | { ok: false; reason: "restore-conflict"; conflictWith: string }
+        >
+      | { ok: true }
+      | { ok: false; reason: "restore-conflict"; conflictWith: string };
+    resetAll(): Promise<boolean>;
+  };
 }
 
-const SHORTCUTS = [
-  { keys: "Ctrl / Cmd + N", desc: "新建未命名文档，保存时再选择位置" },
-  { keys: "Ctrl / Cmd + O", desc: "打开任意格式的文本文件" },
-  { keys: "Ctrl / Cmd + Shift + O", desc: "打开文件夹（侧边栏显示全部文件）" },
-  { keys: "Ctrl / Cmd + P", desc: "快速打开文件（单文件模式也可搜索标签页与最近文件，#标签 按标签筛选）" },
-  { keys: "Ctrl / Cmd + Shift + P", desc: "打开命令面板（中文 / 英文 / 拼音搜索全部操作）" },
-  { keys: "Ctrl / Cmd + Shift + F", desc: "在已打开的文件夹内全文检索" },
-  { keys: "Ctrl / Cmd + F", desc: "在当前文档中查找（回车跳到下一个）" },
-  { keys: "Ctrl / Cmd + H", desc: "在当前文档中查找并替换" },
-  { keys: "Ctrl / Cmd + 1 … 6", desc: "切换 1~6 级标题（再按一次恢复正文）" },
-  { keys: "Ctrl / Cmd + 0", desc: "将当前块恢复为正文段落" },
-  { keys: "Ctrl / Cmd + K", desc: "插入或编辑超链接（光标在链接上时回填地址）" },
-  { keys: "Ctrl / Cmd + Shift + K", desc: "插入或切换代码块" },
-  { keys: "Ctrl / Cmd + Shift + Q", desc: "插入或切换引用块" },
-  { keys: "Ctrl / Cmd + Shift + X", desc: "切换删除线" },
-  { keys: "Ctrl / Cmd + Shift + H", desc: "切换文本高亮" },
-  { keys: "Ctrl / Cmd + Alt + Shift + C", desc: "复制所选文字格式（macOS 为 ⌃⌘⇧C；格式刷取格式）" },
-  { keys: "Ctrl / Cmd + Alt + Shift + V", desc: "把已复制的格式套用到当前选区（macOS 为 ⌃⌘⇧V）" },
-  { keys: "Alt + ↑ / ↓", desc: "上移 / 下移当前块或列表项（可撤销）" },
-  { keys: "Ctrl / Cmd + 点击链接", desc: "在标签页打开文档内的相对 .md 链接" },
-  { keys: "Ctrl / Cmd + S", desc: "立即保存到磁盘（首次保存会询问位置）" },
-  { keys: "Ctrl / Cmd + Shift + S", desc: "另存为新的本地文件" },
-  { keys: "Ctrl / Cmd + W", desc: "关闭当前标签页（未命名的改动会先确认）" },
-  { keys: "Ctrl / Cmd + Tab", desc: "切换到下一个标签页（加 Shift 切回上一个）" },
-  { keys: "Ctrl / Cmd + Shift + T", desc: "重新打开刚刚关闭的标签页" },
-  { keys: "Alt + 1 … 9", desc: "直接跳转到第 n 个标签页" },
-  { keys: "Alt + ← / Ctrl + [", desc: "后退当前窗格的浏览记录（macOS 可用 ⌘[）" },
-  { keys: "Alt + → / Ctrl + ]", desc: "前进当前窗格的浏览记录（macOS 可用 ⌘]）" },
-  { keys: "Ctrl / Cmd + Shift + V", desc: "以纯文本粘贴（不解析 Markdown）" },
-  { keys: "Ctrl / Cmd + /", desc: "切换 Markdown 源码检查视图" },
-  { keys: "Ctrl / Cmd + \\", desc: "切换沉浸专注（隐藏全部界面，悬停顶部可退出）" },
-  { keys: "Ctrl / Cmd + Shift + R", desc: "切换阅读模式（隐藏编辑痕迹，误按编辑键会提示）" },
-  { keys: "Esc", desc: "退出沉浸专注（没有打开菜单或弹窗时）" },
-  { keys: "F8", desc: "切换段落专注（其余段落变淡，悬停恢复）" },
-  { keys: "Ctrl / Cmd + = / -", desc: "放大 / 缩小正文（仅正文排版，界面不变）" },
-  { keys: "Ctrl / Cmd + Alt + 0", desc: "重置正文字号为 100%" },
-  { keys: "Enter", desc: "新建段落；位于末尾的代码块或表格时会自动跳出" },
-  { keys: "Shift + Enter", desc: "段落内软换行（不拆分段落）" },
-  { keys: "Ctrl / Cmd + Enter", desc: "从代码块或表格中跳出，在其下方新建段落" },
-  { keys: "/", desc: "Markdown 行内唤出飞书式块插入菜单" },
-  { keys: "Esc", desc: "关闭浮层菜单或退出弹窗" },
-  { keys: "Ctrl / Cmd + D", desc: "源码 / 代码视图：选中下一处相同词（连续按下追加多光标）" },
-  { keys: "Alt + 点击", desc: "源码 / 代码视图：增删光标" },
-  { keys: "Alt + Shift + 拖动", desc: "源码 / 代码视图：列选区（每行一个光标）" },
-  { keys: "Alt + Shift + I", desc: "源码 / 代码视图：将多行选区按行拆为多光标" },
-  { keys: "Ctrl / Cmd + Alt + ↑ / ↓", desc: "源码 / 代码视图：在上方 / 下方添加光标" },
-  { keys: "Esc", desc: "源码 / 代码视图：把多光标收回为单个主选区" },
-];
+type RecordPhase =
+  | "waiting"
+  | "valid"
+  | "warn"
+  | "revert"
+  | "conflict"
+  | "error";
 
-export function ShortcutsModal({ onClose }: ShortcutsModalProps) {
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
+interface RecordingState {
+  actionId: string;
+  phase: RecordPhase;
+  candidate: Chord | null;
+  conflict: ConflictInfo | null;
+  rejection: CandidateRejection | null;
+  /** revert preview that equals the current effective chord: nothing to save. */
+  unchanged: boolean;
+}
+
+interface RowNotice {
+  actionId: string;
+  message: string;
+}
+
+interface SavingState {
+  actionId: string;
+  chord: Chord | null;
+  all?: boolean;
+}
+
+const GROUP_LABELS: Record<KeyGroup, string> = ACTION_GROUPS.reduce(
+  (acc, group) => {
+    acc[group.id] = group.label;
+    return acc;
+  },
+  {} as Record<KeyGroup, string>,
+);
+
+function otherScopeLabel(scope: EditableScope): string {
+  return scope === "markdown" ? "Markdown 编辑区动作" : "全局动作";
+}
+
+function scopeTagFor(action: KeybindingAction): string | null {
+  if (action.scope === "markdown") return "仅 Markdown 编辑区";
+  if (action.id === "view.toggleSource" || action.id === "view.toggleReading") {
+    return "仅 Markdown 文档";
+  }
+  if (action.id === "view.fullTextSearch") return "需已打开文件夹";
+  return null;
+}
+
+function rejectionText(
+  rejection: CandidateRejection,
+  chord: Chord | null,
+): string {
+  switch (rejection.code) {
+    case "invalid":
+      return "无法识别这个按键组合";
+    case "weak":
+      return "至少需要包含 Ctrl 或 Alt，或单独使用 F1–F12；基础编辑键不能设为快捷键";
+    case "system": {
+      const display = chord ? formatChord(chord) : formatChord(rejection.chord);
+      return `${display} 是系统保留快捷键，不能占用`;
+    }
+    case "locked": {
+      const display = chord ? formatChord(chord) : formatChord(rejection.chord);
+      const fixed = FIXED_KEYBINDINGS.find(
+        (item) => item.id === rejection.fixedId,
+      );
+      const label = fixed?.label ?? rejection.fixedId;
+      return `${display} 已被固定键位「${label}」占用，不能修改`;
+    }
+  }
+}
+
+function restoreConflictText(actionId: string, otherId: string): string {
+  const def = getAction(actionId);
+  const other = getAction(otherId);
+  const key = def ? formatChord(def.defaultChord) : "";
+  const label = other?.label ?? otherId;
+  return `无法恢复默认：${key} 已被「${label}」占用，请先清除或修改对方`;
+}
+
+export function ShortcutsModal({
+  onClose,
+  keybindings,
+}: ShortcutsModalProps) {
+  const [query, setQuery] = useState("");
+  const [recording, setRecording] = useState<RecordingState | null>(null);
+  const [saving, setSaving] = useState<SavingState | null>(null);
+  const [notice, setNotice] = useState<RowNotice | null>(null);
+
+  const keybindingsRef = useRef(keybindings);
+  keybindingsRef.current = keybindings;
+  const recordingRef = useRef<RecordingState | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const savingRef = useRef(false);
+  const recordingLockRef = useRef(false);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const rowRefs = useRef(new Map<string, HTMLDivElement>());
+  const modifyBtnRefs = useRef(new Map<string, HTMLButtonElement>());
+  const pendingFocusRef = useRef<{
+    actionId: string;
+    target: "row" | "modify";
+  } | null>(null);
+
+  const busy = saving !== null || keybindings.saving;
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const lockRecording = useCallback(() => {
+    if (recordingLockRef.current) return;
+    recordingLockRef.current = true;
+    beginKeyRecording();
+  }, []);
+
+  const unlockRecording = useCallback(() => {
+    if (!recordingLockRef.current) return;
+    recordingLockRef.current = false;
+    endKeyRecording();
+  }, []);
+
+  const updateRecording = useCallback((next: RecordingState | null) => {
+    recordingRef.current = next;
+    setRecording(next);
+  }, []);
+
+  const cancelRecording = useCallback(
+    (focusBack = true) => {
+      clearTimer();
+      const current = recordingRef.current;
+      if (!current) return null;
+      const actionId = current.actionId;
+      updateRecording(null);
+      unlockRecording();
+      if (focusBack) {
+        pendingFocusRef.current = { actionId, target: "modify" };
+      }
+      return actionId;
+    },
+    [clearTimer, unlockRecording, updateRecording],
+  );
+
+  // Focus management: initial focus to the search field, restore on unmount.
+  useEffect(() => {
+    const active = document.activeElement;
+    previousFocusRef.current =
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+        ? active
+        : null;
+    const timer = window.setTimeout(() => searchRef.current?.focus(), 0);
+    return () => {
+      clearTimer();
+      unlockRecording();
+      window.clearTimeout(timer);
+      const previous = previousFocusRef.current;
+      if (previous && previous.isConnected) previous.focus();
+    };
+    // Mount-only lifecycle.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Apply deferred row / modify-button focus after recording state commits.
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    pendingFocusRef.current = null;
+    const target =
+      pending.target === "row"
+        ? rowRefs.current.get(pending.actionId)
+        : modifyBtnRefs.current.get(pending.actionId);
+    target?.focus();
+  }, [recording?.actionId, recording?.phase, recording === null]);
+
+  const confirmRef = useRef<() => Promise<void>>(async () => {});
+
+  const scheduleAutoConfirm = useCallback(() => {
+    clearTimer();
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      void confirmRef.current?.();
+    }, RECORD_AUTO_CONFIRM_MS);
+  }, [clearTimer]);
+
+  const finishSaving = useCallback(
+    async (
+      actionId: string,
+      chord: Chord | null,
+      run: () => Promise<boolean>,
+    ) => {
+      savingRef.current = true;
+      setSaving({ actionId, chord });
+      try {
+        return await run();
+      } finally {
+        savingRef.current = false;
+        setSaving(null);
+      }
+    },
+    [],
+  );
+
+  const confirmRecording = useCallback(async () => {
+    const rec = recordingRef.current;
+    if (!rec || savingRef.current) return;
+    if (rec.phase !== "valid" && rec.phase !== "warn" && rec.phase !== "revert") {
+      return;
+    }
+    const candidate = rec.candidate;
+    if (!candidate) return;
+    clearTimer();
+    const actionId = rec.actionId;
+    const def = getAction(actionId);
+    if (rec.phase === "revert" && (rec.unchanged || candidate === def?.defaultChord)) {
+      updateRecording(null);
+      unlockRecording();
+      pendingFocusRef.current = { actionId, target: "modify" };
+      if (rec.unchanged || !def) return;
+      setNotice(null);
+      let result:
+        | { ok: true }
+        | { ok: false; reason: "restore-conflict"; conflictWith: string }
+        | undefined;
+      await finishSaving(actionId, def.defaultChord, async () => {
+        result = await keybindingsRef.current.resetAction(actionId);
+        return result?.ok ?? true;
+      });
+      if (result && !result.ok && result.reason === "restore-conflict") {
+        setNotice({
+          actionId,
+          message: restoreConflictText(actionId, result.conflictWith),
+        });
+      }
+      return;
+    }
+    updateRecording(null);
+    unlockRecording();
+    setNotice(null);
+    await finishSaving(actionId, candidate, () =>
+      keybindingsRef.current.setChord(actionId, candidate),
+    );
+  }, [clearTimer, finishSaving, unlockRecording, updateRecording]);
+
+  confirmRef.current = confirmRecording;
+
+  const applyCandidate = useCallback(
+    (chord: Chord) => {
+      const rec = recordingRef.current;
+      if (!rec) return;
+      const def = getAction(rec.actionId);
+      if (!def) return;
+      const kb = keybindingsRef.current;
+      const keymap = kb.keymap;
+      const rejection = classifyStatic(rec.actionId, chord);
+      if (rejection) {
+        clearTimer();
+        updateRecording({
+          actionId: rec.actionId,
+          phase: "error",
+          candidate: chord,
+          conflict: null,
+          rejection,
+          unchanged: false,
+        });
+        return;
+      }
+      const effective = keymap.effective[rec.actionId];
+      const conflict = findConflict(keymap, rec.actionId, chord);
+      if (effective === chord) {
+        updateRecording({
+          actionId: rec.actionId,
+          phase: "revert",
+          candidate: chord,
+          conflict: null,
+          rejection: null,
+          unchanged: true,
+        });
+        scheduleAutoConfirm();
+        return;
+      }
+      if (chord === def.defaultChord) {
+        updateRecording({
+          actionId: rec.actionId,
+          phase: "revert",
+          candidate: chord,
+          conflict: null,
+          rejection: null,
+          unchanged: false,
+        });
+        scheduleAutoConfirm();
+        return;
+      }
+      if (conflict?.kind === "same-scope") {
+        clearTimer();
+        updateRecording({
+          actionId: rec.actionId,
+          phase: "conflict",
+          candidate: chord,
+          conflict,
+          rejection: null,
+          unchanged: false,
+        });
+        return;
+      }
+      if (conflict?.kind === "cross-scope") {
+        updateRecording({
+          actionId: rec.actionId,
+          phase: "warn",
+          candidate: chord,
+          conflict,
+          rejection: null,
+          unchanged: false,
+        });
+        scheduleAutoConfirm();
+        return;
+      }
+      updateRecording({
+        actionId: rec.actionId,
+        phase: "valid",
+        candidate: chord,
+        conflict: null,
+        rejection: null,
+        unchanged: false,
+      });
+      scheduleAutoConfirm();
+    },
+    [clearTimer, scheduleAutoConfirm, updateRecording],
+  );
+
+  const startRecording = useCallback(
+    (actionId: string) => {
+      if (savingRef.current) return;
+      if (recordingRef.current) cancelRecording(false);
+      setNotice(null);
+      lockRecording();
+      updateRecording({
+        actionId,
+        phase: "waiting",
+        candidate: null,
+        conflict: null,
+        rejection: null,
+        unchanged: false,
+      });
+      pendingFocusRef.current = { actionId, target: "row" };
+    },
+    [cancelRecording, lockRecording, updateRecording],
+  );
+
+  const clearConflictAndApply = useCallback(async () => {
+    const rec = recordingRef.current;
+    if (!rec || rec.phase !== "conflict" || savingRef.current) return;
+    if (!rec.conflict || rec.conflict.kind !== "same-scope" || !rec.candidate) {
+      return;
+    }
+    clearTimer();
+    const actionId = rec.actionId;
+    const otherId = rec.conflict.otherId;
+    const candidate = rec.candidate;
+    updateRecording(null);
+    unlockRecording();
+    setNotice(null);
+    await finishSaving(actionId, candidate, () =>
+      keybindingsRef.current.clearConflictAndSet(actionId, candidate, otherId),
+    );
+  }, [clearTimer, finishSaving, unlockRecording, updateRecording]);
+
+  const onClear = useCallback(
+    async (actionId: string) => {
+      if (savingRef.current || recordingRef.current) return;
+      setNotice(null);
+      await finishSaving(actionId, null, () =>
+        keybindingsRef.current.clear(actionId),
+      );
+    },
+    [finishSaving],
+  );
+
+  const onResetAction = useCallback(
+    async (actionId: string) => {
+      if (savingRef.current || recordingRef.current) return;
+      setNotice(null);
+      let result:
+        | { ok: true }
+        | { ok: false; reason: "restore-conflict"; conflictWith: string }
+        | undefined;
+      await finishSaving(actionId, null, async () => {
+        result = await keybindingsRef.current.resetAction(actionId);
+        return result?.ok ?? true;
+      });
+      if (result && !result.ok && result.reason === "restore-conflict") {
+        setNotice({
+          actionId,
+          message: restoreConflictText(actionId, result.conflictWith),
+        });
+      }
+    },
+    [finishSaving],
+  );
+
+  const onResetAll = useCallback(async () => {
+    if (savingRef.current || recordingRef.current) return;
+    const count = countCustomizations(keybindingsRef.current.keymap);
+    if (count === 0) return;
+    const confirmed = await confirmAction({
+      title: "恢复默认快捷键？",
+      message: `将清除 ${count} 项自定义快捷键并恢复默认。`,
+      confirmLabel: "恢复默认",
+    });
+    if (!confirmed) return;
+    setNotice(null);
+    savingRef.current = true;
+    setSaving({ actionId: "", chord: null, all: true });
+    try {
+      await keybindingsRef.current.resetAll();
+    } finally {
+      savingRef.current = false;
+      setSaving(null);
+    }
+  }, []);
+
+  // Recorder: owns the capture phase while a row is recording.
+  useEffect(() => {
+    if (!recording) return;
+    const onRecorderKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.repeat) return;
+      if (!recordingRef.current || savingRef.current) return;
+      if (event.key === "Escape") {
+        cancelRecording(true);
+        return;
+      }
+      const rec = recordingRef.current;
+      if (event.key === "Enter") {
+        if (
+          rec.phase === "valid" ||
+          rec.phase === "warn" ||
+          rec.phase === "revert"
+        ) {
+          void confirmRef.current();
+          return;
+        }
+        // Keep a same-scope conflict actionable: only the explicit clear+apply
+        // button or another chord may leave this state.
+        if (rec.phase === "conflict") return;
+      }
+      const chord = chordFromEvent(event);
+      if (!chord) return;
+      applyCandidate(chord);
+    };
+    const onBlur = () => {
+      if (recordingRef.current) cancelRecording(false);
+    };
+    window.addEventListener("keydown", onRecorderKeyDown, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onRecorderKeyDown, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [recording !== null, cancelRecording, applyCandidate]);
+
+  // Panel-level keyboard: focus trap, search clear, Esc close (unless a
+  // confirmation dialog is on top or recording owns the event).
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (document.querySelector(".confirm-dialog")) return;
+      if (recordingRef.current) return;
+      if (event.key === "Escape") {
+        if (event.defaultPrevented) return;
+        if (query.trim()) {
+          setQuery("");
+          event.preventDefault();
+          event.stopPropagation();
+          searchRef.current?.focus();
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+        return;
+      }
+      if (event.key === "Tab") {
+        const card = cardRef.current;
+        if (!card) return;
+        const focusables = Array.from(
+          card.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => !el.hasAttribute("disabled"));
+        if (focusables.length === 0) {
+          event.preventDefault();
+          card.focus();
+          return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        const index = active ? focusables.indexOf(active) : -1;
+        if (event.shiftKey) {
+          if (index <= 0) {
+            event.preventDefault();
+            focusables[focusables.length - 1].focus();
+          }
+        } else if (index === -1 || index === focusables.length - 1) {
+          event.preventDefault();
+          focusables[0].focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, query]);
+
+  const handleClose = () => {
+    if (recordingRef.current) cancelRecording(false);
+    onClose();
+  };
+
+  const queryText = query.trim().toLowerCase();
+  const compactQuery = queryText.replace(/\s+/g, "");
+  const matchesFields = (fields: string[]): boolean => {
+    if (!queryText) return true;
+    return fields.some((field) => {
+      const lower = field.toLowerCase();
+      if (lower.includes(queryText)) return true;
+      return (
+        compactQuery.length > 0 &&
+        lower.replace(/\s+/g, "").includes(compactQuery)
+      );
+    });
+  };
+
+  const actionMatches = (action: KeybindingAction): boolean => {
+    const effective = keybindings.keymap.effective[action.id] ?? null;
+    const fields = [
+      action.label,
+      action.description ?? "",
+      action.keywords.join(" "),
+      action.id,
+    ];
+    if (effective) {
+      fields.push(effective.toLowerCase(), formatChord(effective).toLowerCase());
+    }
+    const extras = keybindings.keymap.extras[action.id] ?? [];
+    for (const extra of extras) {
+      fields.push(extra.toLowerCase(), formatChord(extra).toLowerCase());
+    }
+    return matchesFields(fields);
+  };
+
+  const actionGroups = ACTION_GROUPS.map((group) => {
+    const groupHit = matchesFields([group.label]);
+    const rows = ACTIONS.filter(
+      (action) =>
+        action.group === group.id && (groupHit || actionMatches(action)),
+    );
+    return { id: group.id, label: group.label, actions: rows };
+  }).filter((group) => group.actions.length > 0);
+
+  const fixedGroupHit = matchesFields(["固定键位"]);
+  const fixedRows = FIXED_KEYBINDINGS.filter((fixed) => {
+    if (fixedGroupHit) return true;
+    return matchesFields([
+      fixed.label,
+      fixed.display,
+      fixed.reason,
+      ...fixed.keys.map((key) => formatChord(key)),
+    ]);
+  });
+
+  const overrideCount = countCustomizations(keybindings.keymap);
+  const noResults = actionGroups.length === 0 && fixedRows.length === 0;
+  const conflictOtherId =
+    recording?.phase === "conflict" ? recording.conflict?.otherId ?? null : null;
+  const savingId = saving?.actionId ?? null;
+
+  const renderRecordingKeys = (rec: RecordingState) => {
+    if (rec.phase === "waiting") {
+      return (
+        <span className="shortcut-record-hint">
+          请按下新的组合键…（Esc 取消）
+        </span>
+      );
+    }
+    if (rec.phase === "error") {
+      const effective = keybindings.keymap.effective[rec.actionId] ?? null;
+      return effective ? (
+        <kbd className="shortcut-preview">{formatChord(effective)}</kbd>
+      ) : (
+        <span className="shortcut-unset">未设置</span>
+      );
+    }
+    const display = rec.candidate ? formatChord(rec.candidate) : "";
+    return <kbd className="shortcut-preview">{display}</kbd>;
+  };
+
+  const renderRecordingNote = (rec: RecordingState) => {
+    if (rec.phase === "waiting") return null;
+    if (rec.phase === "error" && rec.rejection) {
+      return (
+        <p className="shortcut-note shortcut-error" role="alert">
+          {rejectionText(rec.rejection, rec.candidate)}
+        </p>
+      );
+    }
+    if (rec.phase === "conflict" && rec.conflict?.kind === "same-scope") {
+      const self = getAction(rec.actionId);
+      const selfLabel = self?.label ?? rec.actionId;
+      const other = getAction(rec.conflict.otherId);
+      const otherLabel = other?.label ?? rec.conflict.otherId;
+      const otherGroup = other ? GROUP_LABELS[other.group] : "";
+      return (
+        <div className="shortcut-note shortcut-error" role="alert">
+          <span>{`「${selfLabel}」与「${otherLabel}」（${otherGroup}）冲突：请换一个组合，或清除对方的快捷键`}</span>
+          <button
+            type="button"
+            className="shortcut-conflict-apply"
+            onClick={() => void clearConflictAndApply()}
+            disabled={busy}
+          >
+            {`清除「${otherLabel}」并应用`}
+          </button>
+        </div>
+      );
+    }
+    if (rec.phase === "warn" && rec.conflict?.kind === "cross-scope") {
+      const def = getAction(rec.actionId);
+      const other = getAction(rec.conflict.otherId);
+      const selfLabel = def?.label ?? rec.actionId;
+      const otherLabel = other?.label ?? rec.conflict.otherId;
+      const text =
+        def?.scope === "markdown"
+          ? `与${otherScopeLabel(rec.conflict.otherScope)}「${otherLabel}」同键：在 Markdown 编辑区内优先触发「${selfLabel}」，其他位置触发「${otherLabel}」`
+          : `与 Markdown 编辑区动作「${otherLabel}」同键：焦点在编辑区内时优先触发「${otherLabel}」，其它位置触发本动作`;
+      return (
+        <p
+          className="shortcut-note shortcut-warning"
+          role="status"
+          aria-live="polite"
+        >
+          {text}
+        </p>
+      );
+    }
+    if (rec.phase === "revert") {
+      const def = getAction(rec.actionId);
+      const displayDefault = def ? formatChord(def.defaultChord) : "";
+      const text = rec.unchanged
+        ? "未改动"
+        : `将恢复默认（${displayDefault}）`;
+      return (
+        <p className="shortcut-note" aria-live="polite">
+          {text}
+        </p>
+      );
+    }
+    if (rec.phase === "valid" || rec.phase === "warn") {
+      const display = rec.candidate ? formatChord(rec.candidate) : "";
+      return (
+        <p className="shortcut-note" aria-live="polite">
+          {`${display} · 自动确认中，Enter 立即确认，Esc 取消`}
+        </p>
+      );
+    }
+    return null;
+  };
+
+  const renderEditableRow = (action: KeybindingAction) => {
+    const effective = keybindings.keymap.effective[action.id] ?? null;
+    const extras = keybindings.keymap.extras[action.id] ?? [];
+    const custom = Object.prototype.hasOwnProperty.call(
+      keybindings.keymap.overrides,
+      action.id,
+    );
+    const rec = recording?.actionId === action.id ? recording : null;
+    const isConflict =
+      (rec?.phase === "conflict") || conflictOtherId === action.id;
+    const isRowSaving = savingId === action.id;
+    const scopeTag = scopeTagFor(action);
+    const defaultDisplay = formatChord(action.defaultChord);
+    const label = action.label;
+    const rowClass = `shortcut-row${custom ? " is-custom" : ""}${
+      rec ? " is-recording" : ""
+    }${isConflict ? " is-conflict" : ""}`;
+
+    let keysContent;
+    if (isRowSaving) {
+      keysContent = (
+        <>
+          <kbd>
+            {saving?.chord ? formatChord(saving.chord) : effective ? formatChord(effective) : "…"}
+          </kbd>
+          <span className="shortcut-record-hint">保存中…</span>
+        </>
+      );
+    } else if (rec) {
+      keysContent = renderRecordingKeys(rec);
+    } else if (effective === null) {
+      keysContent = <span className="shortcut-unset">未设置</span>;
+    } else {
+      keysContent = (
+        <>
+          <kbd>{formatChord(effective)}</kbd>
+          {extras.map((extra) => (
+            <kbd
+              key={extra}
+              className="shortcut-extra"
+              title="固定别名，不可修改"
+            >
+              {formatChord(extra)}
+            </kbd>
+          ))}
+        </>
+      );
+    }
+
+    let actionsContent;
+    if (isRowSaving) {
+      actionsContent = null;
+    } else if (rec) {
+      if (
+        rec.phase === "valid" ||
+        rec.phase === "warn" ||
+        rec.phase === "revert"
+      ) {
+        actionsContent = (
+          <>
+            <button
+              type="button"
+              onClick={() => void confirmRecording()}
+              disabled={busy}
+              aria-label={`确认「${label}」`}
+            >
+              <Check size={12} aria-hidden />
+              确认
+            </button>
+            <button
+              type="button"
+              onClick={() => cancelRecording(true)}
+              disabled={busy}
+              aria-label={`取消「${label}」`}
+            >
+              <X size={12} aria-hidden />
+              取消
+            </button>
+          </>
+        );
+      } else if (rec.phase === "conflict") {
+        actionsContent = (
+          <button
+            type="button"
+            onClick={() => cancelRecording(true)}
+            disabled={busy}
+            aria-label={`取消「${label}」`}
+          >
+            <X size={12} aria-hidden />
+            取消
+          </button>
+        );
+      } else {
+        actionsContent = (
+          <button
+            type="button"
+            onClick={() => cancelRecording(true)}
+            disabled={busy}
+            aria-label={`取消「${label}」`}
+          >
+            <X size={12} aria-hidden />
+            取消
+          </button>
+        );
+      }
+    } else {
+      actionsContent = (
+        <>
+          <button
+            ref={(el) => {
+              if (el) modifyBtnRefs.current.set(action.id, el);
+              else modifyBtnRefs.current.delete(action.id);
+            }}
+            type="button"
+            onClick={() => startRecording(action.id)}
+            disabled={busy}
+            aria-label={`修改「${label}」`}
+          >
+            <Pencil size={12} aria-hidden />
+            修改
+          </button>
+          <button
+            type="button"
+            onClick={() => void onClear(action.id)}
+            disabled={busy || recording !== null || effective === null}
+            aria-label={`清除「${label}」`}
+          >
+            <Trash2 size={12} aria-hidden />
+            清除
+          </button>
+          <button
+            type="button"
+            onClick={() => void onResetAction(action.id)}
+            disabled={busy || recording !== null || !custom}
+            aria-label={`恢复默认「${label}」`}
+          >
+            <RotateCcw size={12} aria-hidden />
+            恢复默认
+          </button>
+        </>
+      );
+    }
+
+    const recNote = rec ? renderRecordingNote(rec) : null;
+    const noticeText = notice?.actionId === action.id ? notice.message : null;
+
+    return (
       <div
+        key={action.id}
+        ref={(el) => {
+          if (el) rowRefs.current.set(action.id, el);
+          else rowRefs.current.delete(action.id);
+        }}
+        className={rowClass}
+        data-action-id={action.id}
+        tabIndex={rec ? -1 : undefined}
+      >
+        <span className="shortcut-desc">
+          <span className="shortcut-label">{label}</span>
+          {scopeTag && (
+            <span className="shortcut-scope-tag">{scopeTag}</span>
+          )}
+          {custom && (
+            <span
+              className="shortcut-badge"
+              title={`已修改，默认 ${defaultDisplay}`}
+            >
+              已修改
+            </span>
+          )}
+        </span>
+        <span className="shortcut-keys">{keysContent}</span>
+        <span className="shortcut-actions">{actionsContent}</span>
+        {recNote}
+        {!recNote && noticeText && (
+          <p className="shortcut-note shortcut-error" role="alert">
+            {noticeText}
+          </p>
+        )}
+      </div>
+    );
+  };
+
+  const renderFixedRow = (fixed: (typeof FIXED_KEYBINDINGS)[number]) => (
+    <div
+      key={fixed.id}
+      className="shortcut-row is-fixed"
+      data-fixed-id={fixed.id}
+      title={fixed.reason}
+    >
+      <span className="shortcut-desc">
+        <span className="shortcut-label">{fixed.label}</span>
+      </span>
+      <span className="shortcut-keys">
+        <kbd>{fixed.display}</kbd>
+      </span>
+      <span className="shortcut-actions">
+        <Lock
+          size={12}
+          aria-label={`固定键位，不可修改：${fixed.reason}`}
+        />
+      </span>
+    </div>
+  );
+
+  const showFixedGroup = fixedRows.length > 0;
+
+  return createPortal(
+    <div
+      className="modal-backdrop"
+      onClick={() => {
+        if (recordingRef.current) {
+          cancelRecording(false);
+          return;
+        }
+        handleClose();
+      }}
+    >
+      <div
+        ref={cardRef}
         className="modal-card shortcuts-modal"
-        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="shortcuts-title"
+        tabIndex={-1}
+        aria-busy={busy ? "true" : undefined}
+        onClick={(event) => event.stopPropagation()}
       >
         <div className="modal-header">
           <div className="modal-title-row">
-            <Keyboard size={16} />
-            <h3>快捷键速查</h3>
+            <Keyboard size={16} aria-hidden />
+            <h3 id="shortcuts-title">快捷键速查</h3>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}>
-            <X size={15} />
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="关闭"
+            title="关闭"
+            onClick={handleClose}
+          >
+            <X size={15} aria-hidden />
           </button>
         </div>
 
-        <div className="shortcut-list">
-          {SHORTCUTS.map((s, index) => (
-            <div key={`${s.keys}-${index}`} className="shortcut-row">
-              <span>{s.desc}</span>
-              <kbd>{s.keys}</kbd>
-            </div>
+        <div className="shortcuts-toolbar">
+          <label className="shortcuts-search">
+            <Search size={14} aria-hidden />
+            <input
+              ref={searchRef}
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="搜索动作或按键（如「保存」「Ctrl+Shift」）"
+              aria-label="搜索快捷键"
+              disabled={recording !== null}
+              onClick={() => {
+                if (recordingRef.current) cancelRecording(false);
+              }}
+            />
+          </label>
+          <span className="shortcuts-count" aria-live="polite">
+            {`已自定义 ${overrideCount} 项`}
+          </span>
+        </div>
+
+        <div className="shortcuts-scroll">
+          {actionGroups.map((group) => (
+            <section
+              key={group.id}
+              className="shortcut-group"
+              aria-labelledby={`shortcut-group-${group.id}`}
+            >
+              <h4
+                className="shortcut-group-title"
+                id={`shortcut-group-${group.id}`}
+              >
+                {group.label}
+              </h4>
+              <div className="shortcut-list">
+                {group.actions.map(renderEditableRow)}
+              </div>
+            </section>
           ))}
+          {showFixedGroup && (
+            <section
+              className="shortcut-group"
+              aria-labelledby="shortcut-group-fixed"
+            >
+              <h4
+                className="shortcut-group-title"
+                id="shortcut-group-fixed"
+              >
+                固定键位
+              </h4>
+              <div className="shortcut-list">
+                {fixedRows.map(renderFixedRow)}
+              </div>
+            </section>
+          )}
+          {noResults && (
+            <p className="shortcuts-empty">没有匹配的快捷键</p>
+          )}
+          <p className="shortcuts-footnote">
+            基础编辑键（Ctrl+C/V/X/Z/A、Enter、Esc、Tab 等）与系统键始终保留，不会成为可自定义动作。
+          </p>
+        </div>
+
+        <div className="shortcuts-footer shortcut-footer">
+          <span className="shortcuts-footer-hint shortcut-footer-hint">
+            修改立即生效并保存在本机
+          </span>
+          <button
+            type="button"
+            className="shortcut-reset-all"
+            disabled={overrideCount === 0 || busy || recording !== null}
+            onClick={() => void onResetAll()}
+          >
+            全部恢复默认
+          </button>
+          <button
+            type="button"
+            className="modal-primary"
+            onClick={handleClose}
+          >
+            完成
+          </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

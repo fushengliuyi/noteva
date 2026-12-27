@@ -402,7 +402,6 @@ export const NotevaHardBreak = Node.create({
   },
   addKeyboardShortcuts() {
     return {
-      "Mod-Enter": () => this.editor.commands.setHardBreak(),
       "Shift-Enter": () => this.editor.commands.setHardBreak(),
     };
   },

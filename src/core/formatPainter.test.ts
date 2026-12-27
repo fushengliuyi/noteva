@@ -16,7 +16,6 @@ import { NotevaListItem } from "../editors/extensions/NotevaListItem";
 import { markdownToHtml, tiptapJsonToMarkdown } from "./markdownCodec";
 import {
   applyPaintPlan,
-  formatShortcutAction,
   isCodeBlockRange,
   paintFormat,
   pickFormat,
@@ -559,45 +558,5 @@ describe("single transaction / single undo step", () => {
     expect(ok).toBe(true);
     expect(undone).not.toBeNull();
     expect(undone!.doc.eq(doc)).toBe(true);
-  });
-});
-
-describe("formatShortcutAction", () => {
-  const base = { key: "c", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false };
-
-  it("matches Windows/Linux Ctrl+Alt+Shift+C/V", () => {
-    expect(
-      formatShortcutAction({ ...base, key: "C", ctrlKey: true, altKey: true, shiftKey: true }),
-    ).toBe("copy");
-    expect(
-      formatShortcutAction({ ...base, key: "v", ctrlKey: true, altKey: true, shiftKey: true }),
-    ).toBe("paste");
-  });
-
-  it("matches macOS ⌃⌘⇧C/V", () => {
-    expect(
-      formatShortcutAction({ ...base, key: "c", ctrlKey: true, metaKey: true, shiftKey: true }),
-    ).toBe("copy");
-    expect(
-      formatShortcutAction({ ...base, key: "v", ctrlKey: true, metaKey: true, shiftKey: true }),
-    ).toBe("paste");
-  });
-
-  it("never claims plain-text paste or ordinary copy/paste", () => {
-    expect(
-      formatShortcutAction({ ...base, key: "v", ctrlKey: true, shiftKey: true }),
-    ).toBeNull();
-    expect(
-      formatShortcutAction({ ...base, key: "v", metaKey: true, shiftKey: true }),
-    ).toBeNull();
-    expect(
-      formatShortcutAction({ ...base, key: "v", ctrlKey: true }),
-    ).toBeNull();
-    expect(
-      formatShortcutAction({ ...base, key: "c", metaKey: true, altKey: true }),
-    ).toBeNull();
-    expect(
-      formatShortcutAction({ ...base, key: "x", ctrlKey: true, altKey: true, shiftKey: true }),
-    ).toBeNull();
   });
 });

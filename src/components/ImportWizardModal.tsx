@@ -11,6 +11,7 @@ import type {
   RefObject,
 } from "react";
 import { createPortal } from "react-dom";
+import { isKeyRecording } from "../core/keyRecording";
 import {
   AlertCircle,
   Check,
@@ -411,6 +412,7 @@ export function ImportWizardModal({
   // Window-level keyboard: IME guard, Esc, and a focus loop inside the card.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Tab") {
         // While the cancel confirmation is open, ConfirmDialog owns Tab so the

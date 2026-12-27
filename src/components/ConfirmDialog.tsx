@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { isKeyRecording } from "../core/keyRecording";
 
 export interface ConfirmOptions {
   title: string;
@@ -110,6 +111,7 @@ export function ConfirmHost() {
   useEffect(() => {
     if (!request) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Tab") {
         const dialog = dialogRef.current;

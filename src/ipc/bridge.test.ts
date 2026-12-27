@@ -1057,3 +1057,70 @@ describe("browser mock appearance themes", () => {
     expect(() => unlisten()).not.toThrow();
   });
 });
+
+describe("browser mock keybinding overrides", () => {
+  afterEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("returns null with no mirror, persists canonical settings and reads them back", async () => {
+    localStorage.clear();
+    expect(await ipc.getKeybindingsOverrides()).toBeNull();
+
+    const saved = await ipc.setKeybindingsOverrides({
+      v: 1,
+      overrides: { "file.save": "Mod+Alt+S" },
+    });
+    expect(saved).toEqual({ v: 1, overrides: { "file.save": "Mod+Alt+S" } });
+    expect(localStorage.getItem("noteva-keybindings")).toBe(
+      '{"v":1,"overrides":{"file.save":"Mod+Alt+S"}}',
+    );
+    expect(await ipc.getKeybindingsOverrides()).toEqual({
+      v: 1,
+      overrides: { "file.save": "Mod+Alt+S" },
+    });
+    expect(await ipc.setKeybindingsOverrides({ v: 1, overrides: {} })).toEqual({
+      v: 1,
+      overrides: {},
+    });
+  });
+
+  it("drops invalid entries and falls back to null for malformed JSON", async () => {
+    localStorage.setItem("noteva-keybindings", "{bad");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(await ipc.getKeybindingsOverrides()).toBeNull();
+    expect(warn).toHaveBeenCalled();
+
+    localStorage.setItem(
+      "noteva-keybindings",
+      JSON.stringify({
+        v: 1,
+        overrides: {
+          nope: "Mod+Q",
+          "file.save": "Mod+C",
+          "tabs.close": null,
+        },
+      }),
+    );
+    expect(await ipc.getKeybindingsOverrides()).toEqual({
+      v: 1,
+      overrides: { "tabs.close": null },
+    });
+  });
+
+  it("returns a no-op unsubscribe and rejects set when storage throws", async () => {
+    const unlisten = await ipc.onKeybindingsChanged(() => {
+      throw new Error("browser preview must not emit keybinding broadcasts");
+    });
+    expect(typeof unlisten).toBe("function");
+    expect(() => unlisten()).not.toThrow();
+
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota exceeded");
+    });
+    await expect(
+      ipc.setKeybindingsOverrides({ v: 1, overrides: { "file.save": "Mod+Alt+S" } }),
+    ).rejects.toThrow("快捷键保存失败");
+  });
+});

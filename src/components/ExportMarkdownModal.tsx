@@ -1,3 +1,4 @@
+import { isKeyRecording } from "../core/keyRecording";
 import { useEffect, useId, useState } from "react";
 import { createPortal } from "react-dom";
 import { FileDown, X } from "lucide-react";
@@ -17,6 +18,7 @@ export function ExportMarkdownModal({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onClose();

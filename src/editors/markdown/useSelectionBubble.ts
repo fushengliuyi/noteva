@@ -1,3 +1,4 @@
+import { isKeyRecording } from "../../core/keyRecording";
 import {
   useEffect,
   useRef,
@@ -268,6 +269,7 @@ export function useSelectionBubble(
   useEffect(() => {
     if (painterMode === "off") return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.key === "Escape") exitFormatPainter();
     };
     window.addEventListener("keydown", onKeyDown);

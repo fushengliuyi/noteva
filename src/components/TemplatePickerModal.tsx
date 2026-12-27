@@ -7,6 +7,7 @@
  * errors after creation live in the hook; this component only closes on
  * success and shows inline failures in place.
  */
+import { isKeyRecording } from "../core/keyRecording";
 import {
   useDeferredValue,
   useEffect,
@@ -418,6 +419,7 @@ export function TemplatePickerModal({
   // creates from the title input, template list or blank dialog surfaces.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         if (creatingRef.current) return;

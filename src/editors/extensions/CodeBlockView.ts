@@ -3,6 +3,7 @@ import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import type { NodeView, ViewMutationRecord } from "@tiptap/pm/view";
 import { resolveMermaidTheme, type MermaidTheme } from "../../core/theme";
+import { isKeyRecording } from "../../core/keyRecording";
 import { CODE_LANGUAGES } from "./lowlight";
 
 const COPY_LABEL = "复制";
@@ -282,6 +283,7 @@ function createCodeBlockNodeView({
       closeZoom();
     });
     zoomKeyHandler = (event: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();

@@ -24,6 +24,11 @@ import { OutlinePanel } from "./components/OutlinePanel";
 import { PanelResizer } from "./components/PanelResizer";
 import { SearchModal } from "./components/SearchModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
+import {
+  applyKeybindingBadges,
+  labelWithShortcut,
+  shortcutLabelFor,
+} from "./app/keybindingHints";
 import { Sidebar } from "./components/Sidebar";
 import { SplitDivider } from "./components/SplitDivider";
 import { StatusBar } from "./components/StatusBar";
@@ -161,6 +166,7 @@ export function App() {
     setSearchModal,
     shortcutsOpen,
     setShortcutsOpen,
+    keybindings,
     commandPaletteOpen,
     setCommandPaletteOpen,
     readingMode,
@@ -584,6 +590,7 @@ export function App() {
               onReorder={(source, target, placement) =>
                 handleReorderTab(paneId, source, target, placement)
               }
+              closeTabHint={shortcutLabelFor(keybindings.keymap, "tabs.close")}
             />
           </div>
         )}
@@ -644,6 +651,7 @@ export function App() {
                   >
                     <EditorHost
                       session={session}
+                      keybindingsRef={keybindings.keybindingsRef}
                       paneId={paneId}
                       isActivePane={isActivePane && visible}
                       visible={visible}
@@ -887,12 +895,11 @@ export function App() {
     void handleEolChange(activeSession.eol === "lf" ? "crlf" : "lf");
   };
 
-  const paletteCommands: PaletteCommand[] = [
+  const basePaletteCommands: PaletteCommand[] = [
     {
       id: "palette.new",
       title: "新建文档",
       keywords: ["new", "xinjian", "ctrl+n"],
-      shortcut: "Ctrl+N",
       run: handleNewUntitled,
     },
     {
@@ -912,14 +919,12 @@ export function App() {
       id: "palette.open-file",
       title: "打开文件…",
       keywords: ["open file", "dakai", "ctrl+o"],
-      shortcut: "Ctrl+O",
       run: () => void handleOpenFileDialog(),
     },
     {
       id: "palette.open-folder",
       title: "打开文件夹…",
       keywords: ["open folder", "dakai wenjianjia", "ctrl+shift+o"],
-      shortcut: "Ctrl+Shift+O",
       run: () => void handleOpenFolderDialog(),
     },
     {
@@ -932,7 +937,6 @@ export function App() {
       id: "palette.quick-open",
       title: "文件速开 / 最近文件…",
       keywords: ["quick open", "ctrl+p", "wenjian", "recent", "zuijin"],
-      shortcut: "Ctrl+P",
       run: () => setSearchModal("files"),
     },
     {
@@ -948,7 +952,6 @@ export function App() {
         "ctrl+[",
         "alt+left",
       ],
-      shortcut: "Alt+←",
       state: canGoBack ? undefined : "无记录",
       run: handleNavigateBack,
     },
@@ -965,7 +968,6 @@ export function App() {
         "ctrl+]",
         "alt+right",
       ],
-      shortcut: "Alt+→",
       state: canGoForward ? undefined : "无记录",
       run: handleNavigateForward,
     },
@@ -973,7 +975,6 @@ export function App() {
       id: "palette.full-text",
       title: "全文检索…",
       keywords: ["search", "quanwen jiansuo", "ctrl+shift+f"],
-      shortcut: "Ctrl+Shift+F",
       state: folder ? undefined : "需文件夹",
       run: () => setSearchModal("content"),
     },
@@ -1043,7 +1044,6 @@ export function App() {
       id: "palette.zoom-reset",
       title: "重置正文字号",
       keywords: ["zoom", "zihao", "reset"],
-      shortcut: "Ctrl+Alt+0",
       state: `${Math.round(editorZoom * 100)}%`,
       run: resetEditorZoom,
     },
@@ -1051,7 +1051,6 @@ export function App() {
       id: "palette.source",
       title: "切换源码视图",
       keywords: ["source", "yuanma", "markdown source", "ctrl+/"],
-      shortcut: "Ctrl+/",
       state: markdownSourceMode ? "开" : "关",
       run: () => setMarkdownSourceMode((v) => !v),
     },
@@ -1059,7 +1058,6 @@ export function App() {
       id: "palette.focus",
       title: "切换沉浸专注",
       keywords: ["focus", "chenjin", "zhuanzhu", "ctrl+\\"],
-      shortcut: "Ctrl+\\",
       state: focusMode ? "开" : "关",
       run: () => setFocusMode((v) => !v),
     },
@@ -1067,7 +1065,6 @@ export function App() {
       id: "palette.reading",
       title: "切换阅读模式",
       keywords: ["reading", "yuedu", "yuedu moshi", "reading mode", "ctrl+shift+r"],
-      shortcut: "Ctrl+Shift+R",
       state: readingMode ? "开" : "关",
       run: toggleReadingMode,
     },
@@ -1095,7 +1092,6 @@ export function App() {
       id: "palette.paragraph-focus",
       title: "切换段落专注",
       keywords: ["paragraph focus", "duanluo", "f8"],
-      shortcut: "F8",
       state: paragraphFocus ? "开" : "关",
       run: () => setParagraphFocus((v) => !v),
     },
@@ -1252,6 +1248,11 @@ export function App() {
     },
   ];
 
+  const paletteCommands: PaletteCommand[] = applyKeybindingBadges(
+    basePaletteCommands,
+    keybindings.keymap,
+  );
+
   const externalDropTargetName =
     externalDrag.target && folder
       ? externalDrag.target.kind === "root"
@@ -1333,6 +1334,11 @@ export function App() {
             dragImportJob={dragImportJob}
             onCancelDragImport={cancelDragImport}
             expandDirRequest={expandDirRequest}
+            openFileShortcut={shortcutLabelFor(keybindings.keymap, "file.open")}
+            openFolderShortcut={shortcutLabelFor(
+              keybindings.keymap,
+              "file.openFolder",
+            )}
           />
           <PanelResizer
             edge="right"
@@ -1390,6 +1396,7 @@ export function App() {
               onReorder={(source, target, placement) =>
                 handleReorderTab("left", source, target, placement)
               }
+              closeTabHint={shortcutLabelFor(keybindings.keymap, "tabs.close")}
             />
           )}
 
@@ -1397,7 +1404,10 @@ export function App() {
             <button
               type="button"
               className="icon-btn"
-              title="新建文档 (Ctrl+N)"
+              title={labelWithShortcut(
+                "新建文档",
+                shortcutLabelFor(keybindings.keymap, "file.new"),
+              )}
               onClick={handleNewUntitled}
             >
               <FilePlus2 size={15} />
@@ -1405,7 +1415,10 @@ export function App() {
             <button
               type="button"
               className="icon-btn"
-              title="文件速开与全文检索 (Ctrl+P)"
+              title={labelWithShortcut(
+                "文件速开与全文检索",
+                shortcutLabelFor(keybindings.keymap, "view.quickOpen"),
+              )}
               onClick={() => setSearchModal("files")}
             >
               <Search size={15} />
@@ -1658,6 +1671,12 @@ export function App() {
           onCyclePageWidth={cyclePageWidth}
           onResetEditorZoom={resetEditorZoom}
           onOpenShortcuts={() => setShortcutsOpen(true)}
+          readingShortcut={shortcutLabelFor(keybindings.keymap, "view.toggleReading")}
+          paragraphFocusShortcut={shortcutLabelFor(
+            keybindings.keymap,
+            "view.paragraphFocus",
+          )}
+          focusShortcut={shortcutLabelFor(keybindings.keymap, "view.toggleFocus")}
           onCopyRichText={runCopyRichText}
           onExportHtml={runExportHtml}
           onExportMarkdown={() => {
@@ -1712,6 +1731,11 @@ export function App() {
             content: tab.content,
           }))}
           recentFiles={recentFiles}
+          quickOpenShortcut={shortcutLabelFor(keybindings.keymap, "view.quickOpen")}
+          fullTextShortcut={shortcutLabelFor(
+            keybindings.keymap,
+            "view.fullTextSearch",
+          )}
           initialQuery={searchSeed}
           onClose={() => {
             setSearchSeed("");
@@ -1747,7 +1771,10 @@ export function App() {
       )}
 
       {shortcutsOpen && (
-        <ShortcutsModal onClose={() => setShortcutsOpen(false)} />
+        <ShortcutsModal
+          keybindings={keybindings}
+          onClose={() => setShortcutsOpen(false)}
+        />
       )}
 
       {exportMarkdownOpen && (

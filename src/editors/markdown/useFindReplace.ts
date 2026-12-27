@@ -6,7 +6,12 @@ import {
   findRangesInSpans,
 } from "../../core/find";
 import type { FindSpan } from "../../core/find";
-import { ipc } from "../../ipc/bridge";
+import {
+  DEFAULT_KEYMAP,
+  chordFromEvent,
+  type ResolvedKeymap,
+} from "../../core/keybindings";
+import { isKeyRecording } from "../../core/keyRecording";
 import type { EditorInstance } from "./helpers";
 import { findHighlightKey, type FindRange } from "./extensions";
 import {
@@ -116,6 +121,7 @@ export interface FindReplaceApi {
 export function useFindReplace(
   editorRef: MutableRefObject<EditorInstance | null>,
   readOnly: boolean,
+  keybindingsRef?: MutableRefObject<ResolvedKeymap>,
 ): FindReplaceApi {
   const [findOpen, setFindOpen] = useState(false);
   const [findReplaceOpen, setFindReplaceOpen] = useState(false);
@@ -392,16 +398,17 @@ export function useFindReplace(
   // dialog, so the in-app find bar wins instead. CodeMirror keeps its own
   // search panel, and form controls are never hijacked.
   useEffect(() => {
-    if (!ipc.isDesktopRuntime) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) {
-        return;
-      }
-      const key = event.key.toLowerCase();
-      if (key !== "f" && key !== "h") return;
+      if (isKeyRecording()) return;
+      const chord = chordFromEvent(event);
+      if (!chord) return;
+      const km = keybindingsRef?.current ?? DEFAULT_KEYMAP;
+      const hit = km.globalIndex.get(chord);
+      if (hit !== "edit.find" && hit !== "edit.replace") return;
       const target = event.target instanceof HTMLElement ? event.target : null;
       if (target?.closest(".cm-editor")) return;
+      if (target?.closest(".ProseMirror") && km.markdownIndex.has(chord)) return;
       const insideFindBar = Boolean(target?.closest(".editor-find-bar"));
       if (!insideFindBar && target) {
         const tag = target.tagName.toLowerCase();
@@ -416,7 +423,7 @@ export function useFindReplace(
       }
       event.preventDefault();
       event.stopPropagation();
-      openFindRef.current(key === "h");
+      openFindRef.current(hit === "edit.replace");
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);

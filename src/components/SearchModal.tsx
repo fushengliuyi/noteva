@@ -1,3 +1,4 @@
+import { isKeyRecording } from "../core/keyRecording";
 import {
   useEffect,
   useMemo,
@@ -6,6 +7,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { FileSearch, FileText, Hash, Search, X } from "lucide-react";
+import { labelWithShortcut } from "../app/keybindingHints";
 import {
   resolveSearchResultOpenIntent,
   searchResultOpenOptions,
@@ -41,6 +43,8 @@ interface SearchModalProps {
   recentFiles: RecentFile[];
   /** Pre-filled query (e.g. `#tag` after clicking a tag pill). */
   initialQuery?: string;
+  quickOpenShortcut?: string | null;
+  fullTextShortcut?: string | null;
   onClose: () => void;
   onSwitchMode: (mode: "files" | "content") => void;
   onSelectFile: (
@@ -113,6 +117,8 @@ export function SearchModal({
   tabs,
   recentFiles,
   initialQuery = "",
+  quickOpenShortcut = null,
+  fullTextShortcut = null,
   onClose,
   onSwitchMode,
   onSelectFile,
@@ -421,6 +427,7 @@ export function SearchModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isKeyRecording()) return;
       // Let the IME own Enter/arrows while composing Chinese input.
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
@@ -464,7 +471,7 @@ export function SearchModal({
             onClick={() => onSwitchMode("files")}
           >
             <FileText size={14} />
-            <span>文件速开 (Ctrl+P)</span>
+            <span>{labelWithShortcut("文件速开", quickOpenShortcut)}</span>
           </button>
           <button
             type="button"
@@ -472,7 +479,7 @@ export function SearchModal({
             onClick={() => onSwitchMode("content")}
           >
             <FileSearch size={14} />
-            <span>全文检索 (Ctrl+Shift+F)</span>
+            <span>{labelWithShortcut("全文检索", fullTextShortcut)}</span>
           </button>
           <button type="button" className="icon-btn right" onClick={onClose}>
             <X size={15} />
