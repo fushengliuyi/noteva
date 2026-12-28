@@ -50,6 +50,7 @@ import {
 import { toOpenPathIntent } from "./core/linkOpenAction";
 import { isJumpRequestForTarget } from "./core/jumpRequest";
 import { docPathKey, joinFolderPath } from "./core/paths";
+import { findRootForPath, rootKeyOf, sortRootsForDisplay } from "./core/folderRoots";
 import { baseNameOf } from "./core/fileKind";
 import { FOLDER_ZIP_COPY } from "./core/folderZipExport";
 import {
@@ -76,7 +77,6 @@ import {
   IMAGE_PLACEMENT_LABELS,
   PANEL_MAX,
   PANEL_MIN,
-  pathIsUnder,
   type RightPanelTab,
 } from "./app/appSupport";
 import { getToastsSnapshot, inferToastType, pushToast } from "./core/toastStore";
@@ -173,9 +173,12 @@ export function App() {
     editorZoom,
     imagePlacement,
     cycleImagePlacement,
-    folder,
-    tree,
-    folderLoading,
+    roots,
+    rootTrees,
+    searchScope,
+    setSearchScope,
+    activeRootKey,
+    activeRoot,
     recentFiles,
     tabs,
     paneLayout,
@@ -247,6 +250,10 @@ export function App() {
     handleSetFolderSortOverride,
     handleSetManualSortOrder,
     refreshFolder,
+    refreshRoot,
+    handleSetActiveRoot,
+    handleToggleRootPinned,
+    handleToggleRootCollapsed,
     refreshRecents,
     refreshPinnedFiles,
     refreshSidebarSortPrefs,
@@ -259,7 +266,7 @@ export function App() {
     handleCreateFromTemplate,
     handleOpenFileDialog,
     handleOpenFolderDialog,
-    handleCloseFolder,
+    handleRemoveRoot,
     handleOpenLocalLink,
     handleOpenWikiLink,
     handleCloseTab,
@@ -282,6 +289,7 @@ export function App() {
     handleTrashUnusedAssets,
     handleCreateEntry,
     handleRevealInExplorer,
+    revealPath,
     handleCopyFilePath,
     handleRevealTab,
     handleCopyTabPath,
@@ -295,9 +303,46 @@ export function App() {
     setTraySettings: traySettings.setTraySettings,
   });
 
+  // Sidebar view models in display order (pinned first, stable by open order).
+  const sidebarRoots = useMemo(
+    () =>
+      sortRootsForDisplay(roots).map((root) => {
+        const state = rootTrees[rootKeyOf(root.path)];
+        return {
+          root,
+          tree: state?.tree ?? [],
+          loading: state?.loading ?? false,
+          error: state?.error ?? null,
+        };
+      }),
+    [roots, rootTrees],
+  );
+  const activeRootAuthorized = useMemo(
+    () =>
+      activeRoot
+        ? { path: activeRoot.path, name: activeRoot.name, isDir: true }
+        : null,
+    [activeRoot],
+  );
+  const activeRootTree = activeRoot
+    ? (rootTrees[rootKeyOf(activeRoot.path)]?.tree ?? [])
+    : [];
+  // Stable SearchRoot list in sidebar display order so SearchModal effects do
+  // not re-run on unrelated App re-renders.
+  const searchRoots = useMemo(
+    () =>
+      sidebarRoots.map((view) => ({
+        key: rootKeyOf(view.root.path),
+        path: view.root.path,
+        name: view.root.name,
+        tree: view.tree,
+      })),
+    [sidebarRoots],
+  );
+
   useTrashCleanup(handleTrashChanged);
   const appearance = useAppearance(showToast);
-  const quickNote = useQuickNoteSettings(showToast, folder, {
+  const quickNote = useQuickNoteSettings(showToast, roots, {
     refreshRecents,
     refreshFolder,
   });
@@ -388,12 +433,11 @@ export function App() {
         ? `同名已存在，已重命名为「${payload.renamedTo}」`
         : undefined,
     });
-    if (
-      folder &&
-      (pathIsUnder(payload.restoredPath, folder.path) ||
-        (targetDir !== null && pathIsUnder(targetDir, folder.path)))
-    ) {
-      await refreshFolder(folder.path);
+    const restoredOwner =
+      findRootForPath(roots, payload.restoredPath) ??
+      (targetDir !== null ? findRootForPath(roots, targetDir) : null);
+    if (restoredOwner) {
+      await refreshRoot(rootKeyOf(restoredOwner.path));
     }
     void refreshRecents();
     void refreshPinnedFiles();
@@ -402,13 +446,13 @@ export function App() {
 
   const handleImportCompleted = useCallback(
     async (_summary: ImportSummary, targetDir: string) => {
-      const plan = planImportCompletion(folder?.path ?? null, targetDir);
-      if (plan.refreshFolder && folder) {
-        await refreshFolder(folder.path);
+      const plan = planImportCompletion(activeRoot?.path ?? null, targetDir);
+      if (plan.refreshFolder && activeRoot) {
+        await refreshRoot(rootKeyOf(activeRoot.path));
       }
       if (plan.refreshRecents) void refreshRecents();
     },
-    [folder, refreshFolder, refreshRecents],
+    [activeRoot, refreshRoot, refreshRecents],
   );
 
   // Source view has no ProseMirror decorations: a pending locate request that
@@ -954,8 +998,14 @@ export function App() {
     },
     {
       id: "palette.open-folder",
-      title: "打开文件夹…",
-      keywords: ["open folder", "dakai wenjianjia", "ctrl+shift+o"],
+      title: roots.length >= 1 ? "添加文件夹…" : "打开文件夹…",
+      keywords: [
+        "open folder",
+        "dakai wenjianjia",
+        "add folder",
+        "tianjia wenjianjia",
+        "ctrl+shift+o",
+      ],
       run: () => void handleOpenFolderDialog(),
     },
     {
@@ -1006,7 +1056,7 @@ export function App() {
       id: "palette.full-text",
       title: "全文检索…",
       keywords: ["search", "quanwen jiansuo", "ctrl+shift+f"],
-      state: folder ? undefined : "需文件夹",
+      state: roots.length > 0 ? undefined : "需文件夹",
       run: () => setSearchModal("content"),
     },
     {
@@ -1185,13 +1235,13 @@ export function App() {
       id: "palette.folder-comments",
       title: "查看文件夹评论…",
       keywords: ["comment", "pinglun", "folder", "wenjianjia", "kanpinglun"],
-      state: folder ? undefined : "需文件夹",
+      state: activeRoot ? undefined : "需文件夹",
       run: () => {
-        if (!folder) {
+        if (!activeRoot) {
           showToast("请先打开一个文件夹");
           return;
         }
-        void openFolderComments(folder.path);
+        void openFolderComments(activeRoot.path);
       },
     },
     {
@@ -1219,11 +1269,11 @@ export function App() {
       keywords: ["export", "zip", "daochu", "wenjianjia", "yasuo", "folder zip", "压缩包"],
       state: exportingFolder
         ? FOLDER_ZIP_COPY.palette.exporting
-        : folder
+        : activeRoot
           ? undefined
           : FOLDER_ZIP_COPY.palette.needFolder,
       run: () => {
-        void handleExportFolderZip();
+        void handleExportFolderZip(activeRootKey);
       },
     },
     {
@@ -1286,13 +1336,13 @@ export function App() {
   );
 
   const externalDropTargetName =
-    externalDrag.target && folder
+    externalDrag.target && activeRoot
       ? externalDrag.target.kind === "root"
-        ? folder.name
+        ? activeRoot.name
         : externalDrag.target.kind === "dir"
           ? baseNameOf(externalDrag.target.relPath)
           : externalDrag.target.destRelDir === ""
-            ? folder.name
+            ? activeRoot.name
             : baseNameOf(externalDrag.target.destRelDir)
       : "";
   const externalDropChip =
@@ -1311,21 +1361,28 @@ export function App() {
         <>
           <Sidebar
             width={sidebarWidth}
-            folder={folder}
-            tree={tree}
+            roots={sidebarRoots}
+            activeRootKey={activeRootKey}
             recentFiles={recentFiles}
             activePath={activeSession?.path ?? null}
-            loading={folderLoading}
             onOpenFile={() => void handleOpenFileDialog()}
-            onOpenFolder={() => void handleOpenFolderDialog()}
-            onCloseFolder={handleCloseFolder}
-            onRefreshFolder={() => {
-              if (folder) void refreshFolder(folder.path);
-            }}
-            onSelectFile={(relPath, split) => {
-              if (!folder) return;
+            onAddFolder={() => void handleOpenFolderDialog()}
+            onToggleRootActive={(rootKey) => handleSetActiveRoot(rootKey)}
+            onRefreshFolder={(rootKey) => void refreshRoot(rootKey)}
+            onToggleRootPinned={(rootKey, pinned) =>
+              handleToggleRootPinned(rootKey, pinned)
+            }
+            onToggleRootCollapsed={(rootKey, collapsed) =>
+              handleToggleRootCollapsed(rootKey, collapsed)
+            }
+            onRemoveRoot={(rootKey) => void handleRemoveRoot(rootKey)}
+            onSelectFile={(rootKey, relPath, split) => {
+              const root = roots.find(
+                (item) => rootKeyOf(item.path) === rootKey,
+              );
+              if (!root) return;
               void openPath(
-                joinFolderPath(folder.path, relPath),
+                joinFolderPath(root.path, relPath),
                 split ? { split: true } : undefined,
               );
             }}
@@ -1333,14 +1390,14 @@ export function App() {
               void openPath(path, split ? { split: true } : undefined)
             }
             onRemoveRecent={(path) => void handleRemoveRecent(path)}
-            onRenamePath={(relPath, newName) =>
-              void handleRenamePath(relPath, newName)
+            onRenamePath={(rootKey, relPath, newName) =>
+              void handleRenamePath(rootKey, relPath, newName)
             }
-            onTrashPath={(relPath, isDir) =>
-              void handleTrashPath(relPath, isDir)
+            onTrashPath={(rootKey, relPath, isDir) =>
+              void handleTrashPath(rootKey, relPath, isDir)
             }
-            onCreateEntry={(parentRel, name, kind) =>
-              void handleCreateEntry(parentRel, name, kind)
+            onCreateEntry={(rootKey, parentRel, name, kind) =>
+              void handleCreateEntry(rootKey, parentRel, name, kind)
             }
             pinnedPaths={pinnedPaths}
             sortPrefs={sidebarSortPrefs}
@@ -1354,10 +1411,19 @@ export function App() {
             onTogglePinned={(absPath, pinned) =>
               void handleTogglePinned(absPath, pinned)
             }
-            onMovePath={(relPath, destRelDir) =>
-              void handleMovePath(relPath, destRelDir)
+            onMovePath={(source, dest) => void handleMovePath(source, dest)}
+            onRevealRoot={(rootKey) => {
+              const root = roots.find(
+                (item) => rootKeyOf(item.path) === rootKey,
+              );
+              if (root) void revealPath(root.path);
+            }}
+            onExportRootZip={(rootKey) =>
+              void handleExportFolderZip(rootKey)
             }
-            onCleanupUnusedAssets={() => void handleFindUnusedAssets()}
+            onCleanupUnusedAssets={(rootKey) =>
+              void handleFindUnusedAssets(rootKey)
+            }
             onShowFolderComments={(folderPath) =>
               void openFolderComments(folderPath)
             }
@@ -1723,13 +1789,15 @@ export function App() {
               setExportMarkdownOpen(true);
             }
           }}
-          folderName={folder ? folder.name : null}
+          folderName={activeRoot ? activeRoot.name : null}
           exportingFolder={exportingFolder}
-          onExportFolderZip={handleExportFolderZip}
+          onExportFolderZip={() => void handleExportFolderZip(activeRootKey)}
           folderZipJob={folderZipJob}
           onCancelFolderZip={cancelFolderZipExport}
           onPrint={runPrint}
-          onRevealInExplorer={() => void handleRevealInExplorer()}
+          onRevealInExplorer={() => {
+            if (activeRoot) void revealPath(activeRoot.path);
+          }}
           onCopyFilePath={() => void handleCopyFilePath()}
           onCheckUpdates={() => void checkUpdates(true)}
           onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
@@ -1761,8 +1829,10 @@ export function App() {
         <SearchModal
           key={searchSeed || "search"}
           mode={searchModal}
-          folder={folder}
-          tree={tree}
+          roots={searchRoots}
+          activeRootKey={activeRootKey}
+          scope={searchScope}
+          onScopeChange={setSearchScope}
           tabs={tabs.map((tab) => ({
             key: tab.key,
             path: tab.path,
@@ -1781,9 +1851,13 @@ export function App() {
             setSearchModal("closed");
           }}
           onSwitchMode={(m) => setSearchModal(m)}
-          onSelectAbsolutePath={(path, options) =>
-            void openPath(path, toOpenPathIntent(options))
-          }
+          onSelectResult={(target, options) => {
+            void openPath(target.absPath, {
+              jumpLine: target.line,
+              jumpKeyword: target.keyword,
+              ...toOpenPathIntent(options),
+            });
+          }}
           onSelectTabKey={(key, options) => {
             if (options?.split) {
               handleOpenInSplit(key);
@@ -1797,14 +1871,6 @@ export function App() {
                 : "right";
               handleSelectPaneTab(pane, key);
             }
-          }}
-          onSelectFile={(relPath, line, keyword, options) => {
-            if (!folder) return;
-            void openPath(joinFolderPath(folder.path, relPath), {
-              jumpLine: line,
-              jumpKeyword: keyword,
-              ...toOpenPathIntent(options),
-            });
           }}
         />
       )}
@@ -1864,8 +1930,8 @@ export function App() {
         <QuickNoteSettingsModal
           controller={quickNote}
           keymap={keybindings.keymap}
-          openFolderPath={folder?.path ?? null}
-          openFolderName={folder?.name ?? null}
+          openFolderPath={activeRootAuthorized?.path ?? null}
+          openFolderName={activeRootAuthorized?.name ?? null}
           returnFocusRef={statusOverflowButtonRef}
           onClose={closeQuickNoteSettings}
         />
@@ -1901,8 +1967,8 @@ export function App() {
 
       {templatePickerOpen && (
         <TemplatePickerModal
-          folder={folder}
-          tree={tree}
+          folder={activeRootAuthorized}
+          tree={activeRootTree}
           activePath={activeSession?.path ?? null}
           refreshFolder={refreshFolder}
           onClose={closeTemplatePicker}
@@ -1912,8 +1978,8 @@ export function App() {
 
       {importWizardOpen && (
         <ImportWizardModal
-          folder={folder}
-          tree={tree}
+          folder={activeRootAuthorized}
+          tree={activeRootTree}
           refreshFolder={refreshFolder}
           openFolderPath={openFolderPath}
           onImported={handleImportCompleted}

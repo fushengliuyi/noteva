@@ -493,6 +493,8 @@ export interface NotevaIpcClient
   }): Promise<WriteDocumentPayload>;
   scanFolder(rootPath: string): Promise<FileNode[]>;
   searchFolder(rootPath: string, query: string): Promise<SearchMatch[]>;
+  /** Remove a sidebar folder root and revoke its session path grant (keeping other roots). */
+  revokeFolderRoot(path: string, keepRoots: string[]): Promise<void>;
   listRecentFiles(): Promise<RecentFile[]>;
   removeRecentFile(path: string): Promise<void>;
   openExternal(url: string): Promise<void>;

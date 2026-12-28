@@ -20,6 +20,25 @@ export interface UnusedAsset {
   sizeBytes: number;
 }
 
+/** A top-level folder root opened in the sidebar (array order = open order). */
+export interface FolderRoot {
+  /** Authorized absolute path (canonical display path); also the stable identity. */
+  path: string;
+  /** Display name, directory name by default; same-name roots show a path hint. */
+  name: string;
+  /** Whether the sidebar group is collapsed (persisted across restarts). */
+  collapsed: boolean;
+  /** Pinned to the top of the sidebar (persisted across restarts). */
+  pinned: boolean;
+}
+
+/** Runtime tree state, keyed by `rootKeyOf(root.path)`; never persisted in FolderRoot. */
+export interface RootTreeState {
+  tree: FileNode[];
+  loading: boolean;
+  error: string | null;
+}
+
 export interface AuthorizedPath {
   path: string;
   isDir: boolean;

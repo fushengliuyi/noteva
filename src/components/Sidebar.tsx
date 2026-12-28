@@ -10,6 +10,7 @@ import {
 import { createPortal } from "react-dom";
 import { labelWithShortcut } from "../app/keybindingHints";
 import {
+  Archive,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -29,6 +30,7 @@ import {
   Link2,
   ListOrdered,
   MessageSquare,
+  MoreHorizontal,
   Pencil,
   Pin,
   PinOff,
@@ -54,8 +56,8 @@ import {
   type SidebarSortMode,
   type SidebarSortPrefs,
 } from "../core/fileTreeSort";
+import { findRootForPath, rootKeyOf, sortRootsForDisplay } from "../core/folderRoots";
 import { compactPath, joinFolderPath, parentDirOf } from "../core/paths";
-import { normalizeImportPath } from "../core/importWizard";
 import {
   DRAG_IMPORT_COPY,
   type DragImportJobState,
@@ -68,31 +70,37 @@ import {
   fileRowTitle,
 } from "../core/symlinkPresentation";
 import { pushToast } from "../core/toastStore";
-import type { AuthorizedPath, FileNode, RecentFile } from "../types/workspace";
+import type { FileNode, FolderRoot, RecentFile } from "../types/workspace";
 
-interface SidebarProps {
-  folder: AuthorizedPath | null;
+export interface SidebarRootView {
+  root: FolderRoot;
   tree: FileNode[];
+  loading: boolean;
+  error: string | null;
+}
+
+export interface SidebarProps {
+  /** Roots in opening order with their scanned tree state. */
+  roots: SidebarRootView[];
+  /** Root owning the active document / last interaction. */
+  activeRootKey: string | null;
   recentFiles: RecentFile[];
   /** Absolute path of the active document, when it has one. */
   activePath: string | null;
-  loading: boolean;
   width?: number;
   onOpenFile: () => void;
-  onOpenFolder: () => void;
+  onAddFolder: () => void;
   openFileShortcut?: string | null;
   openFolderShortcut?: string | null;
-  onCloseFolder: () => void;
-  /** Re-scan the open folder so external additions/removals show up. */
-  onRefreshFolder: () => void;
   /** `split` is true on Ctrl/Cmd+click: open the file in the right pane. */
-  onSelectFile: (relPath: string, split?: boolean) => void;
+  onSelectFile: (rootKey: string, relPath: string, split?: boolean) => void;
   onOpenRecent: (path: string, split?: boolean) => void;
   onRemoveRecent: (path: string) => void;
-  onRenamePath: (relPath: string, newName: string) => void;
-  onTrashPath: (relPath: string, isDir?: boolean) => void;
+  onRenamePath: (rootKey: string, relPath: string, newName: string) => void;
+  onTrashPath: (rootKey: string, relPath: string, isDir?: boolean) => void;
   /** Create a document/folder inside `parentRelPath` ("" = folder root). */
   onCreateEntry: (
+    rootKey: string,
     parentRelPath: string,
     name: string,
     kind: "file" | "folder",
@@ -108,12 +116,21 @@ interface SidebarProps {
   ) => void;
   onSetManualSortOrder: (parentPath: string, names: string[]) => void;
   onTogglePinned: (absolutePath: string, pinned: boolean) => void;
-  /** Drag a file onto a sub-folder (dest "" = folder root); App moves it. */
-  onMovePath: (relPath: string, destRelDir: string) => void;
-  /** Open the "clean unused images" confirmation flow for the open folder. */
-  onCleanupUnusedAssets: () => void;
+  /** Drag a file onto a folder/root; App moves it (cross-root allowed). */
+  onMovePath: (
+    source: { rootKey: string; relPath: string },
+    dest: { rootKey: string; destRelDir: string },
+  ) => void;
+  onRefreshFolder: (rootKey: string) => void;
+  onToggleRootPinned: (rootKey: string, pinned: boolean) => void;
+  onToggleRootCollapsed: (rootKey: string, collapsed: boolean) => void;
+  onRemoveRoot: (rootKey: string) => void;
+  onRevealRoot?: (rootKey: string) => void;
+  onExportRootZip?: (rootKey: string) => void;
+  onCleanupUnusedAssets: (rootKey: string) => void;
   /** Open the aggregated comments dialog for a folder (absolute path). */
   onShowFolderComments?: (folderPath: string) => void;
+  onToggleRootActive?: (rootKey: string) => void;
   /** External OS drag target (render-only highlight classes, #48). */
   externalDropTarget?: ExternalDropTarget | null;
   /** External OS drag is hovering the window (hides row actions). */
@@ -181,14 +198,88 @@ function findNodeByRelPath(nodes: FileNode[], relPath: string): FileNode | null 
 
 interface SortMenuState {
   kind: "global" | "folder";
+  rootKey?: string;
   relPath?: string;
   anchor: { left: number; right: number; top: number; bottom: number };
   trigger: HTMLButtonElement;
 }
 
+interface RootMenuState {
+  rootKey: string;
+  anchor: { left: number; right: number; top: number; bottom: number };
+  trigger: HTMLButtonElement;
+}
+
+type DropTarget =
+  | { type: "root"; rootKey: string }
+  | { type: "dir"; rootKey: string; relPath: string };
+
 interface GapDropState {
+  rootKey: string;
   relPath: string;
   position: "before" | "after";
+}
+
+interface RootData {
+  visibleTree: FileNode[];
+  sortedTree: FileNode[];
+  pinnedEntries: ReturnType<typeof resolvePinnedEntries>;
+}
+
+interface RootCtx {
+  view: SidebarRootView;
+  root: FolderRoot;
+  rootKey: string;
+  tree: FileNode[];
+  data: RootData;
+}
+
+const EMPTY_ROOT_DATA: RootData = {
+  visibleTree: [],
+  sortedTree: [],
+  pinnedEntries: [],
+};
+
+/** Namespaces per-root inline directory expansion keys. */
+const dirKeyOf = (rootKey: string, relPath: string) => `${rootKey}::${relPath}`;
+
+function useNarrowViewport(): boolean {
+  const [narrow, setNarrow] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    try {
+      return window.matchMedia("(max-width: 820px)").matches;
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    let mql: MediaQueryList;
+    try {
+      mql = window.matchMedia("(max-width: 820px)");
+    } catch {
+      return;
+    }
+    const onChange = (event?: MediaQueryListEvent) => {
+      setNarrow(
+        typeof event?.matches === "boolean" ? event.matches : mql.matches,
+      );
+    };
+    setNarrow(mql.matches);
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    }
+    if (typeof mql.addListener === "function") {
+      mql.addListener(onChange);
+      return () => mql.removeListener(onChange);
+    }
+  }, []);
+  return narrow;
 }
 
 function FileBadge({ ext }: { ext: string | null }) {
@@ -240,18 +331,15 @@ function filterTree(nodes: FileNode[], keyword: string): FileNode[] {
 }
 
 function SidebarComponent({
-  folder,
-  tree,
+  roots,
+  activeRootKey,
   recentFiles,
   activePath,
-  loading,
   width,
   onOpenFile,
-  onOpenFolder,
+  onAddFolder,
   openFileShortcut = null,
   openFolderShortcut = null,
-  onCloseFolder,
-  onRefreshFolder,
   onSelectFile,
   onOpenRecent,
   onRemoveRecent,
@@ -265,8 +353,15 @@ function SidebarComponent({
   onSetManualSortOrder,
   onTogglePinned,
   onMovePath,
+  onRefreshFolder,
+  onToggleRootPinned,
+  onToggleRootCollapsed,
+  onRemoveRoot,
+  onRevealRoot,
+  onExportRootZip,
   onCleanupUnusedAssets,
   onShowFolderComments,
+  onToggleRootActive,
   externalDropTarget = null,
   externalDropActive = false,
   dragImportJob = null,
@@ -275,98 +370,148 @@ function SidebarComponent({
 }: SidebarProps) {
   const [filter, setFilter] = useState("");
   /**
-   * Directories the user has opened. Everything starts collapsed so opening a
-   * folder only shows its top level instead of dumping the whole tree.
+   * Directories the user has opened, keyed `${rootKey}::${relPath}`. Everything
+   * starts collapsed so opening a folder only shows its top level.
    */
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
-  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
-  /** Inline "new document/folder" input; `parent` is "" for the folder root. */
+  /** Inline "new document/folder" input; `parent` is "" for the root folder. */
   const [creating, setCreating] = useState<{
+    rootKey: string;
     parent: string;
     kind: "file" | "folder";
   } | null>(null);
   const [createValue, setCreateValue] = useState("");
-  /** Relative path of the file/folder currently being dragged. */
+  /** Root/relative path of the file/folder currently being dragged. */
+  const [dragRootKey, setDragRootKey] = useState<string | null>(null);
   const [dragRelPath, setDragRelPath] = useState<string | null>(null);
   /** Row kind of the dragged path; folders may only reorder at same-level gaps. */
   const [dragKind, setDragKind] = useState<"dir" | "file" | null>(null);
-  /** Relative path of the folder under the drag (" " for root); null = none. */
-  const [dropDirRel, setDropDirRel] = useState<string | null>(null);
+  /** Folder/root currently under the drag; null = none. */
+  const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
   /** Insertion line for manual reorder (upper/lower half of a row). */
   const [dropGap, setDropGap] = useState<GapDropState | null>(null);
   const [sortMenu, setSortMenu] = useState<SortMenuState | null>(null);
   const sortMenuRef = useRef<HTMLDivElement>(null);
+  const [rootMenu, setRootMenu] = useState<RootMenuState | null>(null);
+  const rootMenuRef = useRef<HTMLDivElement>(null);
   const dragEndedAtRef = useRef(0);
   const handledExpandSeqRef = useRef<number | null>(null);
+  const narrow = useNarrowViewport();
+  const [narrowExpandedKey, setNarrowExpandedKey] = useState<string | null>(null);
 
   const trimmedFilter = filter.trim();
-  const folderPath = folder?.path ?? null;
+  const isMultiRoot = roots.length >= 2;
+  const single = roots.length === 1 ? roots[0] : null;
+  const singleRoot = single?.root ?? null;
+  const singleRootKey = single ? rootKeyOf(single.root.path) : null;
 
   const normalizedPrefs = useMemo(() => normalizeSortPrefs(sortPrefs), [sortPrefs]);
   const globalSortMode = normalizedPrefs.globalMode;
 
-  const visibleTree = useMemo(
-    () => filterTree(tree, trimmedFilter),
-    [tree, trimmedFilter],
-  );
-  const sortedTree = useMemo(
-    () =>
-      folderPath
-        ? sortTreeWithPrefs(visibleTree, folderPath, normalizedPrefs)
-        : visibleTree,
-    [visibleTree, folderPath, normalizedPrefs],
-  );
+  const orderedViews = useMemo(() => {
+    if (roots.length < 2) return roots;
+    const byKey = new Map<string, SidebarRootView>();
+    for (const view of roots) byKey.set(rootKeyOf(view.root.path), view);
+    const out: SidebarRootView[] = [];
+    for (const root of sortRootsForDisplay(roots.map((view) => view.root))) {
+      const view = byKey.get(rootKeyOf(root.path));
+      if (view) out.push(view);
+    }
+    return out;
+  }, [roots]);
+
+  const duplicateNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const view of roots) {
+      const key = (view.root.name || "").toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dupes = new Set<string>();
+    for (const [name, count] of counts) {
+      if (count > 1) dupes.add(name);
+    }
+    return dupes;
+  }, [roots]);
+
+  const findView = (rootKey: string): SidebarRootView | null =>
+    roots.find((view) => rootKeyOf(view.root.path) === rootKey) ?? null;
+  const findRootByKey = (rootKey: string): FolderRoot | null =>
+    findView(rootKey)?.root ?? null;
+  const treeOf = (rootKey: string): FileNode[] =>
+    findView(rootKey)?.tree ?? [];
+
+  const rootData = useMemo(() => {
+    const map = new Map<string, RootData>();
+    const normalizedFilter = trimmedFilter.toLowerCase();
+    for (const view of roots) {
+      const root = view.root;
+      const rootKey = rootKeyOf(root.path);
+      const visibleTree = filterTree(view.tree, trimmedFilter);
+      const sortedTree = sortTreeWithPrefs(visibleTree, root.path, normalizedPrefs);
+      const resolved = resolvePinnedEntries(view.tree, root.path, pinnedPaths);
+      const pinnedEntries = trimmedFilter
+        ? resolved.filter((entry) =>
+            entry.node.name.toLowerCase().includes(normalizedFilter),
+          )
+        : resolved;
+      map.set(rootKey, { visibleTree, sortedTree, pinnedEntries });
+    }
+    return map;
+  }, [roots, trimmedFilter, normalizedPrefs, pinnedPaths]);
+
+  const makeCtx = (view: SidebarRootView): RootCtx => {
+    const rootKey = rootKeyOf(view.root.path);
+    return {
+      view,
+      root: view.root,
+      rootKey,
+      tree: view.tree,
+      data: rootData.get(rootKey) ?? EMPTY_ROOT_DATA,
+    };
+  };
 
   useEffect(() => {
     if (!expandDirRequest || expandDirRequest.seq === handledExpandSeqRef.current) {
       return;
     }
-    const sameFolder =
-      !!folderPath &&
-      !!expandDirRequest.folderPath &&
-      normalizeImportPath(folderPath) ===
-        normalizeImportPath(expandDirRequest.folderPath);
-    if (!sameFolder) {
-      handledExpandSeqRef.current = expandDirRequest.seq;
-      return;
-    }
+    const requestedKey = rootKeyOf(expandDirRequest.folderPath);
+    const view = roots.find((item) => rootKeyOf(item.root.path) === requestedKey);
+    if (!view) return;
+    const rootKey = rootKeyOf(view.root.path);
     const relPath = expandDirRequest.relPath.replace(/\\/g, "/");
     if (!relPath) {
       handledExpandSeqRef.current = expandDirRequest.seq;
       return;
     }
     // Wait for the refreshed tree if it has not rendered yet.
-    const target = findNodeByRelPath(tree, relPath);
+    const target = findNodeByRelPath(view.tree, relPath);
     if (!target || !target.isDir) return;
     handledExpandSeqRef.current = expandDirRequest.seq;
     // Do not expand when the active filter hides the target directory.
+    const visibleTree = rootData.get(rootKey)?.visibleTree ?? [];
     const visibleTarget = findNodeByRelPath(visibleTree, relPath);
     if (!visibleTarget || !visibleTarget.isDir) return;
     setExpandedDirs((prev) => {
       const next = { ...prev };
       let current = relPath;
       while (current) {
-        next[current] = true;
+        next[dirKeyOf(rootKey, current)] = true;
         const parent = parentDirOf(current);
         if (!parent || parent === current) break;
         current = parent;
       }
       return next;
     });
-  }, [expandDirRequest, folderPath, tree, visibleTree]);
+  }, [expandDirRequest, roots, rootData]);
 
   const normalizedActive = (activePath ?? "").replace(/\\/g, "/").toLowerCase();
-  const isActive = (relPath: string) => {
-    if (!folder) return false;
-    return (
-      joinFolderPath(folder.path, relPath).toLowerCase() === normalizedActive
-    );
-  };
+  const isActive = (root: FolderRoot, relPath: string) =>
+    joinFolderPath(root.path, relPath).toLowerCase() === normalizedActive;
 
-  const absoluteOf = (relPath: string) => {
-    if (!folder) return "";
-    const base = folder.path.replace(/[\\/]+$/, "");
+  const absoluteOf = (root: FolderRoot, relPath: string) => {
+    const base = root.path.replace(/[\\/]+$/, "");
     if (!relPath) return base;
     return `${base}/${relPath}`;
   };
@@ -375,49 +520,46 @@ function SidebarComponent({
     () => new Set(pinnedPaths.map(normalizeTreePath)),
     [pinnedPaths],
   );
-  const isPinned = (relPath: string) => {
-    if (!folder) return false;
-    return pinnedKeySet.has(
-      normalizeTreePath(`${folder.path.replace(/[\\/]+$/, "")}/${relPath}`),
+  const isPinned = (root: FolderRoot, relPath: string) =>
+    pinnedKeySet.has(
+      normalizeTreePath(absoluteOf(root, relPath)),
     );
-  };
-  const pinnedEntries = useMemo(() => {
-    if (!folder) return [];
-    const resolved = resolvePinnedEntries(tree, folder.path, pinnedPaths);
-    if (!trimmedFilter) return resolved;
-    const q = trimmedFilter.toLowerCase();
-    return resolved.filter((entry) =>
-      entry.node.name.toLowerCase().includes(q),
-    );
-  }, [folder, tree, pinnedPaths, trimmedFilter]);
 
-  const dragSourceNode = dragRelPath
-    ? findNodeByRelPath(tree, dragRelPath)
-    : null;
+  const dragSourceTree = dragRootKey ? treeOf(dragRootKey) : [];
+  const dragSourceNode =
+    dragRelPath && dragRootKey
+      ? findNodeByRelPath(dragSourceTree, dragRelPath)
+      : null;
   const dragSourceIsDirectory =
     dragKind === "dir" || dragSourceNode?.isDir === true;
 
   const clearDragState = () => {
     dragEndedAtRef.current = Date.now();
+    setDragRootKey(null);
     setDragRelPath(null);
     setDragKind(null);
-    setDropDirRel(null);
+    setDropTarget(null);
     setDropGap(null);
   };
 
-  const finishDropOn = (destRelDir: string) => {
+  const finishDropOn = (destRootKey: string, destRelDir: string) => {
+    const sourceRootKey = dragRootKey;
     const source = dragRelPath;
     const isDirectory =
       dragKind === "dir" ||
-      (source ? findNodeByRelPath(tree, source)?.isDir === true : false);
+      (sourceRootKey && source
+        ? findNodeByRelPath(treeOf(sourceRootKey), source)?.isDir === true
+        : false);
     clearDragState();
-    if (!source || isDirectory) return;
-    if (parentDirOf(source) === destRelDir) return;
-    onMovePath(source, destRelDir);
+    if (!source || !sourceRootKey || isDirectory) return;
+    if (sourceRootKey === destRootKey && parentDirOf(source) === destRelDir) {
+      return;
+    }
+    onMovePath({ rootKey: sourceRootKey, relPath: source }, { rootKey: destRootKey, destRelDir });
   };
 
-  const folderSortInfo = (relDir: string) => {
-    const abs = absoluteOf(relDir);
+  const folderSortInfo = (root: FolderRoot, relDir: string) => {
+    const abs = absoluteOf(root, relDir);
     return {
       absolutePath: abs,
       ...resolveFolderSortOrigin(
@@ -430,12 +572,15 @@ function SidebarComponent({
 
   const openSortMenu = (
     kind: "global" | "folder",
+    rootKey: string | undefined,
     relPath: string | undefined,
     trigger: HTMLButtonElement,
   ) => {
     const rect = trigger.getBoundingClientRect();
+    setRootMenu(null);
     setSortMenu({
       kind,
+      rootKey,
       relPath,
       trigger,
       anchor: {
@@ -455,12 +600,44 @@ function SidebarComponent({
     }
   };
 
+  const openRootMenu = (rootKey: string, trigger: HTMLButtonElement) => {
+    const rect = trigger.getBoundingClientRect();
+    setSortMenu(null);
+    setRootMenu({
+      rootKey,
+      trigger,
+      anchor: {
+        left: rect.left,
+        right: rect.right,
+        top: rect.top,
+        bottom: rect.bottom,
+      },
+    });
+  };
+
+  const closeRootMenu = (returnFocus = true) => {
+    const trigger = rootMenu?.trigger;
+    setRootMenu(null);
+    if (returnFocus) {
+      trigger?.focus();
+    }
+  };
+
+  const runRootMenuAction = (action: () => void) => {
+    const trigger = rootMenu?.trigger;
+    setRootMenu(null);
+    trigger?.focus();
+    action();
+  };
+
   const selectSortMenuItem = (
     mode: SidebarSortMode | null,
     isGlobal: boolean,
+    rootKey?: string,
     relPath?: string,
   ) => {
     const trigger = sortMenu?.trigger;
+    const menuRootKey = rootKey ?? sortMenu?.rootKey;
     setSortMenu(null);
     trigger?.focus();
     if (isGlobal) {
@@ -469,8 +646,10 @@ function SidebarComponent({
       }
       return;
     }
-    if (relPath === undefined) return;
-    const abs = absoluteOf(relPath);
+    if (relPath === undefined || !menuRootKey) return;
+    const root = findRootByKey(menuRootKey);
+    if (!root) return;
+    const abs = absoluteOf(root, relPath);
     if (mode === null) {
       if (getFolderOverride(normalizedPrefs, abs) !== undefined) {
         onSetFolderSortOverride(abs, null);
@@ -533,6 +712,39 @@ function SidebarComponent({
     buttons[nextIndex]?.focus();
   };
 
+  const handleRootMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeRootMenu(true);
+      return;
+    }
+    if (
+      e.key !== "ArrowDown" &&
+      e.key !== "ArrowUp" &&
+      e.key !== "Home" &&
+      e.key !== "End"
+    ) {
+      return;
+    }
+    e.preventDefault();
+    const buttons = Array.from(
+      rootMenuRef.current?.querySelectorAll<HTMLButtonElement>(
+        'button[role="menuitem"]:not(:disabled)',
+      ) ?? [],
+    );
+    if (buttons.length === 0) return;
+    const currentIndex = buttons.indexOf(
+      document.activeElement as HTMLButtonElement,
+    );
+    let nextIndex = currentIndex;
+    if (e.key === "Home") nextIndex = 0;
+    else if (e.key === "End") nextIndex = buttons.length - 1;
+    else if (e.key === "ArrowDown") nextIndex = (currentIndex + 1) % buttons.length;
+    else nextIndex = (currentIndex - 1 + buttons.length) % buttons.length;
+    buttons[nextIndex]?.focus();
+  };
+
   useEffect(() => {
     if (!sortMenu) return;
     const menu = sortMenuRef.current;
@@ -547,6 +759,16 @@ function SidebarComponent({
     );
     (checked ?? buttons[0])?.focus();
   }, [sortMenu]);
+
+  useEffect(() => {
+    if (!rootMenu) return;
+    const menu = rootMenuRef.current;
+    if (!menu) return;
+    const first = menu.querySelector<HTMLButtonElement>(
+      'button[role="menuitem"]:not(:disabled)',
+    );
+    first?.focus();
+  }, [rootMenu]);
 
   useEffect(() => {
     if (!sortMenu) return;
@@ -572,17 +794,47 @@ function SidebarComponent({
     };
   }, [sortMenu]);
 
+  useEffect(() => {
+    if (!rootMenu) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (rootMenuRef.current?.contains(target) ||
+          rootMenu.trigger.contains(target))
+      ) {
+        return;
+      }
+      setRootMenu(null);
+    };
+    const closeForViewport = () => setRootMenu(null);
+    document.addEventListener("mousedown", handlePointerDown, true);
+    window.addEventListener("resize", closeForViewport);
+    window.addEventListener("scroll", closeForViewport, true);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown, true);
+      window.removeEventListener("resize", closeForViewport);
+      window.removeEventListener("scroll", closeForViewport, true);
+    };
+  }, [rootMenu]);
+
   const startRowDrag = (
     e: React.DragEvent<HTMLDivElement>,
+    rootKey: string,
     relPath: string,
     kind: "dir" | "file",
   ) => {
+    const root = findRootByKey(rootKey);
+    setDragRootKey(rootKey);
     setDragRelPath(relPath);
     setDragKind(kind);
-    setDropDirRel(null);
+    setDropTarget(null);
     setDropGap(null);
     e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", relPath);
+    e.dataTransfer.setData(
+      "text/plain",
+      root ? absoluteOf(root, relPath) : relPath,
+    );
   };
 
   /** Upper/lower quarter of a folder row (or half of a file row) is a gap. */
@@ -602,14 +854,23 @@ function SidebarComponent({
   };
 
   const handleGapDrop = (
+    targetRootKey: string,
     targetNode: FileNode,
     position: "before" | "after",
     sourceFallback?: string,
   ) => {
+    const sourceRootKey = dragRootKey;
     const source = dragRelPath ?? sourceFallback ?? null;
+    if (sourceRootKey !== targetRootKey) {
+      // Cross-root gaps are ignored (manual order is per root).
+      clearDragState();
+      return;
+    }
     clearDragState();
-    if (!source) return;
+    if (!source || !sourceRootKey) return;
     if (source === targetNode.relPath) return;
+    const root = findRootByKey(sourceRootKey);
+    if (!root) return;
     const sourceParent = parentDirOf(source);
     const targetParent = parentDirOf(targetNode.relPath);
     if (sourceParent !== targetParent) {
@@ -626,7 +887,7 @@ function SidebarComponent({
       });
       return;
     }
-    const info = folderSortInfo(sourceParent);
+    const info = folderSortInfo(root, sourceParent);
     if (info.effective !== "manual") {
       pushToast({
         message: `当前目录使用「${SORT_MODE_LABEL[info.effective]}」自动排序，切换到手动排序后才能调整顺序`,
@@ -634,6 +895,7 @@ function SidebarComponent({
       });
       return;
     }
+    const tree = treeOf(sourceRootKey);
     const children = findDirChildren(tree, sourceParent);
     if (!children) return;
     const sourceNode = children.find(
@@ -659,19 +921,20 @@ function SidebarComponent({
     onSetManualSortOrder(info.absolutePath, next);
   };
 
-  const toggleDir = (dirKey: string) => {
-    setExpandedDirs((prev) => ({ ...prev, [dirKey]: !prev[dirKey] }));
+  const toggleDir = (key: string) => {
+    setExpandedDirs((prev) => ({ ...prev, [key]: !prev[key] }));
   };
-
-  // A different folder starts from a clean, fully collapsed tree.
-  useEffect(() => {
-    setExpandedDirs({});
-  }, [folderPath]);
 
   // Reveal the active document by opening only its ancestor chain.
   useEffect(() => {
-    if (!folderPath || !activePath) return;
-    const root = folderPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!activePath || roots.length === 0) return;
+    const owner = findRootForPath(
+      roots.map((view) => view.root),
+      activePath,
+    );
+    if (!owner) return;
+    const rootKey = rootKeyOf(owner.path);
+    const root = owner.path.replace(/\\/g, "/").replace(/\/+$/, "");
     const active = activePath.replace(/\\/g, "/");
     if (!active.toLowerCase().startsWith(`${root.toLowerCase()}/`)) return;
     // Keep the real casing: relPath keys come from the scanned tree.
@@ -682,16 +945,23 @@ function SidebarComponent({
     const ancestors: Record<string, boolean> = {};
     for (const segment of segments) {
       prefix = prefix ? `${prefix}/${segment}` : segment;
-      ancestors[prefix] = true;
+      ancestors[dirKeyOf(rootKey, prefix)] = true;
     }
     setExpandedDirs((prev) => ({ ...prev, ...ancestors }));
-  }, [folderPath, activePath]);
+  }, [roots, activePath]);
 
-  const startCreate = (parent: string, kind: "file" | "folder") => {
-    setCreating({ parent, kind });
+  const startCreate = (
+    rootKey: string,
+    parent: string,
+    kind: "file" | "folder",
+  ) => {
+    setCreating({ rootKey, parent, kind });
     setCreateValue("");
     if (parent) {
-      setExpandedDirs((prev) => ({ ...prev, [parent]: true }));
+      setExpandedDirs((prev) => ({
+        ...prev,
+        [dirKeyOf(rootKey, parent)]: true,
+      }));
     }
   };
 
@@ -706,7 +976,7 @@ function SidebarComponent({
     if (!target) return;
     cancelCreate();
     if (!trimmed) return;
-    onCreateEntry(target.parent, trimmed, target.kind);
+    onCreateEntry(target.rootKey, target.parent, trimmed, target.kind);
   };
 
   const renderCreateRow = (depth: number) => (
@@ -736,31 +1006,52 @@ function SidebarComponent({
     </div>
   );
 
-  const commitRename = (relPath: string) => {
+  const commitRename = (rootKey: string, relPath: string) => {
     const trimmed = renameValue.trim();
-    setRenamingPath(null);
+    setRenamingKey(null);
     if (!trimmed) return;
     const oldName = baseNameOf(relPath);
     if (trimmed === oldName) return;
-    onRenamePath(relPath, trimmed);
+    onRenamePath(rootKey, relPath, trimmed);
   };
 
-  const renderNodes = (nodes: FileNode[], depth = 0) =>
+  const isDropIntoDir = (rootKey: string, relPath: string) =>
+    dropTarget?.type === "dir" &&
+    dropTarget.rootKey === rootKey &&
+    dropTarget.relPath === relPath;
+
+  const isDropRoot = (rootKey: string) =>
+    dropTarget?.type === "root" && dropTarget.rootKey === rootKey;
+
+  const showRootDropFor = (rootKey: string) =>
+    !!dragRelPath &&
+    !!dragRootKey &&
+    !dragSourceIsDirectory &&
+    (dragRootKey !== rootKey || parentDirOf(dragRelPath) !== "");
+
+  const renderNodes = (ctx: RootCtx, nodes: FileNode[], depth = 0) =>
     nodes.map((node) => {
-      const isRenaming = renamingPath === node.relPath;
+      const rowKey = dirKeyOf(ctx.rootKey, node.relPath);
+      const isRenaming = renamingKey === rowKey;
 
       if (node.isDir) {
-        const isCollapsed = !expandedDirs[node.relPath] && !trimmedFilter;
-        const sortInfo = folderSortInfo(node.relPath);
+        const isCollapsed = !expandedDirs[rowKey] && !trimmedFilter;
+        const sortInfo = folderSortInfo(ctx.root, node.relPath);
         const sortAria = sortInfo.ownOverride
           ? `排序：${SORT_MODE_SHORT_LABEL[sortInfo.effective]}（独立）`
           : sortInfo.inherited
             ? `排序：${SORT_MODE_SHORT_LABEL[sortInfo.inherited.mode]}（跟随上级 ${baseNameOf(sortInfo.inherited.fromPath)}）`
             : `排序：${SORT_MODE_SHORT_LABEL[sortInfo.effective]}（跟随全局）`;
         const gapClass =
-          dropGap?.relPath === node.relPath ? ` drop-${dropGap.position}` : "";
+          dropGap &&
+          dropGap.rootKey === ctx.rootKey &&
+          dropGap.relPath === node.relPath
+            ? ` drop-${dropGap.position}`
+            : "";
         const menuAnchor =
-          sortMenu?.kind === "folder" && sortMenu.relPath === node.relPath
+          sortMenu?.kind === "folder" &&
+          sortMenu.rootKey === ctx.rootKey &&
+          sortMenu.relPath === node.relPath
             ? " sort-menu-anchor"
             : "";
         const externalInto =
@@ -774,52 +1065,82 @@ function SidebarComponent({
             ? ` external-drop-${externalDropTarget.position}`
             : "";
         return (
-          <div key={`d:${node.relPath}`} className="tree-branch">
+          <div key={`d:${rowKey}`} className="tree-branch">
             <div
               className={`tree-row-wrap dir-row${
-                dropDirRel === node.relPath ? " drag-over" : ""
-              }${dragRelPath === node.relPath ? " dragging" : ""}${gapClass}${menuAnchor}${externalInto}${externalGap}`}
+                isDropIntoDir(ctx.rootKey, node.relPath) ? " drag-over" : ""
+              }${dragRootKey === ctx.rootKey && dragRelPath === node.relPath ? " dragging" : ""}${gapClass}${menuAnchor}${externalInto}${externalGap}`}
               data-rel-path={node.relPath}
               data-row-kind="dir"
               style={{ paddingLeft: `${8 + depth * 14}px` }}
               draggable={!isRenaming}
               onDragStart={(e) => {
                 if (isRenaming) return;
-                startRowDrag(e, node.relPath, "dir");
+                startRowDrag(e, ctx.rootKey, node.relPath, "dir");
               }}
               onDragEnd={clearDragState}
               onDragOver={(e) => {
-                if (!dragRelPath) return;
+                if (!dragRelPath || !dragRootKey) return;
+                const sameRoot = dragRootKey === ctx.rootKey;
+                const self = sameRoot && dragRelPath === node.relPath;
                 const position = gapPositionFor(e, node);
                 if (dragSourceIsDirectory) {
-                  if (!position || dragRelPath === node.relPath) {
-                    setDropGap((prev) => (prev ? null : prev));
-                    if (dropDirRel === node.relPath) setDropDirRel(null);
+                  if (!sameRoot || self || !position) {
+                    if (isDropIntoDir(ctx.rootKey, node.relPath)) {
+                      setDropTarget(null);
+                    }
+                    if (
+                      dropGap &&
+                      dropGap.rootKey === ctx.rootKey &&
+                      dropGap.relPath === node.relPath
+                    ) {
+                      setDropGap(null);
+                    }
                     return;
                   }
                   e.preventDefault();
                   e.stopPropagation();
                   e.dataTransfer.dropEffect = "move";
-                  if (dropDirRel !== null) setDropDirRel(null);
+                  if (dropTarget !== null) setDropTarget(null);
                   setDropGap((prev) =>
-                    prev?.relPath === node.relPath &&
+                    prev &&
+                    prev.rootKey === ctx.rootKey &&
+                    prev.relPath === node.relPath &&
                     prev.position === position
                       ? prev
-                      : { relPath: node.relPath, position },
+                      : { rootKey: ctx.rootKey, relPath: node.relPath, position },
                   );
                   return;
                 }
-                if (position) {
-                  if (dragRelPath === node.relPath) return;
+                if (!sameRoot) {
+                  // Cross-root file drags ignore gaps; the row body is an
+                  // "into folder" target for the other root.
                   e.preventDefault();
                   e.stopPropagation();
                   e.dataTransfer.dropEffect = "move";
-                  if (dropDirRel !== null) setDropDirRel(null);
+                  setDropGap((prev) => (prev ? null : prev));
+                  if (!isDropIntoDir(ctx.rootKey, node.relPath)) {
+                    setDropTarget({
+                      type: "dir",
+                      rootKey: ctx.rootKey,
+                      relPath: node.relPath,
+                    });
+                  }
+                  return;
+                }
+                if (self) return;
+                if (position) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dropTarget !== null) setDropTarget(null);
                   setDropGap((prev) =>
-                    prev?.relPath === node.relPath &&
+                    prev &&
+                    prev.rootKey === ctx.rootKey &&
+                    prev.relPath === node.relPath &&
                     prev.position === position
                       ? prev
-                      : { relPath: node.relPath, position },
+                      : { rootKey: ctx.rootKey, relPath: node.relPath, position },
                   );
                   return;
                 }
@@ -828,34 +1149,50 @@ function SidebarComponent({
                 e.preventDefault();
                 e.stopPropagation();
                 e.dataTransfer.dropEffect = "move";
-                if (dropDirRel !== node.relPath) setDropDirRel(node.relPath);
+                if (!isDropIntoDir(ctx.rootKey, node.relPath)) {
+                  setDropTarget({
+                    type: "dir",
+                    rootKey: ctx.rootKey,
+                    relPath: node.relPath,
+                  });
+                }
               }}
               onDragLeave={(e) => {
                 if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                  setDropDirRel((prev) =>
-                    prev === node.relPath ? null : prev,
+                  setDropTarget((prev) =>
+                    prev?.type === "dir" &&
+                    prev.rootKey === ctx.rootKey &&
+                    prev.relPath === node.relPath
+                      ? null
+                      : prev,
                   );
                   setDropGap((prev) =>
-                    prev?.relPath === node.relPath ? null : prev,
+                    prev &&
+                    prev.rootKey === ctx.rootKey &&
+                    prev.relPath === node.relPath
+                      ? null
+                      : prev,
                   );
                 }
               }}
               onDrop={(e) => {
-                if (!dragRelPath) return;
+                if (!dragRelPath || !dragRootKey) return;
+                const sameRoot = dragRootKey === ctx.rootKey;
                 const position = gapPositionFor(e, node);
-                if (dragSourceIsDirectory && !position) {
-                  // Folder sources never move into a folder body: no
-                  // preventDefault, highlight or move; finishDropOn clears the
-                  // drag and returns without invoking onMovePath.
-                  finishDropOn(node.relPath);
+                if (dragSourceIsDirectory && (!sameRoot || !position)) {
+                  // Folder sources never move into a folder body: finishDropOn
+                  // clears the drag and returns without invoking onMovePath.
+                  finishDropOn(ctx.rootKey, node.relPath);
                   return;
                 }
                 e.preventDefault();
                 e.stopPropagation();
-                if (position) {
-                  handleGapDrop(node, position, dragRelPath);
+                if (!sameRoot) {
+                  finishDropOn(ctx.rootKey, node.relPath);
+                } else if (position) {
+                  handleGapDrop(ctx.rootKey, node, position, dragRelPath);
                 } else {
-                  finishDropOn(node.relPath);
+                  finishDropOn(ctx.rootKey, node.relPath);
                 }
               }}
             >
@@ -866,12 +1203,12 @@ function SidebarComponent({
                   value={renameValue}
                   autoFocus
                   onChange={(e) => setRenameValue(e.target.value)}
-                  onBlur={() => commitRename(node.relPath)}
+                  onBlur={() => commitRename(ctx.rootKey, node.relPath)}
                   onKeyDown={(e) => {
                     // Enter that confirms an IME candidate must not commit.
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (e.key === "Enter") commitRename(node.relPath);
-                    if (e.key === "Escape") setRenamingPath(null);
+                    if (e.key === "Enter") commitRename(ctx.rootKey, node.relPath);
+                    if (e.key === "Escape") setRenamingKey(null);
                   }}
                 />
               ) : (
@@ -879,7 +1216,7 @@ function SidebarComponent({
                   <button
                     type="button"
                     className="tree-row dir"
-                    onClick={() => toggleDir(node.relPath)}
+                    onClick={() => toggleDir(rowKey)}
                     title={node.relPath}
                   >
                     <span className="tree-chevron">
@@ -899,11 +1236,9 @@ function SidebarComponent({
                       aria-label={`查看「${node.name}」的评论`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (folder) {
-                          onShowFolderComments?.(
-                            joinFolderPath(folder.path, node.relPath),
-                          );
-                        }
+                        onShowFolderComments?.(
+                          joinFolderPath(ctx.root.path, node.relPath),
+                        );
                       }}
                     >
                       <MessageSquare size={12} />
@@ -918,16 +1253,23 @@ function SidebarComponent({
                       aria-haspopup="menu"
                       aria-expanded={
                         sortMenu?.kind === "folder" &&
+                        sortMenu.rootKey === ctx.rootKey &&
                         sortMenu.relPath === node.relPath
                       }
                       onKeyDown={(e) => {
                         if (e.key === "ArrowDown") {
                           e.preventDefault();
                           e.stopPropagation();
-                          openSortMenu("folder", node.relPath, e.currentTarget);
+                          openSortMenu(
+                            "folder",
+                            ctx.rootKey,
+                            node.relPath,
+                            e.currentTarget,
+                          );
                         } else if (
                           e.key === "Escape" &&
                           sortMenu?.kind === "folder" &&
+                          sortMenu.rootKey === ctx.rootKey &&
                           sortMenu.relPath === node.relPath
                         ) {
                           closeSortMenu(true);
@@ -935,7 +1277,12 @@ function SidebarComponent({
                       }}
                       onClick={(e) => {
                         e.stopPropagation();
-                        openSortMenu("folder", node.relPath, e.currentTarget);
+                        openSortMenu(
+                          "folder",
+                          ctx.rootKey,
+                          node.relPath,
+                          e.currentTarget,
+                        );
                       }}
                     >
                       <SortModeIcon mode={sortInfo.effective} size={12} />
@@ -948,7 +1295,7 @@ function SidebarComponent({
                       title="在此新建文档"
                       onClick={(e) => {
                         e.stopPropagation();
-                        startCreate(node.relPath, "file");
+                        startCreate(ctx.rootKey, node.relPath, "file");
                       }}
                     >
                       <FilePlus2 size={12} />
@@ -958,7 +1305,7 @@ function SidebarComponent({
                       title="重命名文件夹"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setRenamingPath(node.relPath);
+                        setRenamingKey(rowKey);
                         setRenameValue(node.name);
                       }}
                     >
@@ -969,7 +1316,7 @@ function SidebarComponent({
                       title="移入回收站"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onTrashPath(node.relPath, true);
+                        onTrashPath(ctx.rootKey, node.relPath, true);
                       }}
                     >
                       <Trash2 size={12} />
@@ -980,40 +1327,46 @@ function SidebarComponent({
             </div>
             {!isCollapsed &&
               ((node.children && node.children.length > 0) ||
-                creating?.parent === node.relPath) && (
+                (creating?.rootKey === ctx.rootKey &&
+                  creating.parent === node.relPath)) && (
                 <div
                   className="tree-children"
                   style={
                     { "--guide-left": `${17 + depth * 14}px` } as CSSProperties
                   }
                 >
-                  {creating?.parent === node.relPath &&
+                  {creating?.rootKey === ctx.rootKey &&
+                    creating.parent === node.relPath &&
                     renderCreateRow(depth + 1)}
-                  {node.children && renderNodes(node.children, depth + 1)}
+                  {node.children && renderNodes(ctx, node.children, depth + 1)}
                 </div>
               )}
           </div>
         );
       }
 
-      const active = isActive(node.relPath);
+      const active = isActive(ctx.root, node.relPath);
       const linkState = fileLinkState(node);
       const externalGap =
         externalDropTarget?.kind === "gap" &&
         externalDropTarget.relPath === node.relPath
           ? ` external-drop-${externalDropTarget.position}`
           : "";
+      const isDraggingSelf =
+        dragRootKey === ctx.rootKey && dragRelPath === node.relPath;
+      const gapHere =
+        dropGap &&
+        dropGap.rootKey === ctx.rootKey &&
+        dropGap.relPath === node.relPath;
       return (
         <div
-          key={`f:${node.relPath}`}
+          key={`f:${rowKey}`}
           className={`tree-row-wrap file-row ${active ? "active" : ""}${
-            isPinned(node.relPath) ? " is-pinned" : ""
+            isPinned(ctx.root, node.relPath) ? " is-pinned" : ""
           }${linkState === "symlink" ? " is-symlink" : ""}${
             linkState === "broken" ? " is-broken-link" : ""
-          }${dragRelPath === node.relPath ? " dragging" : ""}${
-            dropGap?.relPath === node.relPath
-              ? ` drop-${dropGap.position}`
-              : ""
+          }${isDraggingSelf ? " dragging" : ""}${
+            gapHere ? ` drop-${dropGap!.position}` : ""
           }${externalGap}`}
           data-rel-path={node.relPath}
           data-row-kind="file"
@@ -1021,35 +1374,50 @@ function SidebarComponent({
           draggable={!isRenaming}
           onDragStart={(e) => {
             if (isRenaming) return;
-            startRowDrag(e, node.relPath, "file");
+            startRowDrag(e, ctx.rootKey, node.relPath, "file");
           }}
           onDragEnd={clearDragState}
           onDragOver={(e) => {
-            if (!dragRelPath || dragRelPath === node.relPath) return;
+            if (
+              !dragRelPath ||
+              !dragRootKey ||
+              dragRootKey !== ctx.rootKey ||
+              dragRelPath === node.relPath
+            ) {
+              return;
+            }
             const position = gapPositionFor(e, node) ?? "after";
             e.preventDefault();
             e.stopPropagation();
             e.dataTransfer.dropEffect = "move";
-            if (dropDirRel !== null) setDropDirRel(null);
+            if (dropTarget !== null) setDropTarget(null);
             setDropGap((prev) =>
-              prev?.relPath === node.relPath && prev.position === position
+              prev &&
+              prev.rootKey === ctx.rootKey &&
+              prev.relPath === node.relPath &&
+              prev.position === position
                 ? prev
-                : { relPath: node.relPath, position },
+                : { rootKey: ctx.rootKey, relPath: node.relPath, position },
             );
           }}
           onDragLeave={(e) => {
             if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
               setDropGap((prev) =>
-                prev?.relPath === node.relPath ? null : prev,
+                prev &&
+                prev.rootKey === ctx.rootKey &&
+                prev.relPath === node.relPath
+                  ? null
+                  : prev,
               );
             }
           }}
           onDrop={(e) => {
-            if (!dragRelPath) return;
+            if (!dragRelPath || !dragRootKey) return;
+            if (dragRootKey !== ctx.rootKey) return;
             e.preventDefault();
             e.stopPropagation();
             const position = gapPositionFor(e, node) ?? "after";
-            handleGapDrop(node, position, dragRelPath);
+            handleGapDrop(ctx.rootKey, node, position, dragRelPath);
           }}
         >
           {isRenaming ? (
@@ -1059,12 +1427,12 @@ function SidebarComponent({
               value={renameValue}
               autoFocus
               onChange={(e) => setRenameValue(e.target.value)}
-              onBlur={() => commitRename(node.relPath)}
+              onBlur={() => commitRename(ctx.rootKey, node.relPath)}
               onKeyDown={(e) => {
                 // Enter that confirms an IME candidate must not commit.
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === "Enter") commitRename(node.relPath);
-                if (e.key === "Escape") setRenamingPath(null);
+                if (e.key === "Enter") commitRename(ctx.rootKey, node.relPath);
+                if (e.key === "Escape") setRenamingKey(null);
               }}
             />
           ) : (
@@ -1082,7 +1450,7 @@ function SidebarComponent({
                     pushToast({ message: decision.message, type: "warning" });
                     return;
                   }
-                  onSelectFile(node.relPath, decision.split);
+                  onSelectFile(ctx.rootKey, node.relPath, decision.split);
                 }}
                 title={fileRowTitle(node)}
               >
@@ -1093,16 +1461,18 @@ function SidebarComponent({
               <div className="tree-row-actions">
                 <button
                   type="button"
-                  title={isPinned(node.relPath) ? "取消置顶" : "置顶文档"}
+                  title={
+                    isPinned(ctx.root, node.relPath) ? "取消置顶" : "置顶文档"
+                  }
                   onClick={(e) => {
                     e.stopPropagation();
                     onTogglePinned(
-                      absoluteOf(node.relPath),
-                      !isPinned(node.relPath),
+                      absoluteOf(ctx.root, node.relPath),
+                      !isPinned(ctx.root, node.relPath),
                     );
                   }}
                 >
-                  {isPinned(node.relPath) ? (
+                  {isPinned(ctx.root, node.relPath) ? (
                     <PinOff size={12} />
                   ) : (
                     <Pin size={12} />
@@ -1113,7 +1483,7 @@ function SidebarComponent({
                   title="重命名"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setRenamingPath(node.relPath);
+                    setRenamingKey(rowKey);
                     setRenameValue(node.name);
                   }}
                 >
@@ -1124,7 +1494,7 @@ function SidebarComponent({
                   title="移入回收站"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onTrashPath(node.relPath, false);
+                    onTrashPath(ctx.rootKey, node.relPath, false);
                   }}
                 >
                   <Trash2 size={12} />
@@ -1136,82 +1506,386 @@ function SidebarComponent({
       );
     });
 
+  const renderRootBody = (ctx: RootCtx) => {
+    const { view, rootKey, tree, data } = ctx;
+    if (view.loading && tree.length === 0) {
+      return (
+        <div className="tree-empty">
+          <p>正在读取文件夹…</p>
+        </div>
+      );
+    }
+    const hasRootCreate =
+      creating?.rootKey === rootKey && creating.parent === "";
+    return (
+      <>
+        {view.error && (
+          <div className="tree-empty root-error">
+            <p>无法读取此文件夹：{view.error}</p>
+          </div>
+        )}
+        {hasRootCreate && renderCreateRow(0)}
+        {showRootDropFor(rootKey) && (
+          <div
+            className={`tree-root-drop${isDropRoot(rootKey) ? " drag-over" : ""}`}
+            onDragOver={(e) => {
+              if (!dragRelPath || !dragRootKey || dragSourceIsDirectory) return;
+              if (dragRootKey === rootKey && parentDirOf(dragRelPath) === "") {
+                return;
+              }
+              e.preventDefault();
+              e.stopPropagation();
+              e.dataTransfer.dropEffect = "move";
+              setDropGap((prev) => (prev ? null : prev));
+              if (!isDropRoot(rootKey)) {
+                setDropTarget({ type: "root", rootKey });
+              }
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDropTarget((prev) =>
+                  prev?.type === "root" && prev.rootKey === rootKey
+                    ? null
+                    : prev,
+                );
+              }
+            }}
+            onDrop={(e) => {
+              if (!dragRelPath || !dragRootKey || dragSourceIsDirectory) return;
+              e.preventDefault();
+              e.stopPropagation();
+              finishDropOn(rootKey, "");
+            }}
+          >
+            拖到此处移到文件夹根目录
+          </div>
+        )}
+        {data.pinnedEntries.length > 0 && (
+          <div className="tree-pinned-section">
+            <div className="tree-pinned-heading">
+              <Pin size={11} />
+              <span>置顶</span>
+            </div>
+            {data.pinnedEntries.map(({ node, absolutePath }) => {
+              const active = isActive(ctx.root, node.relPath);
+              const linkState = fileLinkState(node);
+              return (
+                <div
+                  key={`p:${node.relPath}`}
+                  className={`tree-row-wrap file-row pinned-row${
+                    active ? " active" : ""
+                  }${linkState === "symlink" ? " is-symlink" : ""}${
+                    linkState === "broken" ? " is-broken-link" : ""
+                  }`}
+                >
+                  <button
+                    type="button"
+                    className={`tree-row file ${active ? "active" : ""}`}
+                    onClick={(e) => {
+                      const decision = decideFileRowClick(node, {
+                        split: e.ctrlKey || e.metaKey,
+                      });
+                      if (decision.kind === "blocked") {
+                        pushToast({
+                          message: decision.message,
+                          type: "warning",
+                        });
+                        return;
+                      }
+                      onSelectFile(ctx.rootKey, node.relPath, decision.split);
+                    }}
+                    title={fileRowTitle(node, { pinned: true })}
+                  >
+                    <Pin size={11} className="pin-mark" />
+                    <FileBadge ext={node.fileType} />
+                    <span className="tree-label">{node.name}</span>
+                    <FileLinkBadge node={node} />
+                  </button>
+                  <div className="tree-row-actions">
+                    <button
+                      type="button"
+                      title="取消置顶"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTogglePinned(absolutePath, false);
+                      }}
+                    >
+                      <PinOff size={12} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {data.sortedTree.length > 0 ? (
+          renderNodes(ctx, data.sortedTree)
+        ) : view.error && tree.length === 0 ? null : (
+          <div className="tree-empty">
+            <p>{trimmedFilter ? "没有匹配的文件" : "此文件夹为空"}</p>
+          </div>
+        )}
+      </>
+    );
+  };
+
+  const renderSingleRootHeader = (root: FolderRoot, rootKey: string) => (
+    <div className="sidebar-head">
+      <span className="sidebar-head-title" title={root.path}>
+        <FolderOpen size={14} />
+        <span className="sidebar-head-name">{root.name}</span>
+      </span>
+      <span className="sidebar-head-actions">
+        <button
+          type="button"
+          className="icon-btn subtle"
+          title="在此文件夹新建文档"
+          onClick={() => startCreate(rootKey, "", "file")}
+        >
+          <FilePlus size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn subtle"
+          title="新建文件夹"
+          onClick={() => startCreate(rootKey, "", "folder")}
+        >
+          <FolderPlus size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn subtle"
+          title={labelWithShortcut("打开文件", openFileShortcut)}
+          onClick={onOpenFile}
+        >
+          <FilePlus2 size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn subtle"
+          title={labelWithShortcut("添加文件夹", openFolderShortcut)}
+          onClick={onAddFolder}
+        >
+          <FolderOpen size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn subtle"
+          title="刷新文件列表"
+          onClick={() => onRefreshFolder(rootKey)}
+        >
+          <RefreshCw size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn subtle"
+          title="关闭文件夹（不删除本地文件）"
+          onClick={() => onRemoveRoot(rootKey)}
+        >
+          <X size={14} />
+        </button>
+      </span>
+    </div>
+  );
+
+  const renderMultiRootHeader = () => (
+    <div className="sidebar-head">
+      <span className="sidebar-head-title" title={`${roots.length} 个文件夹`}>
+        <FolderOpen size={14} />
+        <span className="sidebar-head-name">{roots.length} 个文件夹</span>
+      </span>
+      <span className="sidebar-head-actions">
+        <button
+          type="button"
+          className="icon-btn subtle"
+          title={labelWithShortcut("打开文件", openFileShortcut)}
+          onClick={onOpenFile}
+        >
+          <FilePlus2 size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn subtle"
+          title={labelWithShortcut("添加文件夹", openFolderShortcut)}
+          onClick={onAddFolder}
+        >
+          <FolderOpen size={14} />
+        </button>
+      </span>
+    </div>
+  );
+
+  const renderRootMenu = () => {
+    if (!rootMenu) return null;
+    const root = findRootByKey(rootMenu.rootKey);
+    if (!root) return null;
+    const rootKey = rootMenu.rootKey;
+    const menuLeft = Math.max(
+      8,
+      Math.min(rootMenu.anchor.left, Math.max(8, window.innerWidth - 240)),
+    );
+    const menuTop = Math.max(
+      8,
+      Math.min(rootMenu.anchor.bottom + 4, Math.max(8, window.innerHeight - 300)),
+    );
+    return createPortal(
+      <div
+        ref={rootMenuRef}
+        className="sort-menu root-menu"
+        role="menu"
+        aria-label="文件夹操作"
+        style={{
+          position: "fixed",
+          left: menuLeft,
+          top: menuTop,
+          zIndex: 1000,
+        }}
+        onKeyDown={handleRootMenuKeyDown}
+      >
+        <button
+          type="button"
+          role="menuitem"
+          className="sort-menu-item root-menu-item"
+          onClick={() =>
+            runRootMenuAction(() => onToggleRootPinned(rootKey, !root.pinned))
+          }
+        >
+          {root.pinned ? <PinOff size={13} /> : <Pin size={13} />}
+          <span>{root.pinned ? "取消固定" : "固定到顶部"}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="sort-menu-item root-menu-item"
+          onClick={() =>
+            runRootMenuAction(() => startCreate(rootKey, "", "file"))
+          }
+        >
+          <FilePlus2 size={13} />
+          <span>新建文档</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="sort-menu-item root-menu-item"
+          onClick={() =>
+            runRootMenuAction(() => startCreate(rootKey, "", "folder"))
+          }
+        >
+          <FolderPlus size={13} />
+          <span>新建文件夹</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="sort-menu-item root-menu-item"
+          onClick={() =>
+            runRootMenuAction(() => onRefreshFolder(rootKey))
+          }
+        >
+          <RefreshCw size={13} />
+          <span>刷新</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="sort-menu-item root-menu-item"
+          onClick={() =>
+            runRootMenuAction(() => onRevealRoot?.(rootKey))
+          }
+        >
+          <FolderOpen size={13} />
+          <span>在资源管理器中显示</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="sort-menu-item root-menu-item"
+          onClick={() =>
+            runRootMenuAction(() => onExportRootZip?.(rootKey))
+          }
+        >
+          <Archive size={13} />
+          <span>导出文件夹为 ZIP…</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="sort-menu-item root-menu-item"
+          onClick={() =>
+            runRootMenuAction(() => onCleanupUnusedAssets(rootKey))
+          }
+        >
+          <ImageOff size={13} />
+          <span>清理未使用图片…</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="sort-menu-item root-menu-item"
+          onClick={() =>
+            runRootMenuAction(() => onShowFolderComments?.(root.path))
+          }
+        >
+          <MessageSquare size={13} />
+          <span>查看此文件夹的评论</span>
+        </button>
+        <div className="sort-menu-divider" role="separator" />
+        <button
+          type="button"
+          role="menuitem"
+          className="sort-menu-item root-menu-item is-destructive"
+          onClick={() => runRootMenuAction(() => onRemoveRoot(rootKey))}
+        >
+          <Trash2 size={13} />
+          <span>移除文件夹…</span>
+        </button>
+      </div>,
+      document.body,
+    );
+  };
+
   return (
     <aside
       className={`sidebar${externalDropActive ? " external-drop-active" : ""}${
         externalDropTarget?.kind === "root" ? " external-drop-root" : ""
       }${dragRelPath !== null ? " internal-drag-active" : ""}`}
       data-internal-drag={dragRelPath !== null ? "true" : undefined}
+      data-root-key={singleRootKey ?? undefined}
       style={width ? { width, minWidth: width, flex: "0 0 auto" } : undefined}
     >
-      <div className="sidebar-head">
-        <span className="sidebar-head-title" title={folder?.path ?? "未打开文件夹"}>
-          {folder ? <FolderOpen size={14} /> : <Folder size={14} />}
-          <span className="sidebar-head-name">
-            {folder ? folder.name : "最近打开"}
+      {isMultiRoot ? (
+        renderMultiRootHeader()
+      ) : singleRoot && singleRootKey ? (
+        renderSingleRootHeader(singleRoot, singleRootKey)
+      ) : (
+        <div className="sidebar-head">
+          <span className="sidebar-head-title" title="未打开文件夹">
+            <Folder size={14} />
+            <span className="sidebar-head-name">最近打开</span>
           </span>
-        </span>
-        <span className="sidebar-head-actions">
-          {folder && (
-            <>
-              <button
-                type="button"
-                className="icon-btn subtle"
-                title="在此文件夹新建文档"
-                onClick={() => startCreate("", "file")}
-              >
-                <FilePlus size={14} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn subtle"
-                title="新建文件夹"
-                onClick={() => startCreate("", "folder")}
-              >
-                <FolderPlus size={14} />
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="icon-btn subtle"
-            title={labelWithShortcut("打开文件", openFileShortcut)}
-            onClick={onOpenFile}
-          >
-            <FilePlus2 size={14} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn subtle"
-            title={labelWithShortcut("打开文件夹", openFolderShortcut)}
-            onClick={onOpenFolder}
-          >
-            <FolderOpen size={14} />
-          </button>
-          {folder && (
+          <span className="sidebar-head-actions">
             <button
               type="button"
               className="icon-btn subtle"
-              title="刷新文件列表"
-              onClick={onRefreshFolder}
+              title={labelWithShortcut("打开文件", openFileShortcut)}
+              onClick={onOpenFile}
             >
-              <RefreshCw size={14} />
+              <FilePlus2 size={14} />
             </button>
-          )}
-          {folder && (
             <button
               type="button"
               className="icon-btn subtle"
-              title="关闭文件夹（不删除本地文件）"
-              onClick={onCloseFolder}
+              title={labelWithShortcut("打开文件夹", openFolderShortcut)}
+              onClick={onAddFolder}
             >
-              <X size={14} />
+              <FolderOpen size={14} />
             </button>
-          )}
-        </span>
-      </div>
+          </span>
+        </div>
+      )}
 
-      {folder && (
+      {roots.length >= 1 && (
         <div className="sidebar-tools">
           <div className="search-input-wrap">
             <Search size={13} />
@@ -1242,7 +1916,7 @@ function SidebarComponent({
             onKeyDown={(e) => {
               if (e.key === "ArrowDown") {
                 e.preventDefault();
-                openSortMenu("global", undefined, e.currentTarget);
+                openSortMenu("global", undefined, undefined, e.currentTarget);
               } else if (e.key === "Escape" && sortMenu?.kind === "global") {
                 closeSortMenu(true);
               }
@@ -1251,22 +1925,24 @@ function SidebarComponent({
               if (sortMenu?.kind === "global") {
                 setSortMenu(null);
               } else {
-                openSortMenu("global", undefined, e.currentTarget);
+                openSortMenu("global", undefined, undefined, e.currentTarget);
               }
             }}
           >
             <SortModeIcon mode={globalSortMode} size={14} />
             <span>{SORT_MODE_SHORT_LABEL[globalSortMode]}</span>
           </button>
-          <button
-            type="button"
-            className="sidebar-tool-btn"
-            title="清理未使用图片（移入系统回收站）"
-            aria-label="清理未使用图片"
-            onClick={onCleanupUnusedAssets}
-          >
-            <ImageOff size={14} />
-          </button>
+          {single && singleRootKey && (
+            <button
+              type="button"
+              className="sidebar-tool-btn"
+              title="清理未使用图片（移入系统回收站）"
+              aria-label="清理未使用图片"
+              onClick={() => onCleanupUnusedAssets(singleRootKey)}
+            >
+              <ImageOff size={14} />
+            </button>
+          )}
         </div>
       )}
 
@@ -1337,111 +2013,160 @@ function SidebarComponent({
             </button>
           </div>
         )}
-        {folder ? (
-          loading && tree.length === 0 ? (
-            <div className="tree-empty">
-              <p>正在读取文件夹...</p>
-            </div>
-          ) : (
-            <>
-              {creating?.parent === "" && renderCreateRow(0)}
-              {dragRelPath &&
-                !dragSourceIsDirectory &&
-                parentDirOf(dragRelPath) !== "" && (
+        {single && singleRootKey ? (
+          renderRootBody(makeCtx(single))
+        ) : isMultiRoot ? (
+          orderedViews.map((view) => {
+            const root = view.root;
+            const rootKey = rootKeyOf(root.path);
+            const ctx = makeCtx(view);
+            const expanded = narrow
+              ? narrowExpandedKey === rootKey
+              : !root.collapsed;
+            const isActiveRoot = activeRootKey === rootKey;
+            const nameConflict = duplicateNames.has((root.name || "").toLowerCase());
+            const headerDragOver = isDropRoot(rootKey);
+            const toggleRoot = () => {
+              onToggleRootActive?.(rootKey);
+              if (narrow) {
+                setNarrowExpandedKey((prev) =>
+                  prev === rootKey ? null : rootKey,
+                );
+              } else {
+                onToggleRootCollapsed(rootKey, !root.collapsed);
+              }
+            };
+            return (
+              <div
+                key={rootKey}
+                className={`root-group${
+                  narrow ? " root-group-segment" : ""
+                }`}
+                data-root-key={rootKey}
+                data-active-root={isActiveRoot ? "true" : "false"}
+              >
                 <div
-                  className={`tree-root-drop${
-                    dropDirRel === "" ? " drag-over" : ""
-                  }`}
+                  className={`root-group-head${headerDragOver ? " drag-over" : ""}`}
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={expanded}
+                  onClick={toggleRoot}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      toggleRoot();
+                    }
+                  }}
                   onDragOver={(e) => {
-                    if (!dragRelPath || dragSourceIsDirectory) return;
+                    if (!dragRelPath || !dragRootKey || dragSourceIsDirectory) {
+                      return;
+                    }
+                    if (dragRootKey === rootKey && parentDirOf(dragRelPath) === "") {
+                      return;
+                    }
                     e.preventDefault();
+                    e.stopPropagation();
                     e.dataTransfer.dropEffect = "move";
                     setDropGap((prev) => (prev ? null : prev));
-                    if (dropDirRel !== "") setDropDirRel("");
+                    if (!isDropRoot(rootKey)) {
+                      setDropTarget({ type: "root", rootKey });
+                    }
                   }}
                   onDragLeave={(e) => {
                     if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                      setDropDirRel((prev) => (prev === "" ? null : prev));
+                      setDropTarget((prev) =>
+                        prev?.type === "root" && prev.rootKey === rootKey
+                          ? null
+                          : prev,
+                      );
                     }
                   }}
                   onDrop={(e) => {
-                    if (!dragRelPath || dragSourceIsDirectory) return;
+                    if (!dragRelPath || !dragRootKey) return;
                     e.preventDefault();
-                    finishDropOn("");
+                    e.stopPropagation();
+                    finishDropOn(rootKey, "");
                   }}
                 >
-                  拖到此处移到文件夹根目录
+                  <span className="root-chevron">
+                    {expanded ? (
+                      <ChevronDown size={13} />
+                    ) : (
+                      <ChevronRight size={13} />
+                    )}
+                  </span>
+                  {expanded ? (
+                    <FolderOpen size={14} className="icon-dir" />
+                  ) : (
+                    <Folder size={14} className="icon-dir" />
+                  )}
+                  <span className="root-group-name" title={root.path}>
+                    {root.name}
+                  </span>
+                  {nameConflict && (
+                    <span className="root-group-path" title={root.path}>
+                      {compactPath(root.path)}
+                    </span>
+                  )}
+                  {root.pinned && (
+                    <span className="root-group-pin" aria-hidden="true">
+                      <Pin size={11} />
+                    </span>
+                  )}
+                  <span className="root-group-actions">
+                    <button
+                      type="button"
+                      className="root-group-pin-btn"
+                      title={root.pinned ? "取消固定" : "固定到顶部"}
+                      aria-label={root.pinned ? "取消固定" : "固定到顶部"}
+                      aria-pressed={root.pinned}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleRootPinned(rootKey, !root.pinned);
+                      }}
+                    >
+                      {root.pinned ? <PinOff size={12} /> : <Pin size={12} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="root-group-menu-btn"
+                      title="根操作"
+                      aria-label={`${root.name} 的根操作`}
+                      aria-haspopup="menu"
+                      aria-expanded={rootMenu?.rootKey === rootKey}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (rootMenu?.rootKey === rootKey) {
+                          closeRootMenu(true);
+                        } else {
+                          openRootMenu(rootKey, e.currentTarget);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          openRootMenu(rootKey, e.currentTarget);
+                        } else if (
+                          e.key === "Escape" &&
+                          rootMenu?.rootKey === rootKey
+                        ) {
+                          e.stopPropagation();
+                          closeRootMenu(true);
+                        }
+                      }}
+                    >
+                      <MoreHorizontal size={12} />
+                    </button>
+                  </span>
                 </div>
-              )}
-              {pinnedEntries.length > 0 && (
-                <div className="tree-pinned-section">
-                  <div className="tree-pinned-heading">
-                    <Pin size={11} />
-                    <span>置顶</span>
-                  </div>
-                  {pinnedEntries.map(({ node, absolutePath }) => {
-                    const active = isActive(node.relPath);
-                    const linkState = fileLinkState(node);
-                    return (
-                      <div
-                        key={`p:${node.relPath}`}
-                        className={`tree-row-wrap file-row pinned-row${
-                          active ? " active" : ""
-                        }${linkState === "symlink" ? " is-symlink" : ""}${
-                          linkState === "broken" ? " is-broken-link" : ""
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          className={`tree-row file ${active ? "active" : ""}`}
-                          onClick={(e) => {
-                            const decision = decideFileRowClick(node, {
-                              split: e.ctrlKey || e.metaKey,
-                            });
-                            if (decision.kind === "blocked") {
-                              pushToast({
-                                message: decision.message,
-                                type: "warning",
-                              });
-                              return;
-                            }
-                            onSelectFile(node.relPath, decision.split);
-                          }}
-                          title={fileRowTitle(node, { pinned: true })}
-                        >
-                          <Pin size={11} className="pin-mark" />
-                          <FileBadge ext={node.fileType} />
-                          <span className="tree-label">{node.name}</span>
-                          <FileLinkBadge node={node} />
-                        </button>
-                        <div className="tree-row-actions">
-                          <button
-                            type="button"
-                            title="取消置顶"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onTogglePinned(absolutePath, false);
-                            }}
-                          >
-                            <PinOff size={12} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-              {sortedTree.length > 0 ? (
-                renderNodes(sortedTree)
-              ) : (
-                <div className="tree-empty">
-                  <p>
-                    {trimmedFilter ? "没有匹配的文件" : "此文件夹为空"}
-                  </p>
-                </div>
-              )}
-            </>
-          )
+                {expanded && (
+                  <div className="root-group-body">{renderRootBody(ctx)}</div>
+                )}
+              </div>
+            );
+          })
         ) : recentFiles.length > 0 ? (
           <div className="recent-list">
             {recentFiles.map((item) => (
@@ -1493,7 +2218,7 @@ function SidebarComponent({
               <button type="button" onClick={onOpenFile}>
                 打开文件…
               </button>
-              <button type="button" onClick={onOpenFolder}>
+              <button type="button" onClick={onAddFolder}>
                 打开文件夹…
               </button>
             </div>
@@ -1546,7 +2271,11 @@ function SidebarComponent({
                 )
               : (() => {
                   const relPath = sortMenu.relPath ?? "";
-                  const info = folderSortInfo(relPath);
+                  const menuRoot = sortMenu.rootKey
+                    ? findRootByKey(sortMenu.rootKey)
+                    : null;
+                  if (!menuRoot) return null;
+                  const info = folderSortInfo(menuRoot, relPath);
                   const inherited = info.inherited;
                   const ancestorName = inherited
                     ? baseNameOf(inherited.fromPath)
@@ -1607,7 +2336,12 @@ function SidebarComponent({
                         item.checked ? " is-selected" : ""
                       }${item.disabled ? " is-disabled" : ""}`}
                       onClick={() =>
-                        selectSortMenuItem(item.mode, false, relPath)
+                        selectSortMenuItem(
+                          item.mode,
+                          false,
+                          sortMenu.rootKey,
+                          relPath,
+                        )
                       }
                     >
                       <span className="sort-menu-check" aria-hidden="true">
@@ -1628,6 +2362,7 @@ function SidebarComponent({
           </div>,
           document.body,
         )}
+      {renderRootMenu()}
     </aside>
   );
 }
@@ -1638,11 +2373,10 @@ function SidebarComponent({
  */
 function areSidebarPropsEqual(prev: SidebarProps, next: SidebarProps): boolean {
   return (
-    prev.folder === next.folder &&
-    prev.tree === next.tree &&
+    prev.roots === next.roots &&
+    prev.activeRootKey === next.activeRootKey &&
     prev.recentFiles === next.recentFiles &&
     prev.activePath === next.activePath &&
-    prev.loading === next.loading &&
     prev.width === next.width &&
     prev.pinnedPaths === next.pinnedPaths &&
     prev.sortPrefs === next.sortPrefs &&

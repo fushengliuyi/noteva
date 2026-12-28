@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef } from "react";
 import { ipc } from "../ipc/bridge";
 import type { DiskFingerprint, DocumentSession } from "../types/document";
-import type { AuthorizedPath } from "../types/workspace";
+import type { FolderRoot } from "../types/workspace";
 import { normalizePath } from "../app/appSupport";
 import type { MutableRefObject } from "react";
 
 interface ExternalSyncDeps {
-  folderRef: MutableRefObject<AuthorizedPath | null>;
+  rootsRef: MutableRefObject<FolderRoot[]>;
   refreshFolder: (rootPath: string) => Promise<void>;
   tabsRef: MutableRefObject<DocumentSession[]>;
   updateTab: (key: string, updater: (t: DocumentSession) => DocumentSession) => void;
@@ -16,7 +16,7 @@ interface ExternalSyncDeps {
 }
 
 export function useExternalSync({
-  folderRef,
+  rootsRef,
   refreshFolder,
   tabsRef,
   updateTab,
@@ -41,8 +41,15 @@ export function useExternalSync({
    * external changes.
    */
   const syncExternalChanges = useCallback(async () => {
-    const currentFolder = folderRef.current;
-    if (currentFolder) void refreshFolder(currentFolder.path);
+    // Refresh every open root independently so one failed scan never blocks
+    // the others (each refresh handles its own error state).
+    for (const root of [...rootsRef.current]) {
+      try {
+        void Promise.resolve(refreshFolder(root.path)).catch(() => {});
+      } catch {
+        // Refresh failures are isolated per root.
+      }
+    }
 
     // A pending auto-save timer is fine to check: nothing has been written
     // yet, and the write itself is excluded through `savingPathsRef` below.
@@ -135,7 +142,7 @@ export function useExternalSync({
         // focus pass retries with the same fingerprint comparison.
       }
     }
-  }, [refreshFolder, showToast, updateTab]);
+  }, [rootsRef, refreshFolder, showToast, updateTab]);
   const syncExternalChangesRef = useRef(syncExternalChanges);
   syncExternalChangesRef.current = syncExternalChanges;
   const lastFocusSyncRef = useRef(0);

@@ -15,7 +15,7 @@ import {
 } from "../core/keybindings";
 import { isKeyRecording } from "../core/keyRecording";
 import { ipc } from "../ipc/bridge";
-import type { AuthorizedPath } from "../types/workspace";
+import type { FolderRoot } from "../types/workspace";
 import type { DocumentSession } from "../types/document";
 import type { ToastType } from "../core/toastStore";
 import type { SaveOutcome } from "../core/saveQueue";
@@ -67,7 +67,7 @@ interface GlobalShortcutDeps {
   handleOpenFolderDialog: () => Promise<void>;
   handleOpenFileDialog: () => Promise<void>;
   handleNewUntitled: () => void;
-  folderRef: MutableRefObject<AuthorizedPath | null>;
+  rootsRef: MutableRefObject<FolderRoot[]>;
   setSearchModal: React.Dispatch<React.SetStateAction<"closed" | "files" | "content">>;
   setCommandPaletteOpen: React.Dispatch<React.SetStateAction<boolean>>;
   handleCloseTabRef: MutableRefObject<(key: string | null) => void>;
@@ -99,7 +99,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
     handleOpenFolderDialog,
     handleOpenFileDialog,
     handleNewUntitled,
-    folderRef,
+    rootsRef,
     setSearchModal,
     setCommandPaletteOpen,
     handleCloseTabRef,
@@ -186,7 +186,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
           setSearchModal("files");
           break;
         case "view.fullTextSearch":
-          if (folderRef.current) setSearchModal("content");
+          if (rootsRef.current.length > 0) setSearchModal("content");
           break;
         case "view.toggleSource":
           if (activeSessionRef.current?.editorKind === "md") {
@@ -276,7 +276,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
     cycleTab,
     flushActiveSave,
     focusMode,
-    folderRef,
+    rootsRef,
     handleCloseTabRef,
     handleNewUntitled,
     handleNavigateForward,

@@ -80,7 +80,7 @@ type ModalBodyProps = QuickNoteSettingsModalProps & {
 };
 
 function QuickNoteSettingsModalWithHook(props: QuickNoteSettingsModalProps) {
-  const controller = useQuickNoteSettings(() => {}, null);
+  const controller = useQuickNoteSettings(() => {}, []);
   return <QuickNoteSettingsModalBody {...props} controller={controller} />;
 }
 

@@ -93,8 +93,24 @@ export interface SessionSplitSnapshot {
   rightActive: string | null;
 }
 
+/** Where quick-open / full-text search looks: the active root only or all opened roots. */
+export type SearchScope = "active" | "all";
+
+/** One opened folder root in the Hot Exit session snapshot. */
+export interface SessionRootSnapshot {
+  path: string;
+  name?: string;
+  collapsed?: boolean;
+  pinned?: boolean;
+}
+
 export interface SessionSnapshot {
+  /** Legacy field, double-written as `roots[0]?.path ?? null`; reads prefer `roots`. */
   folder: string | null;
+  /** Authoritative multi-root list; when missing, the legacy `folder` synthesizes one root. */
+  roots?: SessionRootSnapshot[];
+  /** Persisted quick-open / full-text search scope; defaults to `"active"`. */
+  searchScope?: SearchScope;
   activeTab: string | null;
   sidebarOpen: boolean;
   tabs: SessionTabSnapshot[];

@@ -13,6 +13,7 @@ import {
   searchResultOpenOptions,
   type SearchResultOpenOptions,
 } from "../core/linkOpenAction";
+import { findRootForPath, rootKeyOf } from "../core/folderRoots";
 import { joinFolderPath } from "../core/paths";
 import { splitHighlightSegments } from "../core/searchHighlight";
 import {
@@ -22,17 +23,37 @@ import {
   tagsMatchQuery,
 } from "../core/tags";
 import { ipc } from "../ipc/bridge";
-import type { SearchMatch } from "../types/document";
-import type {
-  AuthorizedPath,
-  FileNode,
-  RecentFile,
-} from "../types/workspace";
+import type { SearchMatch, SearchScope } from "../types/document";
+import type { FileNode, RecentFile } from "../types/workspace";
 
-interface SearchModalProps {
-  mode: "files" | "content";
-  folder: AuthorizedPath | null;
+export interface SearchRoot {
+  /** Root identity (`rootKeyOf(root.path)`). */
+  key: string;
+  /** Absolute folder path. */
+  path: string;
+  /** Display name. */
+  name: string;
+  /** Current scanned tree for this root. */
   tree: FileNode[];
+}
+
+export interface SearchResultTarget {
+  rootKey?: string;
+  /** Relative path inside the owning root. */
+  relPath?: string;
+  /** Absolute path is always provided so the caller can open the file directly. */
+  absPath: string;
+  line?: number;
+  keyword?: string;
+}
+
+export interface SearchModalProps {
+  mode: "files" | "content";
+  /** Roots in display order (pinned first) — App passes `sortRootsForDisplay`. */
+  roots: SearchRoot[];
+  activeRootKey: string | null;
+  scope: SearchScope;
+  onScopeChange: (scope: SearchScope) => void;
   /** Open tabs, searched even when no folder is open. */
   tabs: Array<{
     key: string;
@@ -47,14 +68,9 @@ interface SearchModalProps {
   fullTextShortcut?: string | null;
   onClose: () => void;
   onSwitchMode: (mode: "files" | "content") => void;
-  onSelectFile: (
-    relPath: string,
-    jumpLine?: number,
-    keyword?: string,
-    options?: SearchResultOpenOptions,
-  ) => void;
-  onSelectAbsolutePath: (
-    path: string,
+  /** Open any result (file hit, content hit, opened tab, recent file). */
+  onSelectResult: (
+    target: SearchResultTarget,
     options?: SearchResultOpenOptions,
   ) => void;
   /** Switch to an already-open tab (including untitled buffers). */
@@ -65,7 +81,7 @@ interface SearchModalProps {
 }
 
 interface FlatFileItem {
-  /** Relative path inside the open folder, or the absolute path for tabs/recent. */
+  /** Relative path inside the owning root, or the absolute path for tabs/recent. */
   relPath: string;
   name: string;
   absPath?: string;
@@ -77,7 +93,30 @@ interface FlatFileItem {
   boost?: number;
   /** Tags indexed from frontmatter and body `#tag` mentions. */
   tags?: string[];
+  /** Owning root for folder files (absent on tab/recent items). */
+  rootKey?: string;
+  rootName?: string;
 }
+
+interface ContentHit extends SearchMatch {
+  rootKey: string;
+  rootName: string;
+}
+
+interface ContentState {
+  hits: ContentHit[];
+  failed: string[];
+  truncated: boolean;
+}
+
+const EMPTY_CONTENT_STATE: ContentState = {
+  hits: [],
+  failed: [],
+  truncated: false,
+};
+
+/** Display cap for merged content-search results across roots. */
+const MAX_CONTENT_HITS = 300;
 
 type PinyinModule = typeof import("../core/pinyin");
 type TagCount = { tag: string; count: number };
@@ -105,6 +144,15 @@ function flattenTree(nodes: FileNode[]): FlatFileItem[] {
   return out;
 }
 
+function flattenRootTree(root: SearchRoot): FlatFileItem[] {
+  return flattenTree(root.tree).map((item) => ({
+    ...item,
+    absPath: joinFolderPath(root.path, item.relPath),
+    rootKey: root.key,
+    rootName: root.name,
+  }));
+}
+
 const normalizeKey = (path: string) => path.replace(/\\/g, "/").toLowerCase();
 const tabContentKey = (tab: { key: string; path: string | null }) =>
   tab.path ? normalizeKey(tab.path) : `untitled:${tab.key}`;
@@ -112,8 +160,10 @@ const isMarkdownName = (name: string) => /\.(?:md|markdown)$/i.test(name);
 
 export function SearchModal({
   mode,
-  folder,
-  tree,
+  roots,
+  activeRootKey,
+  scope,
+  onScopeChange,
   tabs,
   recentFiles,
   initialQuery = "",
@@ -121,17 +171,38 @@ export function SearchModal({
   fullTextShortcut = null,
   onClose,
   onSwitchMode,
-  onSelectFile,
-  onSelectAbsolutePath,
+  onSelectResult,
   onSelectTabKey,
 }: SearchModalProps) {
   const [query, setQuery] = useState(initialQuery);
   const [selectedIdx, setSelectedIdx] = useState(0);
-  const [textMatches, setTextMatches] = useState<SearchMatch[]>([]);
+  const [contentState, setContentState] =
+    useState<ContentState>(EMPTY_CONTENT_STATE);
   const [searching, setSearching] = useState(false);
   const [pinyin, setPinyin] = useState<PinyinModule | null>(null);
   const [diskTags, setDiskTags] = useState<Record<string, string[]>>({});
   const resultsRef = useRef<HTMLDivElement | null>(null);
+
+  const rootsRef = useRef(roots);
+  rootsRef.current = roots;
+  const searchSeqRef = useRef(0);
+  const lastContentQueryRef = useRef<string | null>(null);
+
+  const isMultiRoot = roots.length >= 2;
+  const activeRoot = useMemo(
+    () => roots.find((root) => root.key === activeRootKey) ?? roots[0] ?? null,
+    [roots, activeRootKey],
+  );
+  const effectiveScope: SearchScope = isMultiRoot ? scope : "active";
+  const rootsToSearch = useMemo(() => {
+    if (!isMultiRoot) return roots;
+    if (effectiveScope === "all") return roots;
+    return roots.filter((root) => root.key === activeRootKey);
+  }, [roots, isMultiRoot, effectiveScope, activeRootKey]);
+  const contentRoots = useMemo(() => {
+    if (effectiveScope === "all") return roots;
+    return activeRoot ? [activeRoot] : [];
+  }, [effectiveScope, roots, activeRoot]);
 
   useEffect(() => {
     let cancelled = false;
@@ -156,7 +227,8 @@ export function SearchModal({
     return map;
   }, [tabs]);
 
-  // Open tabs and recently opened files stay reachable in single-file mode.
+  // Open tabs and recently opened files stay globally reachable regardless of
+  // the search scope; folder files follow the selected roots.
   const baseFiles = useMemo(() => {
     const out: FlatFileItem[] = [];
     const seen = new Set<string>();
@@ -186,23 +258,27 @@ export function SearchModal({
         boost: 10,
       });
     }
-    if (folder) {
-      for (const item of flattenTree(tree)) {
-        const abs = joinFolderPath(folder.path, item.relPath);
-        if (seen.has(normalizeKey(abs))) continue;
+    for (const root of rootsToSearch) {
+      for (const item of flattenRootTree(root)) {
+        const abs = item.absPath;
+        if (!abs) continue;
+        // Nested roots surface the same file in more than one tree; keep the
+        // deepest owning root only (matches tab/comment ownership rules).
+        const owner = findRootForPath(roots, abs);
+        if (!owner || owner.key !== root.key) continue;
+        const key = normalizeKey(abs);
+        if (seen.has(key)) continue;
+        seen.add(key);
         out.push(item);
       }
     }
     return out;
-  }, [tabs, recentFiles, tree, folder]);
+  }, [tabs, recentFiles, roots, rootsToSearch]);
 
-  const absPathOf = (item: FlatFileItem): string | null => {
-    if (item.absPath) return item.absPath;
-    if (folder) return joinFolderPath(folder.path, item.relPath);
-    return null;
-  };
+  const absPathOf = (item: FlatFileItem): string | null =>
+    item.absPath ?? null;
 
-  // Index frontmatter + body tags for the open folder's Markdown files. Open
+  // Index frontmatter + body tags for the searched roots' Markdown files. Open
   // tabs use their live buffer; everything else is read lazily in parallel.
   useEffect(() => {
     let cancelled = false;
@@ -248,7 +324,7 @@ export function SearchModal({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baseFiles, folder, tabContents, diskTags]);
+  }, [baseFiles, tabContents, diskTags]);
 
   const allFiles = useMemo(() => {
     const readTags = (item: FlatFileItem): string[] => {
@@ -267,7 +343,7 @@ export function SearchModal({
       tags: isMarkdownName(item.name) ? readTags(item) : [],
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baseFiles, tabContents, diskTags, folder]);
+  }, [baseFiles, tabContents, diskTags]);
 
   const allTags = useMemo<TagCount[]>(() => {
     const counts = new Map<string, { tag: string; count: number }>();
@@ -332,64 +408,126 @@ export function SearchModal({
 
   useEffect(() => {
     setSelectedIdx(0);
-  }, [query, mode]);
+  }, [query, mode, scope]);
 
   useEffect(() => {
+    searchSeqRef.current += 1;
+    const seq = searchSeqRef.current;
+    const queryChanged =
+      lastContentQueryRef.current === null ||
+      lastContentQueryRef.current !== query;
+    lastContentQueryRef.current = query;
     if (mode !== "content") {
+      setContentState(EMPTY_CONTENT_STATE);
       setSearching(false);
       return;
     }
     const trimmed = query.trim();
-    if (!trimmed || !folder) {
-      setTextMatches([]);
+    if (!trimmed || contentRoots.length === 0) {
+      setContentState(EMPTY_CONTENT_STATE);
       setSearching(false);
       return;
     }
     // A slower request for an older query must not overwrite results for the
-    // current one, and must not touch state after the modal closed.
+    // current one, and must not touch state after the modal closed. Query
+    // edits debounce; scope/root changes run immediately.
     let cancelled = false;
+    const delay = queryChanged ? 180 : 0;
     const timer = window.setTimeout(() => {
+      if (cancelled) return;
       setSearching(true);
-      void ipc
-        .searchFolder(folder.path, trimmed)
-        .then((res) => {
-          if (!cancelled) setTextMatches(res);
-        })
-        .catch(() => {
-          if (!cancelled) setTextMatches([]);
-        })
-        .finally(() => {
-          if (!cancelled) setSearching(false);
+      setContentState((prev) => ({ ...prev, failed: [] }));
+      const requested = contentRoots;
+      const tasks = requested.map(async (root) => {
+        try {
+          const matches = await ipc.searchFolder(root.path, trimmed);
+          return { root, ok: true as const, matches };
+        } catch {
+          return { root, ok: false as const, matches: [] as SearchMatch[] };
+        }
+      });
+      void Promise.all(tasks).then((settled) => {
+        if (cancelled || seq !== searchSeqRef.current) return;
+        const liveRoots = rootsRef.current;
+        const hits: ContentHit[] = [];
+        const failed: string[] = [];
+        for (const entry of settled) {
+          // A root removed while the request was in flight is dropped entirely.
+          const current = liveRoots.find((r) => r.key === entry.root.key);
+          if (!current) continue;
+          if (!entry.ok) {
+            failed.push(current.name);
+            continue;
+          }
+          for (const hit of entry.matches) {
+            // Attribute each hit to a live root by its reported root path.
+            const ownerKey = hit.rootPath ? rootKeyOf(hit.rootPath) : "";
+            const owner =
+              liveRoots.find((r) => r.key === ownerKey) ??
+              roots.find((r) => r.key === ownerKey) ??
+              null;
+            if (!owner) continue;
+            hits.push({ ...hit, rootKey: owner.key, rootName: owner.name });
+          }
+        }
+        const truncated = hits.length > MAX_CONTENT_HITS;
+        setContentState({
+          hits: truncated ? hits.slice(0, MAX_CONTENT_HITS) : hits,
+          failed,
+          truncated,
         });
-    }, 180);
+        setSearching(false);
+      });
+    }, delay);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [mode, query, folder]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, query, effectiveScope, roots, contentRoots]);
 
   const itemCount =
-    mode === "files" ? matchedFiles.length : textMatches.length;
+    mode === "files" ? matchedFiles.length : contentState.hits.length;
+
+  const fileKeyOf = (item: FlatFileItem): string =>
+    item.contentKey ??
+    (item.rootKey ? `${item.rootKey}:${item.relPath}` : item.relPath);
 
   const commitIndex = (idx: number, options?: SearchResultOpenOptions) => {
     if (mode === "files") {
       const target = matchedFiles[idx];
-      if (target) {
-        if (target.tabKey) {
-          onSelectTabKey(target.tabKey, options);
-        } else if (target.absPath) {
-          onSelectAbsolutePath(target.absPath, options);
-        } else {
-          onSelectFile(target.relPath, undefined, undefined, options);
-        }
-        onClose();
+      if (!target) return;
+      if (target.tabKey) {
+        onSelectTabKey(target.tabKey, options);
+      } else {
+        const absPath = absPathOf(target);
+        if (!absPath) return;
+        onSelectResult(
+          {
+            rootKey: target.rootKey,
+            relPath: target.rootKey ? target.relPath : undefined,
+            absPath,
+          },
+          options,
+        );
       }
+      onClose();
     } else {
-      const hit = textMatches[idx];
-      if (hit) {
-        onSelectFile(hit.relPath, hit.line, query.trim(), options);
-        onClose();
-      }
+      const hit = contentState.hits[idx];
+      if (!hit) return;
+      const owner = roots.find((root) => root.key === hit.rootKey);
+      if (!owner) return;
+      onSelectResult(
+        {
+          rootKey: owner.key,
+          relPath: hit.relPath,
+          absPath: joinFolderPath(owner.path, hit.relPath),
+          line: hit.line,
+          keyword: query.trim(),
+        },
+        options,
+      );
+      onClose();
     }
   };
 
@@ -455,11 +593,22 @@ export function SearchModal({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemCount, selectedIdx, mode, matchedFiles, textMatches]);
+  }, [
+    itemCount,
+    selectedIdx,
+    mode,
+    matchedFiles,
+    contentState.hits,
+    roots,
+    query,
+    scope,
+    activeRootKey,
+  ]);
 
-  const noFolderHint = (
+  const noRootHint = (
     <div className="panel-empty">打开一个文件夹后即可使用此功能</div>
   );
+  const showRootLabel = isMultiRoot;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -500,6 +649,33 @@ export function SearchModal({
             }
           />
         </div>
+
+        {isMultiRoot && (
+          <div className="search-scope-row" role="radiogroup" aria-label="搜索范围">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={effectiveScope === "active"}
+              className={`search-scope-btn${
+                effectiveScope === "active" ? " active" : ""
+              }`}
+              onClick={() => onScopeChange("active")}
+            >
+              当前根（{activeRoot?.name ?? ""}）
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={effectiveScope === "all"}
+              className={`search-scope-btn${
+                effectiveScope === "all" ? " active" : ""
+              }`}
+              onClick={() => onScopeChange("all")}
+            >
+              所有根（{roots.length}）
+            </button>
+          </div>
+        )}
 
         {mode === "files" && showTagSuggestions && (
           <div className="tag-suggest-row">
@@ -542,7 +718,7 @@ export function SearchModal({
             ) : (
               matchedFiles.map((item, idx) => (
                 <button
-                  key={item.contentKey ?? item.relPath}
+                  key={fileKeyOf(item)}
                   type="button"
                   className={`search-result-row ${
                     idx === selectedIdx ? "selected" : ""
@@ -568,49 +744,80 @@ export function SearchModal({
                       </span>
                     )}
                   </span>
-                  <span className="result-sub">{item.relPath}</span>
+                  <span className="result-sub">
+                    {showRootLabel && item.rootName && (
+                      <>
+                        <span className="result-root">{item.rootName}</span>
+                        <span className="result-sep"> · </span>
+                      </>
+                    )}
+                    <span className="result-path">{item.relPath}</span>
+                  </span>
                 </button>
               ))
             )
-          ) : !folder ? (
-            noFolderHint
+          ) : contentRoots.length === 0 ? (
+            noRootHint
           ) : searching ? (
             <div className="panel-empty">正在检索本地文件...</div>
           ) : query.trim().length === 0 ? (
             <div className="panel-empty">输入关键词开始本地极速全文检索</div>
-          ) : textMatches.length === 0 ? (
-            <div className="panel-empty">未找到匹配内容</div>
           ) : (
-            textMatches.map((hit, idx) => (
-              <button
-                key={`${hit.relPath}:${hit.line}:${idx}`}
-                type="button"
-                className={`search-result-row column ${
-                  idx === selectedIdx ? "selected" : ""
-                }`}
-                onMouseDown={guardMiddleMouseDown}
-                onClick={(event) => openResultFromPointer(idx, event)}
-                onAuxClick={(event) =>
-                  openResultFromMiddleButton(idx, event)
-                }
-              >
-                <div className="result-meta-line">
-                  <span className="result-title">{hit.relPath}</span>
-                  <span className="outline-line">第 {hit.line} 行</span>
+            <>
+              {contentState.failed.length > 0 && (
+                <div className="search-warning">
+                  部分文件夹检索失败：{contentState.failed.join("、")}
                 </div>
-                <div className="result-preview">
-                  {splitHighlightSegments(hit.preview, query).map((seg, segIdx) =>
-                    seg.match ? (
-                      <mark key={segIdx} className="search-hit">
-                        {seg.text}
-                      </mark>
-                    ) : (
-                      <span key={segIdx}>{seg.text}</span>
-                    ),
+              )}
+              {contentState.hits.length === 0 ? (
+                <div className="panel-empty">未找到匹配内容</div>
+              ) : (
+                <>
+                  {contentState.hits.map((hit, idx) => (
+                    <button
+                      key={`${hit.rootKey}:${hit.relPath}:${hit.line}:${idx}`}
+                      type="button"
+                      className={`search-result-row column ${
+                        idx === selectedIdx ? "selected" : ""
+                      }`}
+                      onMouseDown={guardMiddleMouseDown}
+                      onClick={(event) =>
+                        openResultFromPointer(idx, event)
+                      }
+                      onAuxClick={(event) =>
+                        openResultFromMiddleButton(idx, event)
+                      }
+                    >
+                      <div className="result-meta-line">
+                        {showRootLabel && (
+                          <>
+                            <span className="result-root">{hit.rootName}</span>
+                            <span className="result-sep"> · </span>
+                          </>
+                        )}
+                        <span className="result-title">{hit.relPath}</span>
+                        <span className="outline-line">第 {hit.line} 行</span>
+                      </div>
+                      <div className="result-preview">
+                        {splitHighlightSegments(hit.preview, query).map(
+                          (seg, segIdx) =>
+                            seg.match ? (
+                              <mark key={segIdx} className="search-hit">
+                                {seg.text}
+                              </mark>
+                            ) : (
+                              <span key={segIdx}>{seg.text}</span>
+                            ),
+                        )}
+                      </div>
+                    </button>
+                  ))}
+                  {contentState.truncated && (
+                    <div className="search-truncated">结果已截断</div>
                   )}
-                </div>
-              </button>
-            ))
+                </>
+              )}
+            </>
           )}
         </div>
       </div>

@@ -119,6 +119,17 @@ import {
   markdownExportFileName,
   type MarkdownExportScope,
 } from "../core/markdownExport";
+import {
+  addRootToList,
+  baseNameOfPath,
+  findRootForPath,
+  migrateSessionSnapshot,
+  removeRootFromList,
+  resolveActiveRootKey,
+  rootKeyOf,
+  setRootCollapsed as setRootCollapsedInList,
+  setRootPinned as setRootPinnedInList,
+} from "../core/folderRoots";
 import { resolveWikiNote } from "../core/wikiLinks";
 import {
   applyRelocatedFilesToTabs,
@@ -144,12 +155,15 @@ import type {
   ImagePlacement,
   PageWidthMode,
   RelocatedFile,
+  SearchScope,
   SessionSnapshot,
 } from "../types/document";
 import type {
   AuthorizedPath,
   FileNode,
+  FolderRoot,
   RecentFile,
+  RootTreeState,
   UnusedAsset,
   WorkspaceNote,
 } from "../types/workspace";
@@ -411,9 +425,15 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   const [imagePlacement, setImagePlacementState] =
     useState<ImagePlacement>(loadImagePlacement);
 
-  const [folder, setFolder] = useState<AuthorizedPath | null>(null);
-  const [tree, setTree] = useState<FileNode[]>([]);
-  const [folderLoading, setFolderLoading] = useState(false);
+  // Multi-root workspace (#59): `roots` is the persisted root list (array
+  // order = open order); `rootTrees` holds runtime trees keyed by rootKeyOf.
+  const [roots, setRoots] = useState<FolderRoot[]>([]);
+  const [rootTrees, setRootTrees] = useState<Record<string, RootTreeState>>({});
+  const [searchScope, setSearchScopeState] = useState<SearchScope>("active");
+  // Most recently interacted root; memory-only (not persisted).
+  const [lastInteractedRootKey, setLastInteractedRootKey] = useState<string | null>(
+    null,
+  );
   const [recentFiles, setRecentFiles] = useState<RecentFile[]>([]);
 
   const [tabs, setTabs] = useState<DocumentSession[]>([]);
@@ -523,26 +543,49 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     [tabs, paneLayout.left.keys],
   );
 
-  /** Markdown notes in the open folder for [[wiki-link]] completion. */
+  /** Active root: active tab's owning root -> last interacted -> first shown. */
+  const activeRootKey = useMemo(
+    () =>
+      resolveActiveRootKey(
+        roots,
+        activeSession?.path ?? null,
+        lastInteractedRootKey,
+      ),
+    [roots, activeSession?.path, lastInteractedRootKey],
+  );
+  const activeRoot = useMemo(
+    () => roots.find((root) => rootKeyOf(root.path) === activeRootKey) ?? null,
+    [roots, activeRootKey],
+  );
+
+  /** Markdown notes in every open root for [[wiki-link]] completion. */
   const workspaceNotes = useMemo<WorkspaceNote[]>(() => {
-    if (!folder) return [];
-    const base = folder.path.replace(/[\\/]+$/, "");
+    if (roots.length === 0) return [];
     const notes: WorkspaceNote[] = [];
-    const walk = (nodes: FileNode[]) => {
-      for (const node of nodes) {
-        if (node.isDir) {
-          if (node.children) walk(node.children);
-        } else if (isMarkdownPath(node.name)) {
-          notes.push({
-            relPath: node.relPath,
-            fileName: node.name,
-            title: node.name.replace(/\.(md|markdown)$/i, ""),
-            absolutePath: `${base}/${node.relPath}`,
-          });
+    const seen = new Set<string>();
+    for (const root of roots) {
+      const state = rootTrees[rootKeyOf(root.path)];
+      if (!state) continue;
+      const base = root.path.replace(/[\\/]+$/, "");
+      const walk = (nodes: FileNode[]) => {
+        for (const node of nodes) {
+          if (node.isDir) {
+            if (node.children) walk(node.children);
+          } else if (isMarkdownPath(node.name)) {
+            const absolutePath = `${base}/${node.relPath}`;
+            if (seen.has(absolutePath.toLowerCase())) continue;
+            seen.add(absolutePath.toLowerCase());
+            notes.push({
+              relPath: node.relPath,
+              fileName: node.name,
+              title: node.name.replace(/\.(md|markdown)$/i, ""),
+              absolutePath,
+            });
+          }
         }
-      }
-    };
-    walk(tree);
+      };
+      walk(state.tree);
+    }
     notes.sort((a, b) =>
       a.relPath.localeCompare(b.relPath, "zh-Hans-CN", {
         numeric: true,
@@ -550,7 +593,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       }),
     );
     return notes;
-  }, [folder, tree]);
+  }, [roots, rootTrees]);
 
   const tabsRef = useRef<DocumentSession[]>(tabs);
   tabsRef.current = tabs;
@@ -564,8 +607,14 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   markdownSourceModeRef.current = markdownSourceMode;
   const activeKeyRef = useRef<string | null>(activeKey);
   activeKeyRef.current = activeKey;
-  const folderRef = useRef<AuthorizedPath | null>(folder);
-  folderRef.current = folder;
+  const rootsRef = useRef<FolderRoot[]>(roots);
+  rootsRef.current = roots;
+  const rootTreesRef = useRef<Record<string, RootTreeState>>(rootTrees);
+  rootTreesRef.current = rootTrees;
+  const searchScopeRef = useRef<SearchScope>(searchScope);
+  searchScopeRef.current = searchScope;
+  const lastInteractedRootKeyRef = useRef<string | null>(lastInteractedRootKey);
+  lastInteractedRootKeyRef.current = lastInteractedRootKey;
   const workspaceNotesRef = useRef<WorkspaceNote[]>(workspaceNotes);
   workspaceNotesRef.current = workspaceNotes;
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -720,17 +769,59 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   const { persistSessionNow, handleScrollTopChange, migrateScrollPositions } = useHotExit({
     tabs,
     paneLayout,
-    folder,
+    roots,
+    searchScope,
     sidebarOpen,
     sessionReadyRef,
     tabsRef,
     paneLayoutRef,
     activeKeyRef,
-    folderRef,
+    rootsRef,
+    searchScopeRef,
     sidebarOpenRef,
     scrollPositionsRef,
     scrollPersistTimerRef,
   });
+
+  /** Commit the root list synchronously to rootsRef, then re-render. */
+  const commitRoots = useCallback((next: FolderRoot[]) => {
+    rootsRef.current = next;
+    setRoots(next);
+  }, []);
+
+  const updateLastInteractedRoot = useCallback((rootKey: string) => {
+    lastInteractedRootKeyRef.current = rootKey;
+    setLastInteractedRootKey(rootKey);
+  }, []);
+
+  const handleSetActiveRoot = useCallback(
+    (rootKey: string) => {
+      if (!rootsRef.current.some((root) => rootKeyOf(root.path) === rootKey)) {
+        return;
+      }
+      updateLastInteractedRoot(rootKey);
+    },
+    [updateLastInteractedRoot],
+  );
+
+  const handleSearchScopeChange = useCallback(
+    (scope: SearchScope) => {
+      searchScopeRef.current = scope;
+      setSearchScopeState(scope);
+      void persistSessionNow();
+    },
+    [persistSessionNow],
+  );
+
+  /** Root that currently drives active-root consumers (A-3). */
+  const getActiveRoot = useCallback((): FolderRoot | null => {
+    const key = resolveActiveRootKey(
+      rootsRef.current,
+      activeSessionRef.current?.path ?? null,
+      lastInteractedRootKeyRef.current,
+    );
+    return rootsRef.current.find((root) => rootKeyOf(root.path) === key) ?? null;
+  }, []);
 
   const {
     autoCheckUpdates,
@@ -1026,21 +1117,58 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     [showToast],
   );
 
-  const lastFolderScanRef = useRef<{
-    rootPath: string;
-    nodes: FileNode[];
-  } | null>(null);
+  // Last successfully scanned tree per root key (for expand-after-import).
+  const lastRootScansRef = useRef<Record<string, FileNode[]>>({});
 
-  const refreshFolder = useCallback(async (rootPath: string) => {
+  /**
+   * Re-scan one root and commit its tree state. Failure keeps the previous
+   * tree and records the error for display inside the root group (B-05).
+   */
+  const scanRoot = useCallback(async (rootKey: string, rootPath: string) => {
     try {
       const nodes = await ipc.scanFolder(rootPath);
-      lastFolderScanRef.current = { rootPath, nodes };
-      setTree(nodes);
-    } catch {
-      // Folder may have disappeared; keep the last tree.
-      lastFolderScanRef.current = null;
+      lastRootScansRef.current[rootKey] = nodes;
+      setRootTrees((prev) => ({
+        ...prev,
+        [rootKey]: { tree: nodes, loading: false, error: null },
+      }));
+      return nodes;
+    } catch (err) {
+      const message = (err as Error)?.message ?? String(err);
+      setRootTrees((prev) => ({
+        ...prev,
+        [rootKey]: {
+          tree: prev[rootKey]?.tree ?? [],
+          loading: false,
+          error: message,
+        },
+      }));
+      return null;
     }
   }, []);
+
+  const refreshRoot = useCallback(
+    async (rootKey: string): Promise<FileNode[] | null> => {
+      const root = rootsRef.current.find(
+        (item) => rootKeyOf(item.path) === rootKey,
+      );
+      if (!root) return null;
+      return scanRoot(rootKey, root.path);
+    },
+    [scanRoot],
+  );
+
+  /** Path-based refresh adapter (external sync, quick note, modals). */
+  const refreshFolder = useCallback(
+    async (rootPath: string) => {
+      const root = rootsRef.current.find(
+        (item) => rootKeyOf(item.path) === rootKeyOf(rootPath),
+      );
+      if (!root) return;
+      await refreshRoot(rootKeyOf(root.path));
+    },
+    [refreshRoot],
+  );
 
   const setDragJobState = useCallback((next: DragImportJobState | null) => {
     dragImportJobRef.current = next;
@@ -1074,12 +1202,13 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     }
   }, [setFolderZipJobState]);
 
-  const handleExportFolderZip = useCallback(async () => {
+  const handleExportFolderZip = useCallback(async (rootKey: string | null) => {
     if (!ipc.isDesktopRuntime) {
       showToast(FOLDER_ZIP_COPY.desktopOnly, null, { type: "warning" });
       return;
     }
-    const folderNow = folderRef.current;
+    const folderNow =
+      rootsRef.current.find((root) => rootKeyOf(root.path) === rootKey) ?? null;
     if (!folderNow) {
       showToast(FOLDER_ZIP_COPY.needFolder, null, { type: "warning" });
       return;
@@ -1149,15 +1278,18 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       folderZipBusyRef.current = false;
       setFolderZipBusy(false);
     }
-  }, [folderRef, showToast, setFolderZipJobState]);
+  }, [showToast, setFolderZipJobState]);
 
   const exportingFolder = folderZipJob !== null || folderZipBusy;
 
   const handleExternalImportDrop = useCallback(
-    (target: ExternalDropTarget, paths: readonly string[]): void => {
+    (
+      target: ExternalDropTarget,
+      paths: readonly string[],
+      rootKeyHint?: string | null,
+    ): void => {
       void (async () => {
-        const folderNow = folderRef.current;
-        if (!folderNow) return;
+        if (rootsRef.current.length === 0) return;
         if (dragImportBusyRef.current) {
           showToast(DRAG_IMPORT_COPY.busy, null, { type: "warning" });
           return;
@@ -1172,6 +1304,17 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         let destRelDir = "";
         if (target.kind === "dir") destRelDir = target.relPath;
         else if (target.kind === "gap") destRelDir = target.destRelDir;
+        // Resolve the drop's owning root: DOM hint -> unique root -> active root.
+        const hinted = rootKeyHint
+          ? rootsRef.current.find(
+              (root) => rootKeyOf(root.path) === rootKeyHint,
+            )
+          : undefined;
+        const folderNow =
+          hinted ??
+          (rootsRef.current.length === 1
+            ? rootsRef.current[0]
+            : getActiveRoot() ?? rootsRef.current[0]);
         const destAbs = joinFolderPath(folderNow.path, destRelDir);
         const destName =
           destRelDir === "" ? folderNow.name : baseNameOf(destRelDir);
@@ -1242,24 +1385,18 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
           setDragJobState(null);
           dragImportBusyRef.current = false;
 
-          const currentFolder = folderRef.current;
-          if (
-            currentFolder &&
-            isPathInsideFolder(currentFolder.path, destAbs)
-          ) {
-            await refreshFolder(currentFolder.path);
+          const owner = findRootForPath(rootsRef.current, destAbs) ?? folderNow;
+          if (owner && isPathInsideFolder(owner.path, destAbs)) {
+            const ownerKey = rootKeyOf(owner.path);
+            const nodes = await refreshRoot(ownerKey);
             setUnusedScan(null);
-            const scan = lastFolderScanRef.current;
-            if (scan && scan.rootPath === currentFolder.path) {
-              const expandRel = relativePathUnderFolder(
-                currentFolder.path,
-                destAbs,
-              );
+            if (nodes && lastRootScansRef.current[ownerKey]) {
+              const expandRel = relativePathUnderFolder(owner.path, destAbs);
               if (expandRel) {
-                const node = findTreeNodeByRelPath(scan.nodes, expandRel);
+                const node = findTreeNodeByRelPath(nodes, expandRel);
                 if (node?.isDir) {
                   setExpandDirRequest((prev) => ({
-                    folderPath: currentFolder.path,
+                    folderPath: owner.path,
                     relPath: expandRel,
                     seq: (prev?.seq ?? 0) + 1,
                   }));
@@ -1270,11 +1407,11 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         }
       })();
     },
-    [refreshFolder, setDragJobState, showToast],
+    [getActiveRoot, refreshRoot, setDragJobState, showToast],
   );
 
   const { recordDiskFingerprint } = useExternalSync({
-    folderRef,
+    rootsRef,
     refreshFolder,
     tabsRef,
     updateTab,
@@ -1651,9 +1788,9 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       flushPendingContent(originalKey);
       let latest =
         tabsRef.current.find((t) => t.key === originalKey) ?? target;
-      // Read the folder through its ref so memoized children holding an older
-      // close-guard callback still resolve the current folder.
-      const folderNow = folderRef.current;
+      // Resolve the current root through refs so memoized children holding an
+      // older close-guard callback still see the freshest root list.
+      const folderNow = getActiveRoot();
       const suggested = latest.path
         ? baseNameOf(latest.path)
         : latest.fileName;
@@ -1719,8 +1856,9 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         );
         setCrashDrafts((prev) => prev.filter((d) => d.path !== updated.path));
         void refreshRecents();
-        if (folderNow && pathIsUnder(authorized.path, folderNow.path)) {
-          void refreshFolder(folderNow.path);
+        const owner = findRootForPath(rootsRef.current, authorized.path);
+        if (owner) {
+          void refreshRoot(rootKeyOf(owner.path));
         }
         showToast(`已保存为 ${updated.fileName}`);
         return updated;
@@ -1732,10 +1870,10 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     [
       applyPaneLayout,
       flushPendingContent,
-      folderRef,
+      getActiveRoot,
       migrateScrollPositions,
       recordDiskFingerprint,
-      refreshFolder,
+      refreshRoot,
       refreshRecents,
       remapNavHistories,
       showToast,
@@ -1763,7 +1901,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       );
       const defaultDir = initial.path
         ? parentDirOf(initial.path)
-        : (folderRef.current?.path ?? "");
+        : (getActiveRoot()?.path ?? "");
       const defaultPath = defaultDir
         ? joinFolderPath(defaultDir, suggested)
         : suggested;
@@ -1804,26 +1942,63 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     [
       activeSessionRef,
       flushPendingContent,
-      folderRef,
+      getActiveRoot,
       showToast,
       tabsRef,
     ],
   );
 
+  /**
+   * Add a folder as a root (existing roots stay open). Re-adding an already
+   * open root expands it, marks it active and toasts (B-06). A new root only
+   * joins the list after its first scan succeeds.
+   */
   const openFolderPath = useCallback(
     async (authorized: AuthorizedPath) => {
-      setFolder(authorized);
-      setFolderLoading(true);
+      const key = rootKeyOf(authorized.path);
+      const existing = rootsRef.current.find(
+        (root) => rootKeyOf(root.path) === key,
+      );
+      if (existing) {
+        if (existing.collapsed) {
+          commitRoots(setRootCollapsedInList(rootsRef.current, key, false));
+        }
+        updateLastInteractedRoot(key);
+        showToast("该文件夹已在侧栏中打开");
+        void persistSessionNow();
+        return;
+      }
+      setRootTrees((prev) => ({
+        ...prev,
+        [key]: { tree: [], loading: true, error: null },
+      }));
       try {
-        setTree(await ipc.scanFolder(authorized.path));
+        const nodes = await ipc.scanFolder(authorized.path);
+        lastRootScansRef.current[key] = nodes;
+        const name = authorized.name?.trim() || baseNameOfPath(authorized.path);
+        const next = addRootToList(
+          rootsRef.current,
+          authorized.path,
+          name,
+        ).roots;
+        commitRoots(next);
+        setRootTrees((prev) => ({
+          ...prev,
+          [key]: { tree: nodes, loading: false, error: null },
+        }));
+        updateLastInteractedRoot(key);
+        void persistSessionNow();
       } catch (err) {
+        setRootTrees((prev) => {
+          if (!(key in prev)) return prev;
+          const cleaned = { ...prev };
+          delete cleaned[key];
+          return cleaned;
+        });
         showToast(`无法打开文件夹：${(err as Error)?.message ?? err}`);
-        setTree([]);
-      } finally {
-        setFolderLoading(false);
       }
     },
-    [showToast],
+    [commitRoots, persistSessionNow, showToast, updateLastInteractedRoot],
   );
 
   const openPath = useCallback(
@@ -1867,6 +2042,10 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         (t) => t.path !== null && normalizePath(t.path) === normalized,
       );
       if (existing) {
+        if (existing.path) {
+          const owner = findRootForPath(rootsRef.current, existing.path);
+          if (owner) updateLastInteractedRoot(rootKeyOf(owner.path));
+        }
         if (!activate) {
           applyPaneLayout((layout) =>
             addTabToPaneBackground(layout, targetPane, existing.key),
@@ -1945,6 +2124,8 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
           createdMs: payload.createdMs,
         };
         if (activate) setMarkdownSourceMode(false);
+        const owner = findRootForPath(rootsRef.current, authorized.path);
+        if (owner) updateLastInteractedRoot(rootKeyOf(owner.path));
         setTabs((prev) => {
           if (prev.some((t) => t.key === session.key)) return prev;
           return [...prev, session];
@@ -2008,6 +2189,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       refreshRecents,
       rememberedScrollTop,
       showToast,
+      updateLastInteractedRoot,
     ],
   );
   const openPathRef = useRef(openPath);
@@ -2194,16 +2376,82 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       snapshot: SessionSnapshot,
       isActive: () => boolean,
     ): Promise<{ tabs: DocumentSession[]; activeKey: string | null } | null> => {
-      if (snapshot.folder) {
+      const migrated = migrateSessionSnapshot(snapshot);
+      searchScopeRef.current = migrated.searchScope;
+      setSearchScopeState(migrated.searchScope);
+
+      // 1) Re-authorize each recorded root sequentially; failures are skipped
+      //    (and reported once below) without broadening access to parents.
+      const restoredRoots: FolderRoot[] = [];
+      const failedRoots: string[] = [];
+      for (const item of migrated.roots) {
+        if (!isActive()) return null;
         try {
-          const authorized = await ipc.authorizePath(snapshot.folder);
-          if (authorized.isDir) await openFolderPath(authorized);
+          const authorized = await ipc.authorizePath(item.path);
+          if (!authorized.isDir) {
+            failedRoots.push(item.name || baseNameOfPath(item.path));
+            continue;
+          }
+          restoredRoots.push({
+            path: authorized.path,
+            name:
+              item.name?.trim() ||
+              authorized.name?.trim() ||
+              baseNameOfPath(authorized.path),
+            collapsed: item.collapsed,
+            pinned: item.pinned,
+          });
         } catch {
-          // Folder vanished since the last session; restore the tabs only.
+          failedRoots.push(item.name || baseNameOfPath(item.path));
         }
       }
       if (!isActive()) return null;
-      setSidebarOpen(snapshot.sidebarOpen);
+      commitRoots(restoredRoots);
+
+      // 2) Scan all roots in parallel (concurrency capped at 4), isolating
+      //    per-root failures into `rootTrees[key].error`.
+      const results: { key: string; state: RootTreeState }[] = [];
+      const queue = [...restoredRoots];
+      const runWorker = async () => {
+        for (;;) {
+          const root = queue.shift();
+          if (!root) return;
+          const key = rootKeyOf(root.path);
+          try {
+            const tree = await ipc.scanFolder(root.path);
+            lastRootScansRef.current[key] = tree;
+            results.push({ key, state: { tree, loading: false, error: null } });
+          } catch (err) {
+            results.push({
+              key,
+              state: {
+                tree: [],
+                loading: false,
+                error: (err as Error)?.message ?? String(err),
+              },
+            });
+          }
+        }
+      };
+      await Promise.all(
+        Array.from(
+          { length: Math.min(4, restoredRoots.length) },
+          () => runWorker(),
+        ),
+      );
+      if (!isActive()) return null;
+      const nextTrees: Record<string, RootTreeState> = {};
+      for (const result of results) nextTrees[result.key] = result.state;
+      setRootTrees(nextTrees);
+      if (failedRoots.length > 0) {
+        showToast(
+          `未能恢复以下文件夹（已跳过）：${failedRoots.join("、")}`,
+          undefined,
+          { type: "warning", detail: failedRoots.slice(0, 3).join("、") },
+        );
+      }
+      if (!isActive()) return null;
+      setSidebarOpen(migrated.sidebarOpen);
 
       const restored: DocumentSession[] = [];
       // Map snapshot tab identifiers (path or untitled:<n>) to the restored
@@ -2225,7 +2473,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         return normalizedIdToKey.get(normalizePath(id)) ?? null;
       };
 
-      for (const tab of snapshot.tabs) {
+      for (const tab of migrated.tabs) {
         if (!isActive()) return null;
         const scrollTop =
           typeof tab.scrollTop === "number" &&
@@ -2309,8 +2557,8 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
 
       if (!isActive()) return null;
       const layout = layoutFromSnapshot(
-        snapshot.split ?? null,
-        snapshot.activeTab,
+        migrated.split ?? null,
+        migrated.activeTab,
         restored.map((t) => t.key),
         resolveId,
       );
@@ -2325,11 +2573,22 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         }
       }
       setTabs(restored);
+      tabsRef.current = restored;
       applyPaneLayout(() => layout);
       setMarkdownSourceMode(false);
+      if (failedRoots.length > 0) {
+        // Persist only the remaining roots right away (B-04).
+        void persistSessionNow();
+      }
       return { tabs: restored, activeKey: activePaneKey(layout) };
     },
-    [applyPaneLayout, openFolderPath, recordDiskFingerprint],
+    [
+      applyPaneLayout,
+      commitRoots,
+      persistSessionNow,
+      recordDiskFingerprint,
+      showToast,
+    ],
   );
 
   const cycleTab = useCallback(
@@ -2437,7 +2696,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
    */
   const handleCreateFromTemplate = useCallback(
     async (request: TemplateCreateRequest): Promise<TemplateCreateOutcome> => {
-      const currentFolder = folderRef.current;
+      const currentFolder = getActiveRoot();
       try {
         if (currentFolder) {
           const parentDir = joinFolderPath(currentFolder.path, request.targetRelDir);
@@ -2446,7 +2705,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
             title: request.title,
             content: request.content,
           });
-          await refreshFolder(currentFolder.path);
+          await refreshRoot(rootKeyOf(currentFolder.path));
           const opened = await openPath(created);
           const finalName =
             created.replace(/\\/g, "/").split("/").pop() || request.fileName;
@@ -2497,10 +2756,11 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       applyPaneLayout,
       clearJumpStates,
       flushPendingContent,
+      getActiveRoot,
       openPath,
       pushPaneHistory,
       readingMode,
-      refreshFolder,
+      refreshRoot,
       showToast,
     ],
   );
@@ -2523,10 +2783,112 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     }
   }, [openFolderPath, showToast]);
 
-  const handleCloseFolder = useCallback(() => {
-    setFolder(null);
-    setTree([]);
-  }, []);
+  /** Remove one sidebar root: confirm, guard dirty tabs, revoke, close tabs. */
+  const removeRoot = useCallback(
+    async (rootKey: string) => {
+      const root = rootsRef.current.find(
+        (item) => rootKeyOf(item.path) === rootKey,
+      );
+      if (!root) return;
+      const keepRoots = rootsRef.current.filter(
+        (item) => rootKeyOf(item.path) !== rootKey,
+      );
+      flushPendingContent();
+      // Tabs owned by this root via longest prefix and not kept by another.
+      const ownedTabs = tabsRef.current.filter((tab) => {
+        if (!tab.path) return false;
+        const owner = findRootForPath(rootsRef.current, tab.path);
+        if (!owner || rootKeyOf(owner.path) !== rootKey) return false;
+        return findRootForPath(keepRoots, tab.path) === null;
+      });
+      if (ownedTabs.length > 0) {
+        const ok = await confirmAction({
+          title: "移除文件夹？",
+          message: `移除文件夹「${root.name}」？将关闭其下 ${ownedTabs.length} 个已打开的标签（不删除本地文件）。`,
+          confirmLabel: "移除",
+          cancelLabel: "取消",
+          destructive: true,
+        });
+        if (!ok) return;
+      }
+      const closeKeys = new Set<string>();
+      for (const tab of ownedTabs) {
+        closeKeys.add(tab.key);
+        if (tab.isDirty || tab.saveState === "external_conflict" || tab.saveState === "error") {
+          const decision = await prepareSessionForClose(tab, {
+            persist: (target) => persistPathSession(target),
+            forceOverwrite: (target) =>
+              persistPathSession(target, { forceOverwrite: true }),
+            saveAs: saveAsSession,
+            chooseUnsavedAction: chooseUnsavedCloseAction,
+            confirmDiscard: confirmDiscardClose,
+            confirmUntitled: confirmUntitledClose,
+          });
+          if (!decision.close) return;
+          closeKeys.add(decision.session.key);
+        }
+      }
+      try {
+        await ipc.revokeFolderRoot(
+          root.path,
+          keepRoots.map((item) => item.path),
+        );
+      } catch (err) {
+        showToast(`移除文件夹失败：${(err as Error)?.message ?? err}`);
+        return;
+      }
+      for (const key of closeKeys) clearTabTimers(key);
+      if (closeKeys.size > 0) {
+        tabsRef.current = tabsRef.current.filter(
+          (tab) => !closeKeys.has(tab.key),
+        );
+        setTabs((prev) => prev.filter((tab) => !closeKeys.has(tab.key)));
+        applyPaneLayout((layout) =>
+          removeKeysFromLayout(layout, (key) => closeKeys.has(key)),
+        );
+      }
+      commitRoots(removeRootFromList(rootsRef.current, rootKey));
+      setRootTrees((prev) => {
+        if (!(rootKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[rootKey];
+        return next;
+      });
+      lastRootScansRef.current[rootKey] = [];
+      if (lastInteractedRootKeyRef.current === rootKey) {
+        lastInteractedRootKeyRef.current = null;
+        setLastInteractedRootKey(null);
+      }
+      showToast(`已移除文件夹「${root.name}」`);
+      void persistSessionNow();
+    },
+    [
+      applyPaneLayout,
+      clearTabTimers,
+      commitRoots,
+      flushPendingContent,
+      persistPathSession,
+      persistSessionNow,
+      saveAsSession,
+      showToast,
+    ],
+  );
+
+  const handleToggleRootPinned = useCallback(
+    (rootKey: string, pinned: boolean) => {
+      commitRoots(setRootPinnedInList(rootsRef.current, rootKey, pinned));
+      void persistSessionNow();
+    },
+    [commitRoots, persistSessionNow],
+  );
+
+  const handleToggleRootCollapsed = useCallback(
+    (rootKey: string, collapsed: boolean) => {
+      commitRoots(setRootCollapsedInList(rootsRef.current, rootKey, collapsed));
+      void persistSessionNow();
+    },
+    [commitRoots, persistSessionNow],
+  );
 
   // Initial load: rebuild the previous Hot Exit session, then open any files
   // passed on the command line ("Open with"); only a truly empty start gets a
@@ -2606,10 +2968,15 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         typeof document.elementFromPoint === "function"
           ? document.elementFromPoint(pointer.x, pointer.y)
           : null;
-      return resolveExternalDropTarget(hit, pointer, {
-        hasFolder: folderRef.current !== null,
+      const target = resolveExternalDropTarget(hit, pointer, {
+        hasFolder: rootsRef.current.length > 0,
         sidebarVisible: sidebarOpenRef.current && !focusModeRef.current,
       });
+      const rootKeyHint =
+        hit && typeof hit.closest === "function"
+          ? (hit.closest("[data-root-key]")?.getAttribute("data-root-key") ?? null)
+          : null;
+      return { target, rootKeyHint };
     };
 
     const handleWindowBlur = () => {
@@ -2637,7 +3004,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
             y: payload.position.y / dpr,
           };
           cancelScheduledOver();
-          const target = resolveTargetAt(pointer);
+          const { target } = resolveTargetAt(pointer);
           setExternalDrag((prev) => ({
             active: true,
             target: sameExternalDropTarget(prev.target, target)
@@ -2657,7 +3024,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
               const pointer = pendingPointer;
               pendingPointer = null;
               if (disposed || !pointer) return;
-              const target = resolveTargetAt(pointer);
+              const { target } = resolveTargetAt(pointer);
               setExternalDrag((prev) => ({
                 active: true,
                 target: sameExternalDropTarget(prev.target, target)
@@ -2690,12 +3057,12 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
               setDropRipple((current) => (current?.id === id ? null : current));
             }, 450);
           }
-          const dropTarget = resolveTargetAt(pointer);
+          const { target: dropTarget, rootKeyHint } = resolveTargetAt(pointer);
           const dialogOpen =
             document.querySelector(".confirm-backdrop, .modal-backdrop") !==
             null;
           if (dropTarget !== null && !dialogOpen) {
-            handleExternalImportDrop(dropTarget, payload.paths);
+            handleExternalImportDrop(dropTarget, payload.paths, rootKeyHint);
             return;
           }
           void (async () => {
@@ -2853,7 +3220,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
    */
   const handleOpenWikiLink = useCallback(
     async (target: string, heading?: string | null) => {
-      if (!folderRef.current) {
+      if (rootsRef.current.length === 0) {
         showToast("请先打开文件夹，再跳转双链");
         return;
       }
@@ -3257,7 +3624,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     handleOpenFolderDialog,
     handleOpenFileDialog,
     handleNewUntitled,
-    folderRef,
+    rootsRef,
     setSearchModal,
     setCommandPaletteOpen,
     handleCloseTabRef,
@@ -3659,13 +4026,19 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     [discardPendingContent, recordDiskFingerprint, setTabs, tabsRef],
   );
 
-  const handleRenamePath = async (relPath: string, newName: string) => {
-    const currentFolder = folderRef.current;
-    if (!currentFolder) return;
-    const oldAbs = joinFolderPath(currentFolder.path, relPath);
+  const handleRenamePath = async (
+    rootKey: string,
+    relPath: string,
+    newName: string,
+  ) => {
+    const currentRoot = rootsRef.current.find(
+      (root) => rootKeyOf(root.path) === rootKey,
+    );
+    if (!currentRoot) return;
+    const oldAbs = joinFolderPath(currentRoot.path, relPath);
     const parentRel = parentDirOf(relPath);
     const newRel = parentRel ? `${parentRel}/${newName}` : newName;
-    const newAbs = joinFolderPath(currentFolder.path, newRel);
+    const newAbs = joinFolderPath(currentRoot.path, newRel);
     if (!(await saveTabsUnderPath(oldAbs))) return;
     try {
       const result = await ipc.renamePath(oldAbs, newAbs);
@@ -3730,7 +4103,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
           path: mappedPath,
         };
       });
-      await refreshFolder(currentFolder.path);
+      await refreshRoot(rootKey);
       applyRelocatedFiles(result.updatedFiles, { oldAbs, newAbs: finalPath });
       onCommentsPathChangedRef?.current?.({ oldAbs, newAbs: finalPath });
       setUnusedScan(null);
@@ -3750,12 +4123,21 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     }
   };
 
-  const handleTrashPath = async (relPath: string, isDirHint?: boolean) => {
-    const currentFolder = folderRef.current;
-    if (!currentFolder) return;
-    const abs = joinFolderPath(currentFolder.path, relPath);
+  const handleTrashPath = async (
+    rootKey: string,
+    relPath: string,
+    isDirHint?: boolean,
+  ) => {
+    const currentRoot = rootsRef.current.find(
+      (root) => rootKeyOf(root.path) === rootKey,
+    );
+    if (!currentRoot) return;
+    const abs = joinFolderPath(currentRoot.path, relPath);
     const normalizedRel = relPath.replace(/\\/g, "/");
-    const node = findTreeNodeByRelPath(tree, normalizedRel);
+    const node = findTreeNodeByRelPath(
+      rootTreesRef.current[rootKey]?.tree ?? [],
+      normalizedRel,
+    );
     const isFolder = isDirHint ?? node?.isDir ?? false;
     const childFileCount = isFolder && node ? countTreeFiles(node) : 0;
     const openTabCount = tabsRef.current.filter(
@@ -3805,7 +4187,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       applyPaneLayout((layout) =>
         removeKeysFromLayout(layout, (key) => removedKeys.has(key)),
       );
-      await refreshFolder(currentFolder.path);
+      await refreshRoot(rootKey);
       onCommentsPathChangedRef?.current?.({ oldAbs: abs, newAbs: null });
       void refreshRecents();
       void refreshPinnedFiles();
@@ -3888,11 +4270,31 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     [applyPaneLayout, migrateScrollPositions, remapNavHistories],
   );
 
-  const handleMovePath = async (relPath: string, destRelDir: string) => {
-    const currentFolder = folderRef.current;
-    if (!currentFolder) return;
-    const sourceAbs = joinFolderPath(currentFolder.path, relPath);
-    const destAbs = joinFolderPath(currentFolder.path, destRelDir);
+  const handleMovePath = async (
+    source: { rootKey: string; relPath: string },
+    dest: { rootKey: string; destRelDir: string },
+  ) => {
+    const sourceRoot = rootsRef.current.find(
+      (root) => rootKeyOf(root.path) === source.rootKey,
+    );
+    const destRoot = rootsRef.current.find(
+      (root) => rootKeyOf(root.path) === dest.rootKey,
+    );
+    if (!sourceRoot || !destRoot) {
+      showToast("文件夹已移除");
+      return;
+    }
+    const crossRoot = source.rootKey !== dest.rootKey;
+    const sourceAbs = joinFolderPath(sourceRoot.path, source.relPath);
+    const destAbs = joinFolderPath(destRoot.path, dest.destRelDir);
+    const originalParent = parentDirOf(sourceAbs);
+    // Same root and same parent folder: nothing to move.
+    if (
+      !crossRoot &&
+      normalizePath(originalParent) === normalizePath(destAbs)
+    ) {
+      return;
+    }
     if (!(await saveTabsUnderPath(sourceAbs))) return;
     let result;
     try {
@@ -3903,18 +4305,36 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     }
     const finalPath = result.finalPath;
     applyMovedFilePath(sourceAbs, finalPath);
-    applyRelocatedFiles(result.updatedFiles, { oldAbs: sourceAbs, newAbs: finalPath });
+    applyRelocatedFiles(result.updatedFiles, {
+      oldAbs: sourceAbs,
+      newAbs: finalPath,
+    });
     onCommentsPathChangedRef?.current?.({ oldAbs: sourceAbs, newAbs: finalPath });
     setUnusedScan(null);
-    await refreshFolder(currentFolder.path);
+
+    /** Refresh every currently open root touched by the given paths. */
+    const refreshOwnersOf = async (paths: readonly string[]) => {
+      const keys = new Set<string>();
+      for (const abs of paths) {
+        const owner = findRootForPath(rootsRef.current, abs);
+        if (owner) keys.add(rootKeyOf(owner.path));
+      }
+      await Promise.all(Array.from(keys).map((key) => refreshRoot(key)));
+    };
+    await refreshOwnersOf([sourceAbs, destAbs, finalPath]);
     void refreshRecents();
     void refreshPinnedFiles();
     void refreshSidebarSortPrefs();
+
     const fileName = baseNameOf(finalPath);
-    const destLabel = destRelDir
-      ? destRelDir.split("/").pop() || destRelDir
-      : "根目录";
-    const originalParent = parentDirOf(sourceAbs);
+    const destLeaf = dest.destRelDir
+      ? dest.destRelDir.split("/").pop() || dest.destRelDir
+      : "";
+    const destLabel = crossRoot
+      ? `${destRoot.name}${dest.destRelDir ? ` / ${destLeaf}` : "（根目录）"}`
+      : dest.destRelDir
+        ? destLeaf
+        : "根目录";
     const undoHints = reverseAssetMoves(result.movedAssets);
     const warned = result.warnings.length > 0;
     showToast(
@@ -3940,8 +4360,11 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
                 newAbs: restored.finalPath,
               });
               setUnusedScan(null);
-              const activeFolder = folderRef.current;
-              if (activeFolder) await refreshFolder(activeFolder.path);
+              await refreshOwnersOf([
+                finalPath,
+                restored.finalPath,
+                originalParent,
+              ]);
               void refreshRecents();
               void refreshPinnedFiles();
               void refreshSidebarSortPrefs();
@@ -3965,18 +4388,19 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     );
   };
 
-  const handleFindUnusedAssets = async () => {
-    const currentFolder = folderRef.current;
-    if (!currentFolder) return;
+  const handleFindUnusedAssets = async (rootKey: string | null) => {
+    const currentRoot =
+      rootsRef.current.find((root) => rootKeyOf(root.path) === rootKey) ?? null;
+    if (!currentRoot) return;
     try {
-      const assets = await ipc.findUnusedAssets(currentFolder.path);
+      const assets = await ipc.findUnusedAssets(currentRoot.path);
       if (assets.length === 0) {
         showToast("没有发现未使用的图片");
         return;
       }
       setUnusedScan({
-        folderPath: currentFolder.path,
-        folderName: currentFolder.name,
+        folderPath: currentRoot.path,
+        folderName: currentRoot.name,
         assets,
       });
     } catch (err) {
@@ -3991,8 +4415,9 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     try {
       const trashed = await ipc.trashUnusedAssets(scan.folderPath, relPaths);
       setUnusedScan(null);
-      if (folderRef.current?.path === scan.folderPath) {
-        await refreshFolder(scan.folderPath);
+      const owner = findRootForPath(rootsRef.current, scan.folderPath);
+      if (owner) {
+        await refreshRoot(rootKeyOf(owner.path));
       }
       void refreshRecents();
       void refreshPinnedFiles();
@@ -4010,20 +4435,23 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   };
 
   const handleCreateEntry = async (
+    rootKey: string,
     parentRelPath: string,
     name: string,
     kind: "file" | "folder",
   ) => {
-    const currentFolder = folderRef.current;
-    if (!currentFolder) return;
-    const parentAbs = joinFolderPath(currentFolder.path, parentRelPath);
+    const currentRoot = rootsRef.current.find(
+      (root) => rootKeyOf(root.path) === rootKey,
+    );
+    if (!currentRoot) return;
+    const parentAbs = joinFolderPath(currentRoot.path, parentRelPath);
     try {
       const created = await ipc.createPathEntry({
         parentDir: parentAbs,
         name,
         kind,
       });
-      await refreshFolder(currentFolder.path);
+      await refreshRoot(rootKey);
       if (kind === "file") {
         showToast("已新建文档");
         void openPath(created);
@@ -4098,8 +4526,8 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         .filter(Boolean);
       return parts.length >= 2 ? parts[parts.length - 2] : "";
     }
-    return folder?.name ?? "";
-  }, [activeSession, folder]);
+    return activeRoot?.name ?? "";
+  }, [activeSession, activeRoot]);
 
   const activePaneHistory = navHistories[paneLayout.activePane];
   const canGoBack = historyCanGoBack(activePaneHistory);
@@ -4151,12 +4579,13 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     setPageWidth,
     editorZoom,
     setEditorZoom,
-    folder,
-    setFolder,
-    tree,
-    setTree,
-    folderLoading,
-    setFolderLoading,
+    roots,
+    rootTrees,
+    searchScope,
+    setSearchScope: handleSearchScopeChange,
+    activeRootKey,
+    activeRoot,
+    lastInteractedRootKey,
     recentFiles,
     setRecentFiles,
     tabs,
@@ -4230,7 +4659,9 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     activeSessionRef,
     markdownSourceModeRef,
     activeKeyRef,
-    folderRef,
+    rootsRef,
+    rootTreesRef,
+    searchScopeRef,
     workspaceNotesRef,
     stageRef,
     scrollPositionsRef,
@@ -4265,6 +4696,10 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     handleSetManualSortOrder,
     handleTogglePinned,
     refreshFolder,
+    refreshRoot,
+    handleSetActiveRoot,
+    handleToggleRootPinned,
+    handleToggleRootCollapsed,
     persistPanelWidth,
     saveAsSession,
     exportMarkdownCopy,
@@ -4278,7 +4713,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     handleCreateFromTemplate,
     handleOpenFileDialog,
     handleOpenFolderDialog,
-    handleCloseFolder,
+    handleRemoveRoot: removeRoot,
     handleOpenLocalLink,
     handleOpenWikiLink,
     performCloseTabs,

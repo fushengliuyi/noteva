@@ -11,7 +11,7 @@ import {
   endKeyRecording,
   resetKeyRecordingForTests,
 } from "../core/keyRecording";
-import type { AuthorizedPath } from "../types/workspace";
+import type { FolderRoot } from "../types/workspace";
 import type { DocumentSession } from "../types/document";
 import { hasBlockingOverlay, useGlobalShortcuts } from "./useGlobalShortcuts";
 
@@ -111,7 +111,11 @@ function makeDeps(keymap = DEFAULT_KEYMAP) {
     handleOpenFolderDialog: vi.fn(async () => {}),
     handleOpenFileDialog: vi.fn(async () => {}),
     handleNewUntitled: vi.fn(),
-    folderRef: { current: { path: "F:/Notes" } as AuthorizedPath },
+    rootsRef: {
+      current: [
+        { path: "F:/Notes", name: "Notes", collapsed: false, pinned: false },
+      ] as FolderRoot[],
+    },
     setSearchModal: vi.fn(),
     setCommandPaletteOpen: vi.fn(),
     handleCloseTabRef: { current: handleCloseTab },
@@ -236,6 +240,22 @@ describe("useGlobalShortcuts keybinding runtime", () => {
       expect(event.defaultPrevented, entry.name).toBe(true);
       entry.verify();
     }
+  });
+
+  it("opens full-text search only when at least one folder root is open", async () => {
+    const deps = await mountShortcuts(DEFAULT_KEYMAP, {
+      rootsRef: { current: [] },
+    });
+    press({ key: "f", code: "KeyF", ctrlKey: true, shiftKey: true });
+    expect(deps.setSearchModal).not.toHaveBeenCalled();
+    clearMocks(deps);
+
+    deps.rootsRef.current = [
+      { path: "F:/Notes", name: "Notes", collapsed: false, pinned: false },
+      { path: "F:/Work", name: "Work", collapsed: false, pinned: false },
+    ];
+    press({ key: "f", code: "KeyF", ctrlKey: true, shiftKey: true });
+    expect(deps.setSearchModal).toHaveBeenCalledWith("content");
   });
 
   it("keeps fixed aliases working (cycle reverse, zoom shift, Mod+[ / Mod+])", async () => {

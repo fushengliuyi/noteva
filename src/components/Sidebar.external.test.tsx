@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultSidebarSortPrefs } from "../core/fileTreeSort";
 import type { DragImportJobState, ExternalDropTarget } from "../core/dragImport";
 import type { AuthorizedPath, FileNode } from "../types/workspace";
+import { rootKeyOf } from "../core/folderRoots";
 import { Sidebar } from "./Sidebar";
 
 function node(
@@ -44,14 +45,25 @@ interface RenderProps {
 function makeElement(props: RenderProps = {}) {
   return createElement(Sidebar, {
     width: 260,
-    folder: FOLDER,
-    tree: props.tree ?? TREE,
+    roots: [
+      {
+        root: {
+          path: FOLDER.path,
+          name: FOLDER.name,
+          collapsed: false,
+          pinned: false,
+        },
+        tree: props.tree ?? TREE,
+        loading: false,
+        error: null,
+      },
+    ],
+    activeRootKey: rootKeyOf(FOLDER.path),
     recentFiles: [],
     activePath: null,
-    loading: false,
     onOpenFile: () => {},
-    onOpenFolder: () => {},
-    onCloseFolder: () => {},
+    onAddFolder: () => {},
+    onRemoveRoot: () => {},
     onRefreshFolder: () => {},
     onSelectFile: () => {},
     onOpenRecent: () => {},
@@ -66,6 +78,8 @@ function makeElement(props: RenderProps = {}) {
     onSetManualSortOrder: () => {},
     onTogglePinned: () => {},
     onMovePath: () => {},
+    onToggleRootPinned: () => {},
+    onToggleRootCollapsed: () => {},
     onCleanupUnusedAssets: () => {},
     externalDropTarget: props.externalDropTarget ?? null,
     externalDropActive: props.externalDropActive ?? false,

@@ -62,12 +62,12 @@ async function flush(): Promise<void> {
 
 function Harness(props: {
   showToast: (message: string) => void;
-  folder: { path: string } | null;
+  roots: { path: string }[];
   refresh?: QuickNoteRefreshDeps;
 }) {
   controller = useQuickNoteSettings(
     props.showToast,
-    props.folder,
+    props.roots,
     props.refresh,
   );
   return null;
@@ -76,6 +76,7 @@ function Harness(props: {
 interface MountOptions {
   showToast?: (message: string) => void;
   folder?: { path: string } | null;
+  roots?: { path: string }[];
   refresh?: QuickNoteRefreshDeps;
 }
 
@@ -84,11 +85,12 @@ async function mountHook(options: MountOptions = {}) {
   document.body.appendChild(container);
   root = createRoot(container);
   const showToast = options.showToast ?? mocks.ipc.showToast;
+  const roots = options.roots ?? (options.folder ? [options.folder] : []);
   await act(async () => {
     root!.render(
       createElement(Harness, {
         showToast,
-        folder: options.folder ?? null,
+        roots,
         refresh: options.refresh,
       }),
     );
@@ -383,6 +385,66 @@ describe("useQuickNoteSettings saved notifications", () => {
     expect(refreshRecents).toHaveBeenCalledTimes(1);
     expect(refreshFolder).not.toHaveBeenCalled();
     expect(showToast).toHaveBeenCalledWith("已保存速记：a.md");
+  });
+
+  it("refreshes the owning root by longest prefix across multiple roots", async () => {
+    const refreshRecents = vi.fn();
+    const refreshFolder = vi.fn();
+    const showToast = vi.fn();
+    await mountHook({
+      showToast,
+      roots: [
+        { path: "F:/Notes" },
+        { path: "F:/Notes/Sub" },
+        { path: "F:/Work" },
+      ],
+      refresh: { refreshRecents, refreshFolder },
+    });
+    await act(async () => {
+      mocks.savedListener?.({
+        path: "F:/Notes/Sub/deep/a.md",
+        fileName: "a.md",
+        targetDir: "F:/Notes/Sub",
+        mode: "newFile",
+        created: true,
+      });
+      await flush();
+    });
+    expect(refreshFolder).toHaveBeenLastCalledWith("F:/Notes/Sub");
+    await act(async () => {
+      mocks.savedListener?.({
+        path: "F:/Notes/b.md",
+        fileName: "b.md",
+        targetDir: "F:/Notes",
+        mode: "newFile",
+        created: true,
+      });
+      await flush();
+    });
+    expect(refreshFolder).toHaveBeenLastCalledWith("F:/Notes");
+    await act(async () => {
+      mocks.savedListener?.({
+        path: "F:/Work/c.md",
+        fileName: "c.md",
+        targetDir: "F:/Work",
+        mode: "newFile",
+        created: true,
+      });
+      await flush();
+    });
+    expect(refreshFolder).toHaveBeenLastCalledWith("F:/Work");
+    expect(refreshFolder).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      mocks.savedListener?.({
+        path: "F:/Notes2/d.md",
+        fileName: "d.md",
+        targetDir: "F:/Notes2",
+        mode: "newFile",
+        created: true,
+      });
+      await flush();
+    });
+    expect(refreshFolder).toHaveBeenCalledTimes(3);
   });
 });
 

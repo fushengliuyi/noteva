@@ -214,6 +214,10 @@ const tauriClient: NotevaIpcClient = {
     return invoke<SearchMatch[]>("search_folder_text", { rootPath, query });
   },
 
+  revokeFolderRoot(path, keepRoots) {
+    return invoke<void>("revoke_folder_root", { path, keepRoots });
+  },
+
   listRecentFiles() {
     return invoke<RecentFile[]>("list_recent_files");
   },
@@ -747,6 +751,8 @@ function simpleHash(text: string): string {
 /** In-memory filesystem so the UI runs in a plain browser without the Rust backend. */
 function createBrowserPreviewClient(): NotevaIpcClient {
   const DEMO_FOLDER = "F:/Notes";
+  /** Second demo root returned by later `pickOpenFolder` calls in the preview. */
+  const DEMO_WORK_FOLDER = `${DEMO_FOLDER}-work`;
   const files = new Map<string, string>();
 
   files.set(
@@ -840,6 +846,41 @@ function createBrowserPreviewClient(): NotevaIpcClient {
       "- [ ] 事项 — 负责人 — 截止日期",
       "",
     ].join("\n"),
+  );
+  // Second demo root ("Work") files; keys live under `F:/Notes-work/` so the
+  // `F:/Notes/` root prefix never matches them (boundary is `/`).
+  files.set(
+    `${DEMO_WORK_FOLDER}/README.md`,
+    [
+      "# Work 演示文件夹",
+      "",
+      "这是第二个演示根，用来体验多文件夹侧栏：分组、置顶、折叠与跨根拖拽。",
+      "",
+      "- 在侧栏根头菜单里可以固定到顶部或移除文件夹",
+      "- 搜索时可在「当前根」与「所有根」之间切换",
+    ].join("\n"),
+  );
+  files.set(
+    `${DEMO_WORK_FOLDER}/项目/计划.md`,
+    [
+      "# 项目计划",
+      "",
+      "1. 整理需求",
+      "2. 拆分任务",
+      "3. 里程碑验收",
+    ].join("\n"),
+  );
+  files.set(
+    `${DEMO_WORK_FOLDER}/项目/复盘.md`,
+    [
+      "# 阶段复盘",
+      "",
+      "记录本周进展与下周计划，便于与 Notes 文件夹的同名文件区分。",
+    ].join("\n"),
+  );
+  files.set(
+    `${DEMO_WORK_FOLDER}/notes.txt`,
+    "Work 演示文件夹里的随手记。\n",
   );
 
   const recents: RecentFile[] = [];
@@ -1061,6 +1102,10 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     payload: MockTrashPayload | null;
   }
   const mockAllowedFolders: string[] = [DEMO_FOLDER];
+  const mockRootNames = new Map<string, string>([
+    [normalizeMockPath(DEMO_FOLDER), "Notes"],
+  ]);
+  let mockPickFolderCount = 0;
   const mockKnownDirs = new Set<string>();
   const trashRecords: MockTrashRecord[] = [];
   let mockTrashRetention: TrashRetentionDays = 30;
@@ -1716,7 +1761,17 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async pickOpenFolder() {
-      return { path: DEMO_FOLDER, isDir: true, name: "Notes" };
+      mockPickFolderCount += 1;
+      // Alternate between the two demo roots: 1st/3rd/5th → Notes, 2nd/4th → Work.
+      const isWork = mockPickFolderCount % 2 === 0;
+      const path = isWork ? DEMO_WORK_FOLDER : DEMO_FOLDER;
+      const name = isWork ? "Work" : "Notes";
+      if (!mockAllowedFolders.some((folder) => sameMockPath(folder, path))) {
+        mockAllowedFolders.push(path);
+      }
+      mockRootNames.set(normalizeMockPath(path), name);
+      rememberMockDirChain(path, true);
+      return { path, isDir: true, name };
     },
 
     async pickSaveLocation(defaultName) {
@@ -1835,7 +1890,30 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async authorizePath(path) {
-      if (files.has(path)) remember(path);
+      const clean = cleanMockPath(path);
+      const fileKey = Array.from(files.keys()).find((key) => sameMockPath(key, clean));
+      if (fileKey) {
+        remember(fileKey);
+        return {
+          path: fileKey,
+          isDir: false,
+          name: fileKey.split("/").pop() ?? fileKey,
+        };
+      }
+      if (isMockPathAllowed(clean) && mockDirExists(clean)) {
+        const key = normalizeMockPath(clean);
+        const display =
+          mockAllowedFolders.find(
+            (folder) => normalizeMockPath(cleanMockPath(folder)) === key,
+          ) ??
+          mockDirNames.get(key) ??
+          clean;
+        return {
+          path: display,
+          isDir: true,
+          name: mockRootNames.get(key) ?? display.split("/").pop() ?? display,
+        };
+      }
       return { path, isDir: false, name: path.split("/").pop() ?? path };
     },
 
@@ -1888,22 +1966,33 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async scanFolder(rootPath) {
-      return buildTree(rootPath);
+      const clean = cleanMockPath(rootPath);
+      if (!isMockPathAllowed(clean)) {
+        throw mockTrashError("PATH_OUTSIDE_WORKSPACE", "尚未授权访问该位置");
+      }
+      return buildTree(clean);
     },
 
     async searchFolder(rootPath, query) {
+      const clean = cleanMockPath(rootPath);
+      if (!isMockPathAllowed(clean)) {
+        throw mockTrashError("PATH_OUTSIDE_WORKSPACE", "尚未授权访问该位置");
+      }
       const needle = query.trim().toLowerCase();
       if (!needle) return [];
       const out: SearchMatch[] = [];
+      const prefix = `${normalizeMockPath(clean)}/`;
       for (const [path, content] of files) {
-        if (!path.startsWith(`${rootPath}/`)) continue;
-        const relPath = path.slice(rootPath.length + 1);
+        const normalizedPath = normalizeMockPath(path);
+        if (!normalizedPath.startsWith(prefix)) continue;
+        const cleanPath = cleanMockPath(path);
+        const relPath = cleanPath.slice(clean.length + 1);
         const fileName = path.split("/").pop() ?? path;
         content.split("\n").forEach((line, idx) => {
           const col = line.toLowerCase().indexOf(needle);
           if (col >= 0 && out.length < 200) {
             out.push({
-              rootPath,
+              rootPath: clean,
               relPath,
               fileName,
               fileType: extensionOf(fileName),
@@ -1915,6 +2004,30 @@ function createBrowserPreviewClient(): NotevaIpcClient {
         });
       }
       return out;
+    },
+
+    async revokeFolderRoot(path, keepRoots) {
+      const targetKey = normalizeMockPath(cleanMockPath(path));
+      if (!targetKey) return;
+      // Keep only roots that were already allowed before the revoke (never grant new paths).
+      const keep = keepRoots
+        .map((item) => cleanMockPath(item))
+        .filter((item) => item.length > 0 && isMockPathAllowed(item));
+      const remaining = mockAllowedFolders.filter(
+        (folder) => normalizeMockPath(cleanMockPath(folder)) !== targetKey,
+      );
+      for (const item of keep) {
+        const key = normalizeMockPath(item);
+        if (
+          !remaining.some(
+            (folder) => normalizeMockPath(cleanMockPath(folder)) === key,
+          )
+        ) {
+          remaining.push(item);
+        }
+      }
+      mockAllowedFolders.length = 0;
+      mockAllowedFolders.push(...remaining);
     },
 
     async listRecentFiles() {
@@ -2785,11 +2898,14 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async saveSession(snapshot) {
-      mockSession = snapshot;
+      // Deep clone so callers can't mutate the stored multi-root snapshot.
+      mockSession = JSON.parse(JSON.stringify(snapshot)) as SessionSnapshot;
     },
 
     async loadSession() {
-      return mockSession;
+      return mockSession
+        ? (JSON.parse(JSON.stringify(mockSession)) as SessionSnapshot)
+        : null;
     },
 
     async openNewWindow() {

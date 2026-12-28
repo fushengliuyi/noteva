@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { pathIsUnder } from "../app/appSupport";
+import { findRootForPath } from "../core/folderRoots";
 import {
   DEFAULT_QUICK_NOTE_RUNTIME_STATUS,
   DEFAULT_QUICK_NOTE_SETTINGS,
@@ -64,7 +64,7 @@ function mergeSettings(
 
 export function useQuickNoteSettings(
   showToast: (message: string) => void,
-  folder: { path: string } | null,
+  roots: readonly { path: string }[],
   refresh?: QuickNoteRefreshDeps,
 ): QuickNoteSettingsController {
   const [settings, setSettings] = useState<QuickNoteSettings>(
@@ -77,8 +77,8 @@ export function useQuickNoteSettings(
   const [saving, setSaving] = useState(false);
 
   const settingsRef = useRef<QuickNoteSettings>(settings);
-  const folderRef = useRef(folder);
-  folderRef.current = folder;
+  const rootsRef = useRef(roots);
+  rootsRef.current = roots;
   const showToastRef = useRef(showToast);
   showToastRef.current = showToast;
   const refreshRef = useRef<QuickNoteRefreshDeps | undefined>(refresh);
@@ -146,12 +146,12 @@ export function useQuickNoteSettings(
         } catch {
           // Refresh failures must not block the saved notification.
         }
-        const currentFolder = folderRef.current;
-        if (currentFolder && pathIsUnder(saved.path, currentFolder.path)) {
+        const owner = findRootForPath(rootsRef.current, saved.path);
+        if (owner) {
           try {
-            void Promise.resolve(
-              deps?.refreshFolder(currentFolder.path),
-            ).catch(() => {});
+            void Promise.resolve(deps?.refreshFolder(owner.path)).catch(
+              () => {},
+            );
           } catch {
             // Refresh failures must not block the saved notification.
           }

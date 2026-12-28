@@ -11,6 +11,7 @@ import {
 } from "../core/fileTreeSort";
 import { dismissToast, getToastsSnapshot } from "../core/toastStore";
 import type { AuthorizedPath, FileNode } from "../types/workspace";
+import { rootKeyOf } from "../core/folderRoots";
 import { Sidebar } from "./Sidebar";
 
 function node(
@@ -72,19 +73,32 @@ function Harness({
   (globalThis as { __sidebarTestPrefs?: SidebarSortPrefs }).__sidebarTestPrefs =
     prefs;
   return createElement(Sidebar, {
-    folder: FOLDER,
-    tree,
+    roots: [
+      {
+        root: {
+          path: FOLDER.path,
+          name: FOLDER.name,
+          collapsed: false,
+          pinned: false,
+        },
+        tree,
+        loading: false,
+        error: null,
+      },
+    ],
+    activeRootKey: rootKeyOf(FOLDER.path),
     recentFiles: [],
     activePath,
-    loading: false,
     onOpenFile: () => {},
-    onOpenFolder: () => {},
-    onCloseFolder: () => {},
+    onAddFolder: () => {},
+    onRemoveRoot: () => {},
     onRefreshFolder: () => {},
-    onSelectFile: calls.select,
+    onSelectFile: (_rootKey: string, relPath: string, split?: boolean) =>
+      calls.select(relPath, split),
     onOpenRecent: () => {},
     onRemoveRecent: () => {},
-    onRenamePath: calls.rename,
+    onRenamePath: (_rootKey: string, relPath: string, newName: string) =>
+      calls.rename(relPath, newName),
     onTrashPath: () => {},
     onCreateEntry: () => {},
     pinnedPaths,
@@ -120,7 +134,12 @@ function Harness({
       }));
     },
     onTogglePinned: calls.togglePin,
-    onMovePath: calls.move,
+    onToggleRootPinned: () => {},
+    onToggleRootCollapsed: () => {},
+    onMovePath: (
+      source: { rootKey: string; relPath: string },
+      dest: { rootKey: string; destRelDir: string },
+    ) => calls.move(source.relPath, dest.destRelDir),
     onCleanupUnusedAssets: () => {},
   });
 }

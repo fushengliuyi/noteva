@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { serializeOverrides } from "../core/keybindings";
+import type { SessionSnapshot } from "../types/document";
 import type { OpenPresentation, TraySettingsPatch } from "./commands";
 import { ipc } from "./bridge";
 
@@ -1871,4 +1872,107 @@ describe("desktop tray IPC client", () => {
       vi.resetModules();
     }
   }, 15_000);
+});
+
+describe("browser preview multi-root mocks (#59)", () => {
+  it("pickOpenFolder alternates demo roots and authorizePath recognizes authorized directories", async () => {
+    const first = await ipc.pickOpenFolder();
+    expect(first).toEqual({ path: "F:/Notes", isDir: true, name: "Notes" });
+    const second = await ipc.pickOpenFolder();
+    expect(second).toEqual({ path: "F:/Notes-work", isDir: true, name: "Work" });
+    const third = await ipc.pickOpenFolder();
+    expect(third).toEqual({ path: "F:/Notes", isDir: true, name: "Notes" });
+
+    const authorized = await ipc.authorizePath("F:/Notes-work");
+    expect(authorized).toEqual({
+      path: "F:/Notes-work",
+      isDir: true,
+      name: "Work",
+    });
+    const authorizedWithSlash = await ipc.authorizePath("F:/Notes-work/");
+    expect(authorizedWithSlash.isDir).toBe(true);
+    expect(authorizedWithSlash.path).toBe("F:/Notes-work");
+
+    const file = await ipc.readDocument("F:/Notes-work/项目/计划.md");
+    expect(file.content).toContain("项目计划");
+  });
+
+  it("separates scanFolder and searchFolder results at the root path boundary", async () => {
+    const notesTree = await ipc.scanFolder("F:/Notes");
+    const notesNames = notesTree.map((node) => node.name);
+    expect(notesNames).not.toContain("README.md");
+    expect(notesNames).not.toContain("-work");
+
+    const workTree = await ipc.scanFolder("F:/Notes-work");
+    const workNames = workTree.map((node) => node.name);
+    expect(workNames).toContain("README.md");
+    expect(workNames).toContain("项目");
+    expect(workNames).not.toContain("欢迎使用.md");
+
+    const notesHits = await ipc.searchFolder("F:/Notes", "项目");
+    expect(notesHits.some((hit) => hit.relPath === "项目/计划.md")).toBe(false);
+    expect(notesHits.every((hit) => hit.rootPath === "F:/Notes")).toBe(true);
+
+    const workHits = await ipc.searchFolder("F:/Notes-work", "项目");
+    expect(
+      workHits.some(
+        (hit) =>
+          hit.rootPath === "F:/Notes-work" && hit.relPath === "项目/计划.md",
+      ),
+    ).toBe(true);
+
+    // Trailing slash on the root argument is tolerated.
+    const workHitsSlash = await ipc.searchFolder("F:/Notes-work/", "项目");
+    expect(workHitsSlash.some((hit) => hit.relPath === "项目/计划.md")).toBe(true);
+  });
+
+  it("revokeFolderRoot removes the root grant while keeping other roots usable", async () => {
+    // 4th pick → Work, re-authorizing it after any earlier revoke.
+    const work = await ipc.pickOpenFolder();
+    expect(work?.path).toBe("F:/Notes-work");
+    await expect(ipc.scanFolder("F:/Notes-work")).resolves.toBeDefined();
+
+    await ipc.revokeFolderRoot("F:/Notes-work", ["F:/Notes"]);
+
+    await expect(ipc.scanFolder("F:/Notes-work")).rejects.toMatchObject({
+      code: "PATH_OUTSIDE_WORKSPACE",
+    });
+    await expect(
+      ipc.searchFolder("F:/Notes-work", "项目"),
+    ).rejects.toMatchObject({ code: "PATH_OUTSIDE_WORKSPACE" });
+    await expect(ipc.scanFolder("F:/Notes")).resolves.toBeDefined();
+    await expect(ipc.readDocument("F:/Notes-work/README.md")).resolves.toBeDefined();
+    const reauthorized = await ipc.authorizePath("F:/Notes-work");
+    expect(reauthorized.isDir).toBe(false);
+  });
+
+  it("round-trips multi-root session snapshots with searchScope", async () => {
+    const snapshot: SessionSnapshot = {
+      folder: "F:/Notes",
+      roots: [
+        { path: "F:/Notes", name: "Notes", collapsed: false, pinned: true },
+        { path: "F:/Notes-work", name: "Work", collapsed: true, pinned: false },
+      ],
+      searchScope: "all",
+      activeTab: "F:/Notes-work/README.md",
+      sidebarOpen: false,
+      tabs: [
+        {
+          path: "F:/Notes-work/README.md",
+          fileName: "README.md",
+          content: "# Work",
+          encoding: "utf-8",
+          eol: "lf",
+          dirty: false,
+        },
+      ],
+      split: null,
+    };
+    await ipc.saveSession(snapshot);
+    const loaded = await ipc.loadSession();
+    expect(loaded).toEqual(snapshot);
+    loaded!.roots![0].pinned = false;
+    const again = await ipc.loadSession();
+    expect(again!.roots![0].pinned).toBe(true);
+  });
 });

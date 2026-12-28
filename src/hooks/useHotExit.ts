@@ -1,8 +1,8 @@
 import { useCallback, useEffect } from "react";
 import type { MutableRefObject } from "react";
 import { ipc } from "../ipc/bridge";
-import type { DocumentSession } from "../types/document";
-import type { AuthorizedPath } from "../types/workspace";
+import type { DocumentSession, SearchScope, SessionSnapshot } from "../types/document";
+import type { FolderRoot } from "../types/workspace";
 import {
   isSplitOpen,
   scrollPositionKey,
@@ -13,18 +13,20 @@ import {
   SESSION_SAVE_DEBOUNCE_MS,
   untitledSeqOf,
 } from "../app/appSupport";
-import type { SessionSnapshot } from "../types/document";
+import { buildSessionSnapshot as buildSnapshotFromState } from "../core/sessionSnapshot";
 
 interface HotExitDeps {
   tabs: DocumentSession[];
   paneLayout: PaneLayout;
-  folder: AuthorizedPath | null;
+  roots: FolderRoot[];
+  searchScope: SearchScope;
   sidebarOpen: boolean;
   sessionReadyRef: MutableRefObject<boolean>;
   tabsRef: MutableRefObject<DocumentSession[]>;
   paneLayoutRef: MutableRefObject<PaneLayout>;
   activeKeyRef: MutableRefObject<string | null>;
-  folderRef: MutableRefObject<AuthorizedPath | null>;
+  rootsRef: MutableRefObject<FolderRoot[]>;
+  searchScopeRef: MutableRefObject<SearchScope>;
   sidebarOpenRef: MutableRefObject<boolean>;
   scrollPositionsRef: MutableRefObject<Map<string, number>>;
   scrollPersistTimerRef: MutableRefObject<number | null>;
@@ -33,13 +35,15 @@ interface HotExitDeps {
 export function useHotExit({
   tabs,
   paneLayout,
-  folder,
+  roots,
+  searchScope,
   sidebarOpen,
   sessionReadyRef,
   tabsRef,
   paneLayoutRef,
   activeKeyRef,
-  folderRef,
+  rootsRef,
+  searchScopeRef,
   sidebarOpenRef,
   scrollPositionsRef,
   scrollPersistTimerRef,
@@ -65,8 +69,9 @@ export function useHotExit({
       }
       return 0;
     };
-    return {
-      folder: folderRef.current?.path ?? null,
+    return buildSnapshotFromState({
+      roots: rootsRef.current,
+      searchScope: searchScopeRef.current,
       activeTab: activeKeyRef.current,
       sidebarOpen: sidebarOpenRef.current,
       tabs: tabsRef.current.map((tab) => ({
@@ -93,7 +98,7 @@ export function useHotExit({
             rightActive: layout.right.active ? tabId(layout.right.active) : null,
           }
         : null,
-    };
+    });
   }, []);
 
   const persistSessionNow = useCallback(async () => {
@@ -142,7 +147,7 @@ export function useHotExit({
       void persistSessionNow();
     }, SESSION_SAVE_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [tabs, paneLayout, folder, sidebarOpen, persistSessionNow, sessionReadyRef]);
+  }, [tabs, paneLayout, roots, searchScope, sidebarOpen, persistSessionNow, sessionReadyRef]);
 
   return {
     persistSessionNow,
