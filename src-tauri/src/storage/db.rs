@@ -35,6 +35,7 @@ pub const APPEARANCE_KEY: &str = "appearance.theme";
 pub const KEYBINDINGS_KEY: &str = "keybindings.overrides";
 pub const QUICK_NOTE_SETTINGS_KEY: &str = "quickNote.settings";
 pub const QUICK_NOTE_DRAFT_KEY: &str = "quickNote.draft";
+pub const OPEN_PRESENTATION_KEY: &str = "window.openPresentation";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrashEntryRecord {
@@ -684,6 +685,15 @@ impl AppDb {
 
     pub fn delete_quick_note_draft(&self) -> Result<(), AppError> {
         self.delete_app_setting_raw(QUICK_NOTE_DRAFT_KEY)
+    }
+
+    /// Raw JSON value for the quiet-open presentation preference.
+    pub fn get_open_presentation(&self) -> Result<Option<String>, AppError> {
+        self.get_app_setting_raw(OPEN_PRESENTATION_KEY)
+    }
+
+    pub fn set_open_presentation(&self, json: &str) -> Result<(), AppError> {
+        self.set_app_setting_raw(OPEN_PRESENTATION_KEY, json)
     }
 
     fn get_app_setting_raw(&self, key: &str) -> Result<Option<String>, AppError> {
@@ -2678,6 +2688,91 @@ mod tests {
         );
         assert_eq!(reopened.get_quick_note_draft().unwrap().as_deref(), Some(draft));
         drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rt19_open_presentation_round_trips_and_survives_reopen() {
+        let (dir, db) = temp_db();
+        let current = "\"currentScreen\"";
+        db.set_open_presentation(current).unwrap();
+        assert_eq!(db.get_open_presentation().unwrap().as_deref(), Some(current));
+        {
+            let conn = db.lock().unwrap();
+            let (value, updated_at): (String, i64) = conn
+                .query_row(
+                    "SELECT value, updated_at FROM app_settings WHERE key = ?1",
+                    params![OPEN_PRESENTATION_KEY],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(value, current);
+            assert!(updated_at > 0);
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM app_settings WHERE key = ?1",
+                    params![OPEN_PRESENTATION_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        // Overwriting updates the same row (no duplicate keys).
+        let background = "\"backgroundOnly\"";
+        db.set_open_presentation(background).unwrap();
+        assert_eq!(
+            db.get_open_presentation().unwrap().as_deref(),
+            Some(background)
+        );
+        {
+            let conn = db.lock().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM app_settings WHERE key = ?1",
+                    params![OPEN_PRESENTATION_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        drop(db);
+        let reopened = AppDb::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_open_presentation().unwrap().as_deref(),
+            Some(background)
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rt20_open_presentation_missing_and_invalid_values_fall_back() {
+        use crate::window_show::{parse_open_presentation, OpenPresentation};
+
+        let (dir, db) = temp_db();
+        let missing = db.get_open_presentation().unwrap();
+        assert_eq!(missing, None);
+        assert_eq!(
+            parse_open_presentation(missing.as_deref()),
+            OpenPresentation::OtherScreen
+        );
+
+        // Raw invalid/unknown values are preserved verbatim on read (never
+        // rewritten) and parse back to the default without failing.
+        for invalid in ["not-json", "\"bogus\"", "", "\"OtherScreen\""] {
+            db.set_open_presentation(invalid).unwrap();
+            let read_back = db.get_open_presentation().unwrap();
+            assert_eq!(read_back.as_deref(), Some(invalid));
+            assert_eq!(
+                parse_open_presentation(read_back.as_deref()),
+                OpenPresentation::OtherScreen,
+                "invalid={invalid:?}"
+            );
+        }
+
+        drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

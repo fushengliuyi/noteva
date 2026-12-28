@@ -4,11 +4,12 @@ mod error;
 mod fs;
 mod security;
 mod storage;
+mod window_show;
 mod window_state;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager, WindowEvent};
@@ -34,13 +35,18 @@ pub struct AppState {
     pub quick_note: Mutex<commands::quick_note::QuickNoteRuntime>,
     /// Process-wide serialization lock for quick-note file writes.
     pub quick_note_write: Mutex<()>,
+    /// Lock-free mirror of the persisted openPresentation setting (0/1/2).
+    /// Read by the single-instance callback without touching SQLite.
+    pub open_presentation: AtomicU8,
 }
 
 /// Runs in the running instance when another Noteva process starts
 /// (Explorer double-click on `.md`, `noteva.exe <path>`, "Open with Noteva"):
-/// grant exactly the forwarded paths, raise the existing window, and hand the
-/// paths to the frontend as `app:open-paths` so they open as tabs. Never
-/// infers broader filesystem access than the second launch asked for.
+/// grant exactly the forwarded paths, present the existing main window, and
+/// hand the paths to the frontend as `app:open-paths` so they open as tabs.
+/// A pathless second launch keeps the original raise+focus behavior; launches
+/// carrying files follow the persisted quiet-open presentation (never focusing)
+/// and never infer broader filesystem access than the second launch asked for.
 #[cfg(desktop)]
 fn handle_second_instance(app: &tauri::AppHandle, argv: Vec<String>, cwd: String) {
     let mut opened = Vec::new();
@@ -65,10 +71,23 @@ fn handle_second_instance(app: &tauri::AppHandle, argv: Vec<String>, cwd: String
             }
         }
     }
+    // The allowed-path guard is released above; reading the in-memory mirror
+    // and presenting the window never holds a state lock.
+    let presentation = if opened.is_empty() {
+        None
+    } else {
+        Some(window_show::current_presentation(state.inner()))
+    };
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        match presentation {
+            None => {
+                // Pathless second launch keeps the existing raise+focus behavior.
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            Some(mode) => window_show::present_main_window(app, &window, mode),
+        }
     }
     if !opened.is_empty() {
         let _ = app.emit("app:open-paths", opened);
@@ -126,10 +145,22 @@ pub fn run() {
                 export_jobs: Mutex::new(HashMap::new()),
                 quick_note: Mutex::new(commands::quick_note::QuickNoteRuntime::default()),
                 quick_note_write: Mutex::new(()),
+                open_presentation: AtomicU8::new(0),
             });
             // Register the persisted quick-note target/shortcut on the main
             // thread, before the UI makes its first IPC call.
             commands::quick_note::startup_load(app.handle());
+            // Seed the lock-free openPresentation mirror from AppData. Read
+            // failure falls back to OtherScreen and is never fatal.
+            {
+                let state = app.state::<AppState>();
+                match state.db.lock() {
+                    Ok(db) => window_show::startup_load(app.handle(), &db),
+                    Err(_) => eprintln!(
+                        "[noteva-window-show] database lock poisoned during startup"
+                    ),
+                };
+            }
             // Sweep expired entries, orphan payloads, and stale `.staging/`
             // contents off the UI thread. Errors are logged, never fatal.
             let cleanup_handle = app.handle().clone();
@@ -205,6 +236,8 @@ pub fn run() {
             commands::picker::pick_folder_zip_location,
             commands::picker::authorize_path,
             commands::window::open_new_window,
+            commands::window::get_open_presentation,
+            commands::window::set_open_presentation,
             commands::paths::take_pending_open_paths,
             commands::session::save_session,
             commands::session::load_session,
