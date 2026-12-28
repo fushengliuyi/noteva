@@ -24,6 +24,7 @@ import {
   FolderOpen,
   Info,
   Keyboard,
+  LayoutGrid,
   Maximize2,
   MessageSquare,
   Minimize2,
@@ -127,6 +128,8 @@ interface StatusBarProps {
   /** Save dialog or ZIP export is in progress in this window. */
   exportingFolder: boolean;
   onExportFolderZip: () => void;
+  /** Open the active root's folder overview tab (optional entry). */
+  onOpenFolderOverview?: () => void;
   /** Active folder ZIP job; null/undefined when idle. */
   folderZipJob?: FolderZipJobState | null;
   onCancelFolderZip?: () => void;
@@ -243,6 +246,7 @@ export function StatusBar({
   folderName,
   exportingFolder,
   onExportFolderZip,
+  onOpenFolderOverview,
   folderZipJob = null,
   onCancelFolderZip,
   onPrint,
@@ -583,6 +587,15 @@ export function StatusBar({
                   <div className="status-menu-section">
                     {FOLDER_ZIP_COPY.menuSection}
                   </div>
+                  {onOpenFolderOverview && (
+                    <button
+                      type="button"
+                      onClick={runAndClose(onOpenFolderOverview)}
+                    >
+                      <LayoutGrid size={13} />
+                      <span>打开文件夹概览</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={exportingFolder}

@@ -27,6 +27,7 @@ import {
   ImageOff,
   ArrowDownAZ,
   Check,
+  LayoutGrid,
   Link2,
   ListOrdered,
   MessageSquare,
@@ -130,6 +131,8 @@ export interface SidebarProps {
   onCleanupUnusedAssets: (rootKey: string) => void;
   /** Open the aggregated comments dialog for a folder (absolute path). */
   onShowFolderComments?: (folderPath: string) => void;
+  /** Open a folder overview tab for a directory inside a root ("" = root). */
+  onOpenOverview?: (rootKey: string, relDir: string) => void;
   onToggleRootActive?: (rootKey: string) => void;
   /** External OS drag target (render-only highlight classes, #48). */
   externalDropTarget?: ExternalDropTarget | null;
@@ -361,6 +364,7 @@ function SidebarComponent({
   onExportRootZip,
   onCleanupUnusedAssets,
   onShowFolderComments,
+  onOpenOverview,
   onToggleRootActive,
   externalDropTarget = null,
   externalDropActive = false,
@@ -1232,6 +1236,17 @@ function SidebarComponent({
                   <div className="tree-row-actions">
                     <button
                       type="button"
+                      title="打开概览"
+                      aria-label="打开概览"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenOverview?.(ctx.rootKey, node.relPath);
+                      }}
+                    >
+                      <LayoutGrid size={12} />
+                    </button>
+                    <button
+                      type="button"
                       title="查看此文件夹的评论"
                       aria-label={`查看「${node.name}」的评论`}
                       onClick={(e) => {
@@ -1785,6 +1800,17 @@ function SidebarComponent({
         >
           <RefreshCw size={13} />
           <span>刷新</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="sort-menu-item root-menu-item"
+          onClick={() =>
+            runRootMenuAction(() => onOpenOverview?.(rootKey, ""))
+          }
+        >
+          <LayoutGrid size={13} />
+          <span>打开文件夹概览</span>
         </button>
         <button
           type="button"

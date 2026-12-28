@@ -74,6 +74,7 @@ const calls = {
   onExportRootZip: vi.fn(),
   onCleanupUnusedAssets: vi.fn(),
   onShowFolderComments: vi.fn(),
+  onOpenOverview: vi.fn(),
   onToggleRootActive: vi.fn(),
 };
 
@@ -454,6 +455,7 @@ describe("Sidebar multi-root workspace (#59)", () => {
       "新建文档",
       "新建文件夹",
       "刷新",
+      "打开文件夹概览",
       "在资源管理器中显示",
       "导出文件夹为 ZIP…",
       "清理未使用图片…",
@@ -491,6 +493,10 @@ describe("Sidebar multi-root workspace (#59)", () => {
     clickItem("刷新");
     expect(calls.onRefreshFolder).toHaveBeenCalledWith(keyAlpha);
     expect(document.body.querySelector(".root-menu")).toBeNull();
+
+    openRootMenu(keyAlpha);
+    clickItem("打开文件夹概览");
+    expect(calls.onOpenOverview).toHaveBeenCalledWith(keyAlpha, "");
 
     openRootMenu(keyAlpha);
     clickItem("新建文档");
@@ -910,5 +916,26 @@ describe("Sidebar multi-root workspace (#59)", () => {
     expect(
       container.querySelector<HTMLElement>(".sidebar")!.dataset.internalDrag,
     ).toBeUndefined();
+  });
+
+  it("opens a child folder overview from the directory row action", () => {
+    const alpha = makeView("F:/Alpha", "Alpha", [
+      node("docs", "docs", true, [node("a.md", "docs/a.md", false)]),
+    ]);
+    const beta = makeView("F:/Beta", "Beta", [
+      node("b.md", "b.md", false),
+    ]);
+    const keyAlpha = rootKeyOf(alpha.root.path);
+    render(makeProps([alpha, beta]));
+
+    const btn = group(keyAlpha).querySelector<HTMLButtonElement>(
+      '.tree-row-actions button[aria-label="打开概览"]',
+    );
+    expect(btn).not.toBeNull();
+    expect(btn!.title).toBe("打开概览");
+    act(() => btn!.click());
+    expect(calls.onOpenOverview).toHaveBeenCalledWith(keyAlpha, "docs");
+    // The directory row itself must not toggle expand on action click.
+    expect(group(keyAlpha).textContent).not.toContain("a.md");
   });
 });

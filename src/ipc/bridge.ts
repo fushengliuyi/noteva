@@ -3,6 +3,13 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { extensionOf } from "../core/fileKind";
 import { EXPORT_SAME_FILE_CODE } from "../core/markdownExport";
 import {
+  defaultFolderOverviewPrefs,
+  isSafeRelDir,
+  normalizeFolderOverviewPrefs,
+  normalizeRelDir,
+} from "../core/folderOverview";
+import { joinFolderPath } from "../core/paths";
+import {
   defaultSidebarSortPrefs,
   normalizeSortPrefs,
   normalizeTreePath,
@@ -13,6 +20,10 @@ import {
 import type {
   CrashDraftRecord,
   DiskFingerprint,
+  FolderOverviewFile,
+  FolderOverviewFolder,
+  FolderOverviewPayload,
+  FolderOverviewPrefs,
   ReadDocumentPayload,
   RelocateResult,
   SavedImageAsset,
@@ -433,6 +444,22 @@ const tauriClient: NotevaIpcClient = {
     return invoke<SidebarSortPrefs>("get_sidebar_sort_prefs");
   },
 
+  readFolderOverview(rootPath, relDir, options) {
+    return invoke<FolderOverviewPayload>("read_folder_overview", {
+      rootPath,
+      relDir,
+      options,
+    });
+  },
+
+  getFolderOverviewPrefs() {
+    return invoke<FolderOverviewPrefs>("get_folder_overview_prefs");
+  },
+
+  setFolderOverviewPrefs(prefs) {
+    return invoke<void>("set_folder_overview_prefs", { prefs });
+  },
+
   setSidebarSortMode(mode) {
     return invoke<void>("set_sidebar_sort_mode", { mode });
   },
@@ -814,6 +841,10 @@ function createBrowserPreviewClient(): NotevaIpcClient {
   files.set(`${DEMO_FOLDER}/assets/old-diagram.png`, "not-a-real-png");
   files.set(`${DEMO_FOLDER}/sub/assets/old-sketch.jpg`, "not-a-real-jpg");
   files.set(
+    `${DEMO_FOLDER}/sub/子目录笔记.md`,
+    ["# 子目录笔记", "", "这是子文件夹里的示例笔记，用于预览概览下钻与面包屑。"].join("\n"),
+  );
+  files.set(
     `${DEMO_FOLDER}/模板/周报模板.md`,
     [
       "# {{title}}",
@@ -1166,6 +1197,332 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     Object.assign(new Error(message), { code, message });
   const mockExpiresAt = (deletedAt: number, retention: TrashRetentionDays) =>
     retention === null ? null : deletedAt + retention * 86_400_000;
+
+  // ---- Folder overview (browser preview) --------------------------------
+  const FOLDER_OVERVIEW_PREFS_KEY = "noteva.preview.folderOverviewPrefs";
+  const MOCK_OVERVIEW_PREFIX_CAP = 16 * 1024;
+  const MOCK_OVERVIEW_TEXT_EXTS = new Set([
+    "sql",
+    "py",
+    "pyw",
+    "js",
+    "mjs",
+    "cjs",
+    "jsx",
+    "ts",
+    "tsx",
+    "json",
+    "jsonc",
+    "html",
+    "htm",
+    "xml",
+    "svg",
+    "css",
+    "scss",
+    "less",
+    "yaml",
+    "yml",
+    "toml",
+    "ini",
+    "conf",
+    "sh",
+    "bash",
+    "zsh",
+    "bat",
+    "ps1",
+    "java",
+    "kt",
+    "go",
+    "rs",
+    "c",
+    "h",
+    "cpp",
+    "hpp",
+    "cs",
+    "php",
+    "rb",
+    "swift",
+    "lua",
+    "r",
+    "vue",
+    "svelte",
+    "dockerfile",
+    "makefile",
+    "txt",
+    "text",
+    "log",
+    "csv",
+    "tsv",
+  ]);
+  const MOCK_OVERVIEW_IGNORED_DIRS = new Set([
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    "target",
+    ".idea",
+    ".vscode",
+  ]);
+  const MOCK_OVERVIEW_IGNORED_FILES = new Set([
+    ".DS_Store",
+    "Thumbs.db",
+    "CACHEDIR.TAG",
+  ]);
+  const mockOverviewFileType = (name: string): string => {
+    const dot = name.lastIndexOf(".");
+    return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+  };
+  const mockOverviewKind = (
+    name: string,
+    fileType: string,
+  ): "markdown" | "text" | null => {
+    if (fileType === "md" || fileType === "markdown") return "markdown";
+    if (MOCK_OVERVIEW_TEXT_EXTS.has(fileType)) return "text";
+    if (
+      fileType === "" &&
+      (name.toLowerCase() === "dockerfile" || name.toLowerCase() === "makefile")
+    ) {
+      return "text";
+    }
+    return null;
+  };
+  const mockOverviewIgnored = (relSegments: string[]): boolean => {
+    const name = relSegments[relSegments.length - 1] ?? "";
+    if (MOCK_OVERVIEW_IGNORED_FILES.has(name)) return true;
+    if (name.startsWith(".noteva-tmp-")) return true;
+    for (let i = 0; i < relSegments.length - 1; i += 1) {
+      if (MOCK_OVERVIEW_IGNORED_DIRS.has(relSegments[i])) return true;
+    }
+    return false;
+  };
+  const mockOverviewPrefixByBytes = (text: string, cap: number): string => {
+    const encoder = new TextEncoder();
+    let used = 0;
+    let out = "";
+    for (const char of text) {
+      const size = encoder.encode(char).length;
+      if (used + size > cap) break;
+      used += size;
+      out += char;
+    }
+    return out;
+  };
+  const mockOverviewSummary = (normalized: string): string | null => {
+    const lines = normalized
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .slice(0, 8);
+    if (lines.length === 0) return null;
+    const joined = lines.join("\n").trim();
+    if (!joined) return null;
+    return Array.from(joined).slice(0, 400).join("");
+  };
+  const mockOverviewDirMtime = (dirKey: string): number => {
+    let newest = 0;
+    for (const [filePath] of files) {
+      const key = normalizeMockPath(cleanMockPath(filePath));
+      if (key.startsWith(`${dirKey}/`)) {
+        newest = Math.max(newest, mtimes.get(filePath) ?? 0);
+      }
+    }
+    return newest;
+  };
+  const mockOverviewNoteCount = (dirKey: string): {
+    count: number;
+    truncated: boolean;
+  } => {
+    let count = 0;
+    for (const [filePath] of files) {
+      const key = normalizeMockPath(cleanMockPath(filePath));
+      if (!key.startsWith(`${dirKey}/`)) continue;
+      if (mockOverviewIgnored(key.slice(dirKey.length + 1).split("/"))) continue;
+      const name = cleanMockPath(filePath).split("/").pop() ?? "";
+      const kind = mockOverviewKind(name, mockOverviewFileType(name));
+      if (kind !== "markdown") continue;
+      if (count >= 10_000) return { count: 10_000, truncated: true };
+      count += 1;
+    }
+    return { count, truncated: false };
+  };
+  const readMockFolderOverviewPrefs = (): FolderOverviewPrefs => {
+    try {
+      const raw = localStorage.getItem(FOLDER_OVERVIEW_PREFS_KEY);
+      if (!raw) return defaultFolderOverviewPrefs();
+      return normalizeFolderOverviewPrefs(JSON.parse(raw) as unknown);
+    } catch {
+      return defaultFolderOverviewPrefs();
+    }
+  };
+  const writeMockFolderOverviewPrefs = (prefs: FolderOverviewPrefs): void => {
+    try {
+      localStorage.setItem(
+        FOLDER_OVERVIEW_PREFS_KEY,
+        JSON.stringify(normalizeFolderOverviewPrefs(prefs)),
+      );
+    } catch {
+      // Preferences are a convenience; storage failures are silent.
+    }
+  };
+  const readMockFolderOverview = (
+    rootPath: string,
+    relDir: string,
+    options?: { includeSummaries?: boolean; recursive?: boolean; maxEntries?: number },
+  ): FolderOverviewPayload => {
+    const cleanRoot = cleanMockPath(rootPath);
+    if (!cleanRoot || !isMockPathAllowed(cleanRoot)) {
+      throw mockTrashError("PATH_OUTSIDE_WORKSPACE", "尚未授权访问该位置");
+    }
+    if (!isSafeRelDir(relDir)) {
+      throw mockTrashError("INVALID_PATH", "相对目录不合法");
+    }
+    const normalizedRel = normalizeRelDir(relDir);
+    const target = normalizedRel
+      ? joinFolderPath(cleanRoot, normalizedRel)
+      : cleanRoot;
+    if (!mockDirExists(target)) {
+      throw mockTrashError("IO_ERROR", "目录不存在或无法访问");
+    }
+    const recursive = Boolean(options?.recursive);
+    const hardCap = recursive ? 500 : 2000;
+    const cap =
+      typeof options?.maxEntries === "number"
+        ? Math.min(Math.max(0, Math.floor(options.maxEntries)), hardCap)
+        : hardCap;
+    const rootKey = normalizeMockPath(cleanRoot);
+    const targetKey = normalizeMockPath(target);
+    const targetRelLower = normalizedRel.toLowerCase();
+    const allFiles: FolderOverviewFile[] = [];
+    let skippedFiles = 0;
+    for (const [filePath, content] of files) {
+      const cleanFile = cleanMockPath(filePath);
+      const fileKey = normalizeMockPath(cleanFile);
+      if (!fileKey.startsWith(`${rootKey}/`)) continue;
+      const rootRel = cleanFile.slice(cleanRoot.length + 1);
+      const rootRelLower = rootRel.toLowerCase();
+      if (targetRelLower) {
+        if (
+          rootRelLower !== targetRelLower &&
+          !rootRelLower.startsWith(`${targetRelLower}/`)
+        ) {
+          continue;
+        }
+      }
+      const relFromTarget = targetRelLower
+        ? rootRel.slice(normalizedRel.length + 1)
+        : rootRel;
+      if (!recursive && relFromTarget.includes("/")) continue;
+      if (mockOverviewIgnored(rootRel.split("/"))) {
+        skippedFiles += 1;
+        continue;
+      }
+      const name = cleanFile.split("/").pop() ?? cleanFile;
+      const fileType = mockOverviewFileType(name);
+      const kind = mockOverviewKind(name, fileType);
+      if (!kind) {
+        skippedFiles += 1;
+        continue;
+      }
+      const sizeBytes = new TextEncoder().encode(content).length;
+      const normalizedContent = content
+        .replace(/^\uFEFF/, "")
+        .replace(/\r\n?/g, "\n");
+      const truncatedPrefix = sizeBytes > MOCK_OVERVIEW_PREFIX_CAP;
+      const prefix = mockOverviewPrefixByBytes(
+        normalizedContent,
+        MOCK_OVERVIEW_PREFIX_CAP,
+      );
+      const summary =
+        kind === "markdown" && options?.includeSummaries !== false
+          ? mockOverviewSummary(prefix)
+          : null;
+      allFiles.push({
+        name,
+        relPath: rootRel,
+        fileType,
+        kind,
+        sizeBytes,
+        modifiedMs: mtimes.get(filePath) ?? 0,
+        summary,
+        summaryTruncated: truncatedPrefix,
+        wordSample: kind === "markdown" ? prefix : null,
+        wordCountTruncated: truncatedPrefix,
+        readable: true,
+        isSymlink: false,
+        linkBroken: false,
+      });
+    }
+    allFiles.sort((a, b) => a.name.localeCompare(b.name));
+    const folders: FolderOverviewFolder[] = [];
+    if (!recursive) {
+      const childNames = new Map<string, string>();
+      const addChildFromRel = (relFromTarget: string) => {
+        const first = relFromTarget.split("/")[0];
+        if (!first) return;
+        const key = normalizeMockPath(first);
+        if (!childNames.has(key)) childNames.set(key, first);
+      };
+      for (const [filePath] of files) {
+        const cleanFile = cleanMockPath(filePath);
+        const fileKey = normalizeMockPath(cleanFile);
+        if (!fileKey.startsWith(`${targetKey}/`)) continue;
+        const relFromTarget = cleanFile.slice(cleanMockPath(target).length + 1);
+        if (!relFromTarget.includes("/")) continue;
+        const first = relFromTarget.split("/")[0];
+        if (MOCK_OVERVIEW_IGNORED_DIRS.has(first)) continue;
+        addChildFromRel(relFromTarget);
+      }
+      for (const [dirKey, display] of Array.from(mockDirNames.entries())) {
+        if (!dirKey.startsWith(`${targetKey}/`)) continue;
+        const cleanDisplay = cleanMockPath(display);
+        const displayKey = normalizeMockPath(cleanDisplay);
+        if (!displayKey.startsWith(`${targetKey}/`)) continue;
+        const first = cleanDisplay.slice(targetKey.length + 1).split("/")[0];
+        if (!first || MOCK_OVERVIEW_IGNORED_DIRS.has(first)) continue;
+        if (!childNames.has(normalizeMockPath(first))) {
+          childNames.set(normalizeMockPath(first), first);
+        }
+      }
+      const targetRootRel = targetKey === rootKey ? "" : (
+        cleanMockPath(target).slice(cleanRoot.length + 1)
+      );
+      for (const childName of childNames.values()) {
+        const childKey = `${targetKey}/${normalizeMockPath(childName)}`;
+        const counts = mockOverviewNoteCount(childKey);
+        folders.push({
+          name: childName,
+          relDir: targetRootRel
+            ? `${targetRootRel}/${childName}`
+            : childName,
+          modifiedMs: mockOverviewDirMtime(childKey),
+          noteCount: counts.count,
+          noteCountTruncated: counts.truncated,
+        });
+      }
+      folders.sort((a, b) =>
+        a.name.localeCompare(b.name, "zh-Hans-CN", {
+          numeric: true,
+          sensitivity: "base",
+        }),
+      );
+    }
+    const truncated = allFiles.length > cap;
+    const filesOut = cap === 0 ? [] : allFiles.slice(0, cap);
+    return {
+      rootPath: cleanRoot,
+      relDir: normalizedRel,
+      recursive,
+      generatedAt: Date.now(),
+      folders,
+      files: filesOut,
+      totalFolders: folders.length,
+      totalFiles: allFiles.length,
+      skippedFiles,
+      truncated,
+    };
+  };
   const remapMockKnownDirs = (oldPath: string, newPath: string) => {
     const oldKey = normalizeMockPath(cleanMockPath(oldPath));
     const newKey = normalizeMockPath(cleanMockPath(newPath));
@@ -2875,6 +3232,18 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async readNoteSummary() {
       return null;
+    },
+
+    async readFolderOverview(rootPath, relDir, options) {
+      return readMockFolderOverview(rootPath, relDir, options);
+    },
+
+    async getFolderOverviewPrefs() {
+      return readMockFolderOverviewPrefs();
+    },
+
+    async setFolderOverviewPrefs(prefs) {
+      writeMockFolderOverviewPrefs(prefs);
     },
 
     async readNotePreview(path) {

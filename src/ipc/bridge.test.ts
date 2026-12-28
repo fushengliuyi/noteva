@@ -1976,3 +1976,153 @@ describe("browser preview multi-root mocks (#59)", () => {
     expect(again!.roots![0].pinned).toBe(true);
   });
 });
+
+describe("browser preview folder overview mocks (#60)", () => {
+  it("returns folders, markdown summaries and non-markdown metadata without images", async () => {
+    const payload = await ipc.readFolderOverview("F:/Notes", "", {
+      includeSummaries: true,
+    });
+    expect(payload).toMatchObject({
+      rootPath: "F:/Notes",
+      relDir: "",
+      recursive: false,
+      truncated: false,
+    });
+    expect(payload.totalFolders).toBe(payload.folders.length);
+    expect(payload.totalFiles).toBe(payload.files.length);
+    const assets = await ipc.readFolderOverview("F:/Notes", "assets");
+    expect(assets.files).toEqual([]);
+    expect(assets.folders).toEqual([]);
+    expect(assets.skippedFiles).toBeGreaterThan(0);
+
+    const templateFolder = payload.folders.find(
+      (folder) => folder.name === "模板",
+    );
+    expect(templateFolder).toMatchObject({
+      relDir: "模板",
+      noteCount: 2,
+      noteCountTruncated: false,
+    });
+    expect(templateFolder!.modifiedMs).toBeGreaterThan(0);
+
+    const welcome = payload.files.find((entry) => entry.name === "欢迎使用.md");
+    expect(welcome).toMatchObject({
+      relPath: "欢迎使用.md",
+      fileType: "md",
+      kind: "markdown",
+      readable: true,
+      summaryTruncated: false,
+      wordCountTruncated: false,
+    });
+    expect(welcome!.summary).toContain("欢迎使用 Noteva");
+    expect(welcome!.wordSample).toContain("欢迎使用 Noteva");
+    expect(welcome!.sizeBytes).toBeGreaterThan(
+      new TextEncoder().encode("欢迎使用 Noteva").length,
+    );
+
+    const notesTxt = payload.files.find((entry) => entry.name === "notes.txt");
+    expect(notesTxt).toMatchObject({
+      fileType: "txt",
+      kind: "text",
+      summary: null,
+      wordSample: null,
+    });
+    expect(payload.files.some((entry) => entry.fileType === "png")).toBe(false);
+    expect(payload.files.some((entry) => entry.fileType === "sql")).toBe(false);
+  });
+
+  it("reads a subdirectory with root-relative paths and respects includeSummaries", async () => {
+    const payload = await ipc.readFolderOverview("F:/Notes", "scripts/", {
+      includeSummaries: false,
+    });
+    expect(payload.relDir).toBe("scripts");
+    const query = payload.files.find((entry) => entry.name === "query.sql");
+    expect(query).toMatchObject({
+      relPath: "scripts/query.sql",
+      fileType: "sql",
+      kind: "text",
+      summary: null,
+      wordSample: null,
+    });
+    const nested = await ipc.readFolderOverview("F:/Notes", "sub");
+    expect(nested.folders.map((folder) => folder.name)).toContain("assets");
+    expect(nested.files.map((entry) => entry.relPath)).toContain(
+      "sub/子目录笔记.md",
+    );
+  });
+
+  it("flattens recursive results, hides folders and applies the entry cap", async () => {
+    const all = await ipc.readFolderOverview("F:/Notes", "", {
+      recursive: true,
+    });
+    expect(all.recursive).toBe(true);
+    expect(all.folders).toEqual([]);
+    expect(all.totalFolders).toBe(0);
+    expect(all.files.map((entry) => entry.relPath)).toContain(
+      "模板/周报模板.md",
+    );
+    expect(all.files.map((entry) => entry.relPath)).toContain(
+      "sub/子目录笔记.md",
+    );
+    expect(all.files.every((entry) => !entry.relPath.includes("\\"))).toBe(true);
+
+    const capped = await ipc.readFolderOverview("F:/Notes", "", {
+      recursive: true,
+      maxEntries: 2,
+    });
+    expect(capped.truncated).toBe(true);
+    expect(capped.files).toHaveLength(2);
+    expect(capped.totalFiles).toBeGreaterThan(2);
+  });
+
+  it("rejects unsafe relative directories, unauthorized roots and missing directories", async () => {
+    await expect(
+      ipc.readFolderOverview("F:/Notes", "../outside"),
+    ).rejects.toMatchObject({ code: "INVALID_PATH" });
+    await expect(
+      ipc.readFolderOverview("F:/Notes", "/absolute"),
+    ).rejects.toMatchObject({ code: "INVALID_PATH" });
+    await expect(
+      ipc.readFolderOverview("F:/Notes", "C:/Windows"),
+    ).rejects.toMatchObject({ code: "INVALID_PATH" });
+    await expect(
+      ipc.readFolderOverview("C:/Windows", ""),
+    ).rejects.toMatchObject({ code: "PATH_OUTSIDE_WORKSPACE" });
+    await expect(
+      ipc.readFolderOverview("F:/Notes", "missing-directory"),
+    ).rejects.toMatchObject({ code: "IO_ERROR" });
+  });
+
+  it("mirrors folder overview preferences in localStorage and defaults on bad JSON", async () => {
+    const key = "noteva.preview.folderOverviewPrefs";
+    localStorage.setItem(key, "{not-json");
+    expect(await ipc.getFolderOverviewPrefs()).toEqual({
+      version: 1,
+      viewMode: "card",
+      folderSorts: {},
+    });
+    localStorage.removeItem(key);
+    expect(await ipc.getFolderOverviewPrefs()).toEqual({
+      version: 1,
+      viewMode: "card",
+      folderSorts: {},
+    });
+
+    await ipc.setFolderOverviewPrefs({
+      version: 1,
+      viewMode: "list",
+      folderSorts: {
+        "F:\\Notes\\Docs": { key: "size", dir: "desc" },
+        "F:/Notes/bad": { key: "name", dir: "nope" as "asc" },
+      },
+    });
+    const stored = JSON.parse(localStorage.getItem(key) ?? "null") as unknown;
+    expect(stored).toEqual({
+      version: 1,
+      viewMode: "list",
+      folderSorts: { "f:/notes/docs": { key: "size", dir: "desc" } },
+    });
+    expect(await ipc.getFolderOverviewPrefs()).toEqual(stored);
+    localStorage.removeItem(key);
+  });
+});

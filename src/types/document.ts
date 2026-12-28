@@ -63,6 +63,15 @@ export interface DiskFingerprint {
   sizeBytes: number;
 }
 
+export type TabKind = "document" | "overview";
+
+export interface FolderOverviewTarget {
+  /** Absolute root path as granted (taken verbatim from FolderRoot.path). */
+  rootPath: string;
+  /** Root-relative "/" separated directory; "" means the root itself. */
+  relDir: string;
+}
+
 /** One tab in the Hot Exit session snapshot (stored only in AppData). */
 export interface SessionTabSnapshot {
   path: string | null;
@@ -81,6 +90,10 @@ export interface SessionTabSnapshot {
   /** Last known disk timestamps (Unix ms), if the tab had them at snapshot time. */
   modifiedMs?: number | null;
   createdMs?: number | null;
+  /** Missing means a regular document tab. */
+  kind?: TabKind;
+  overviewRootPath?: string;
+  overviewRelDir?: string;
 }
 
 /** Saved left/right split layout. Tab identifiers are paths or `untitled:<n>`. */
@@ -167,6 +180,75 @@ export interface DocumentSession {
   /** First-seen creation time (Unix ms); absent until known. */
   createdMs?: number | null;
   errorMessage?: string;
+  /** Missing means a regular document tab. */
+  kind?: TabKind;
+  /** Present only when kind === "overview". */
+  overview?: FolderOverviewTarget;
+}
+
+export type OverviewFileKind = "markdown" | "text";
+
+export interface FolderOverviewFolder {
+  name: string;
+  /** Root-relative, "/" separated. */
+  relDir: string;
+  modifiedMs: number;
+  /** Recursive count of .md/.markdown files. */
+  noteCount: number;
+  noteCountTruncated: boolean;
+  unreadable?: boolean;
+}
+
+export interface FolderOverviewFile {
+  name: string;
+  /** Root-relative, "/" separated. */
+  relPath: string;
+  /** Lowercase extension without the dot; "" when there is none. */
+  fileType: string;
+  kind: OverviewFileKind;
+  sizeBytes: number;
+  modifiedMs: number;
+  summary: string | null;
+  summaryTruncated: boolean;
+  wordSample: string | null;
+  wordCountTruncated: boolean;
+  readable: boolean;
+  isSymlink: boolean;
+  linkBroken: boolean;
+}
+
+export interface FolderOverviewPayload {
+  rootPath: string;
+  relDir: string;
+  recursive: boolean;
+  generatedAt: number;
+  folders: FolderOverviewFolder[];
+  files: FolderOverviewFile[];
+  totalFolders: number;
+  totalFiles: number;
+  skippedFiles: number;
+  truncated: boolean;
+}
+
+export interface FolderOverviewOptions {
+  includeSummaries?: boolean;
+  recursive?: boolean;
+  maxEntries?: number;
+}
+
+export type OverviewSortKey = "name" | "modified" | "size" | "words";
+export type OverviewSortDir = "asc" | "desc";
+
+export interface OverviewSort {
+  key: OverviewSortKey;
+  dir: OverviewSortDir;
+}
+
+export interface FolderOverviewPrefs {
+  version: 1;
+  viewMode: "card" | "list";
+  /** Keyed by normalizePath(absDir): lowercase, "/" separators, absolute dir. */
+  folderSorts: Record<string, OverviewSort>;
 }
 
 export interface OutlineItem {

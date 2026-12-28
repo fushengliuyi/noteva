@@ -114,6 +114,19 @@ import {
   type SidebarSortPrefsIo,
 } from "../core/sidebarSortPrefsStore";
 import {
+  absDirOf,
+  createOverviewSession,
+  defaultFolderOverviewPrefs,
+  isSafeRelDir,
+  normalizeRelDir,
+  overviewTabKey,
+  overviewTabTitle,
+  overviewTabsAffectedByPath,
+  resolveOverviewRestoreTarget,
+  resolveOverviewTargetAfterMove,
+} from "../core/folderOverview";
+import { FolderOverviewPrefsStore } from "../core/folderOverviewPrefsStore";
+import {
   completeMarkdownExport,
   markdownExportErrorText,
   markdownExportFileName,
@@ -153,6 +166,9 @@ import type {
   FileEol,
   OutlineItem,
   ImagePlacement,
+  FolderOverviewPrefs,
+  OverviewSort,
+  OverviewSortKey,
   PageWidthMode,
   RelocatedFile,
   SearchScope,
@@ -453,6 +469,16 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     defaultSidebarSortPrefs,
   );
   const sidebarSortPrefsRef = useRef<SidebarSortPrefs>(sidebarSortPrefs);
+  const [folderOverviewPrefs, setFolderOverviewPrefs] =
+    useState<FolderOverviewPrefs>(defaultFolderOverviewPrefs);
+  const folderOverviewPrefsRef = useRef<FolderOverviewPrefs>(
+    folderOverviewPrefs,
+  );
+  const [overviewRevision, setOverviewRevision] = useState(0);
+  const bumpOverviewRevision = useCallback(() => {
+    setOverviewRevision((n) => n + 1);
+  }, []);
+  const expandSeqRef = useRef(0);
   const [trashRetentionDays, setTrashRetentionDays] =
     useState<TrashRetentionDays>(30);
   const [unusedScan, setUnusedScan] = useState<{
@@ -538,21 +564,42 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     () => tabs.find((t) => t.key === activeKey) ?? null,
     [tabs, activeKey],
   );
+
+  // Keep the sidebar tree expanded to the active overview directory.
+  useEffect(() => {
+    if (activeSession?.kind !== "overview" || !activeSession.overview) return;
+    expandSeqRef.current += 1;
+    setExpandDirRequest({
+      folderPath: activeSession.overview.rootPath,
+      relPath: activeSession.overview.relDir,
+      seq: expandSeqRef.current,
+    });
+  }, [
+    activeSession?.key,
+    activeSession?.kind,
+    activeSession?.overview?.rootPath,
+    activeSession?.overview?.relDir,
+  ]);
   const leftTabs = useMemo(
     () => selectPaneTabs(tabs, paneLayout.left.keys),
     [tabs, paneLayout.left.keys],
   );
 
   /** Active root: active tab's owning root -> last interacted -> first shown. */
-  const activeRootKey = useMemo(
-    () =>
-      resolveActiveRootKey(
-        roots,
-        activeSession?.path ?? null,
-        lastInteractedRootKey,
-      ),
-    [roots, activeSession?.path, lastInteractedRootKey],
-  );
+  const activeRootKey = useMemo(() => {
+    const overviewTarget =
+      activeSession?.kind === "overview" ? activeSession.overview : undefined;
+    const activePath = overviewTarget
+      ? absDirOf(overviewTarget.rootPath, overviewTarget.relDir)
+      : (activeSession?.path ?? null);
+    return resolveActiveRootKey(roots, activePath, lastInteractedRootKey);
+  }, [
+    roots,
+    activeSession?.path,
+    activeSession?.kind,
+    activeSession?.overview,
+    lastInteractedRootKey,
+  ]);
   const activeRoot = useMemo(
     () => roots.find((root) => rootKeyOf(root.path) === activeRootKey) ?? null,
     [roots, activeRootKey],
@@ -787,6 +834,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   const commitRoots = useCallback((next: FolderRoot[]) => {
     rootsRef.current = next;
     setRoots(next);
+    setOverviewRevision((n) => n + 1);
   }, []);
 
   const updateLastInteractedRoot = useCallback((rootKey: string) => {
@@ -815,9 +863,15 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
 
   /** Root that currently drives active-root consumers (A-3). */
   const getActiveRoot = useCallback((): FolderRoot | null => {
+    const current = activeSessionRef.current;
+    const overviewTarget =
+      current?.kind === "overview" ? current.overview : undefined;
+    const activePath = overviewTarget
+      ? absDirOf(overviewTarget.rootPath, overviewTarget.relDir)
+      : (current?.path ?? null);
     const key = resolveActiveRootKey(
       rootsRef.current,
-      activeSessionRef.current?.path ?? null,
+      activePath,
       lastInteractedRootKeyRef.current,
     );
     return rootsRef.current.find((root) => rootKeyOf(root.path) === key) ?? null;
@@ -1039,6 +1093,25 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     [],
   );
 
+  // Saving a document changes its mtime/size, so open overview pages must
+  // refresh their summaries and word counts without a manual reload.
+  const lastSeenSavedAtRef = useRef<Map<string, number | null>>(new Map());
+  useEffect(() => {
+    const next = new Map<string, number | null>();
+    let savedChanged = false;
+    for (const tab of tabs) {
+      if (tab.kind === "overview" || !tab.path) continue;
+      const at = tab.lastSavedAt ?? null;
+      next.set(tab.key, at);
+      const prev = lastSeenSavedAtRef.current.get(tab.key);
+      if (at !== null && (prev === undefined || prev !== at)) {
+        savedChanged = true;
+      }
+    }
+    lastSeenSavedAtRef.current = next;
+    if (savedChanged) setOverviewRevision((n) => n + 1);
+  }, [tabs]);
+
   const refreshRecents = useCallback(async () => {
     try {
       setRecentFiles(await ipc.listRecentFiles());
@@ -1083,6 +1156,42 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   const refreshSidebarSortPrefs = useCallback(async () => {
     await sortPrefsStoreRef.current?.refresh();
   }, []);
+
+  const applyFolderOverviewPrefs = useCallback((next: FolderOverviewPrefs) => {
+    folderOverviewPrefsRef.current = next;
+    setFolderOverviewPrefs(next);
+  }, []);
+
+  const folderOverviewStoreRef = useRef<FolderOverviewPrefsStore | null>(null);
+  if (!folderOverviewStoreRef.current) {
+    folderOverviewStoreRef.current = new FolderOverviewPrefsStore({
+      initialPrefs: folderOverviewPrefsRef.current,
+      io: {
+        getPrefs: () => ipc.getFolderOverviewPrefs(),
+        setPrefs: (prefs) => ipc.setFolderOverviewPrefs(prefs),
+      },
+      onChange: applyFolderOverviewPrefs,
+    });
+  }
+
+  const handleSetFolderOverviewViewMode = useCallback(
+    async (mode: FolderOverviewPrefs["viewMode"]) => {
+      await folderOverviewStoreRef.current?.setViewMode(mode);
+    },
+    [],
+  );
+  const handleSetFolderOverviewSort = useCallback(
+    async (absDirKey: string, sort: OverviewSort) => {
+      await folderOverviewStoreRef.current?.setSort(absDirKey, sort);
+    },
+    [],
+  );
+  const handleToggleFolderOverviewSort = useCallback(
+    async (absDirKey: string, clickedKey: OverviewSortKey) => {
+      await folderOverviewStoreRef.current?.toggleSort(absDirKey, clickedKey);
+    },
+    [],
+  );
 
   const handleSetGlobalSortMode = useCallback(
     async (mode: SidebarSortMode) => {
@@ -1132,6 +1241,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         ...prev,
         [rootKey]: { tree: nodes, loading: false, error: null },
       }));
+      bumpOverviewRevision();
       return nodes;
     } catch (err) {
       const message = (err as Error)?.message ?? String(err);
@@ -1143,9 +1253,10 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
           error: message,
         },
       }));
+      bumpOverviewRevision();
       return null;
     }
-  }, []);
+  }, [bumpOverviewRevision]);
 
   const refreshRoot = useCallback(
     async (rootKey: string): Promise<FileNode[] | null> => {
@@ -2196,6 +2307,166 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   openPathRef.current = openPath;
 
   /**
+   * Open (or activate/dedupe) a folder overview tab for a directory inside an
+   * already-open root. Overviews never touch disk, recents or the editor cache.
+   */
+  const openFolderOverview = useCallback(
+    (
+      rootPath: string,
+      relDir: string,
+      opts?: { split?: boolean },
+    ): void => {
+      const normalizedRel = normalizeRelDir(relDir);
+      if (!isSafeRelDir(normalizedRel)) {
+        showToast("无法打开文件夹概览：路径无效", null, { type: "warning" });
+        return;
+      }
+      const absDir = absDirOf(rootPath, normalizedRel);
+      const target = resolveOverviewTargetAfterMove(
+        rootsRef.current,
+        rootPath,
+        absDir,
+      );
+      const owner = target
+        ? findRootForPath(rootsRef.current, absDir)
+        : null;
+      if (!target || !owner) {
+        showToast("无法打开文件夹概览：文件夹未打开", null, { type: "warning" });
+        return;
+      }
+      flushPendingContent();
+      clearJumpStates();
+      const key = overviewTabKey(target.rootPath, target.relDir);
+      updateLastInteractedRoot(rootKeyOf(target.rootPath));
+      const existing = tabsRef.current.find((tab) => tab.key === key);
+      if (existing) {
+        const split = Boolean(opts?.split);
+        if (split) {
+          const right = paneLayoutRef.current.right;
+          if (right.active !== key) {
+            pushPaneHistory("right", {
+              tabKey: key,
+              path: null,
+              scrollTop: 0,
+              target: null,
+            });
+          }
+          applyPaneLayout((layout) => openInSplit(layout, key));
+        } else {
+          const paneId = paneLayoutRef.current.activePane;
+          pushPaneHistory(paneId, {
+            tabKey: key,
+            path: null,
+            scrollTop: 0,
+            target: null,
+          });
+          applyPaneLayout((layout) => addTabToPane(layout, paneId, key));
+        }
+        setMarkdownSourceMode(false);
+        return;
+      }
+      const session = createOverviewSession(
+        target.rootPath,
+        owner.name,
+        target.relDir,
+      );
+      setTabs((prev) =>
+        prev.some((tab) => tab.key === session.key) ? prev : [...prev, session],
+      );
+      const paneId = paneLayoutRef.current.activePane;
+      applyPaneLayout((layout) => {
+        const added = addTabToPane(layout, paneId, session.key);
+        return opts?.split ? openInSplit(layout, session.key) : added;
+      });
+      pushPaneHistory(opts?.split ? "right" : paneId, {
+        tabKey: session.key,
+        path: null,
+        scrollTop: 0,
+        target: null,
+      });
+      setMarkdownSourceMode(false);
+      expandSeqRef.current += 1;
+      setExpandDirRequest({
+        folderPath: target.rootPath,
+        relPath: target.relDir,
+        seq: expandSeqRef.current,
+      });
+    },
+    [
+      applyPaneLayout,
+      clearJumpStates,
+      flushPendingContent,
+      pushPaneHistory,
+      showToast,
+      updateLastInteractedRoot,
+    ],
+  );
+
+  /**
+   * Navigate one existing overview tab in place (drill-down / breadcrumb).
+   * The tab key follows the new directory; the filter state is cleared by the
+   * component keyed on the tab key.
+   */
+  const handleNavigateOverview = useCallback(
+    (tabKey: string, nextRelDir: string) => {
+      const normalized = normalizeRelDir(nextRelDir);
+      if (!isSafeRelDir(normalized)) return;
+      const tab = tabsRef.current.find((item) => item.key === tabKey);
+      if (!tab || tab.kind !== "overview" || !tab.overview) return;
+      const oldAbs = absDirOf(tab.overview.rootPath, tab.overview.relDir);
+      const newAbs = absDirOf(tab.overview.rootPath, normalized);
+      const target = resolveOverviewTargetAfterMove(
+        rootsRef.current,
+        oldAbs,
+        newAbs,
+      );
+      if (!target) return;
+      const owner = findRootForPath(
+        rootsRef.current,
+        absDirOf(target.rootPath, target.relDir),
+      );
+      const rootName = owner?.name ?? baseNameOfPath(target.rootPath);
+      const nextKey = overviewTabKey(target.rootPath, target.relDir);
+      const nextTab: DocumentSession = {
+        ...tab,
+        key: nextKey,
+        fileName: overviewTabTitle(rootName, target.relDir),
+        overview: target,
+      };
+      const oldKey = tab.key;
+      setTabs((prev) =>
+        prev.map((item) => (item.key === oldKey ? nextTab : item)),
+      );
+      if (nextKey !== oldKey) {
+        applyPaneLayout((layout) =>
+          replaceKeyInLayout(layout, (key) =>
+            key === oldKey ? nextKey : key,
+          ),
+        );
+        migrateScrollPositions(oldKey, nextKey);
+        remapNavHistories((historyTabKey, path) =>
+          historyTabKey === oldKey
+            ? { tabKey: nextKey, path }
+            : null,
+        );
+      }
+      updateLastInteractedRoot(rootKeyOf(target.rootPath));
+      expandSeqRef.current += 1;
+      setExpandDirRequest({
+        folderPath: target.rootPath,
+        relPath: target.relDir,
+        seq: expandSeqRef.current,
+      });
+    },
+    [
+      applyPaneLayout,
+      migrateScrollPositions,
+      remapNavHistories,
+      updateLastInteractedRoot,
+    ],
+  );
+
+  /**
    * Apply one history entry to its pane: an existing tab is selected and its
    * target/scroll restored in place; a closed named tab is reopened from disk
    * through the normal allow-list path; a closed unsaved buffer is
@@ -2482,6 +2753,31 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
             ? tab.scrollTop
             : 0;
         const pinned = Boolean(tab.pinned);
+        if (tab.kind === "overview") {
+          const target = resolveOverviewRestoreTarget(
+            {
+              rootPath: tab.overviewRootPath ?? "",
+              relDir: tab.overviewRelDir ?? "",
+            },
+            restoredRoots,
+          );
+          if (!target) continue;
+          const owner = findRootForPath(
+            restoredRoots,
+            absDirOf(target.rootPath, target.relDir),
+          );
+          const rootName = owner?.name ?? baseNameOfPath(target.rootPath);
+          const session = createOverviewSession(
+            target.rootPath,
+            rootName,
+            target.relDir,
+            { pinned },
+          );
+          restored.push(session);
+          registerId(session.key, session.key);
+          restoredScroll.set(session.key, scrollTop);
+          continue;
+        }
         if (!tab.path) {
           const seq = tab.untitledSeq ?? untitledSeqRef.current + 1;
           untitledSeqRef.current = Math.max(untitledSeqRef.current, seq);
@@ -2626,6 +2922,47 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     const snapshot = closedTabsRef.current.pop();
     if (!snapshot) {
       showToast("没有可重新打开的标签页");
+      return;
+    }
+    if (snapshot.kind === "overview") {
+      const target = resolveOverviewRestoreTarget(
+        {
+          rootPath: snapshot.overview?.rootPath ?? "",
+          relDir: snapshot.overview?.relDir ?? "",
+        },
+        rootsRef.current,
+      );
+      if (!target) {
+        showToast("无法重新打开概览：文件夹未打开", null, { type: "warning" });
+        return;
+      }
+      const owner = findRootForPath(
+        rootsRef.current,
+        absDirOf(target.rootPath, target.relDir),
+      );
+      const rootName = owner?.name ?? baseNameOfPath(target.rootPath);
+      const restored = createOverviewSession(
+        target.rootPath,
+        rootName,
+        target.relDir,
+        { pinned: snapshot.pinned },
+      );
+      flushPendingContent();
+      clearJumpStates();
+      const paneId = paneLayoutRef.current.activePane;
+      setTabs((prev) =>
+        prev.some((t) => t.key === restored.key) ? prev : [...prev, restored],
+      );
+      pushPaneHistory(paneId, {
+        tabKey: restored.key,
+        path: null,
+        scrollTop: 0,
+        target: null,
+      });
+      applyPaneLayout((layout) =>
+        addTabToPane(layout, paneId, restored.key),
+      );
+      setMarkdownSourceMode(false);
       return;
     }
     if (
@@ -2796,6 +3133,12 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       flushPendingContent();
       // Tabs owned by this root via longest prefix and not kept by another.
       const ownedTabs = tabsRef.current.filter((tab) => {
+        if (tab.kind === "overview" && tab.overview) {
+          const absDir = absDirOf(tab.overview.rootPath, tab.overview.relDir);
+          const owner = findRootForPath(rootsRef.current, absDir);
+          if (!owner || rootKeyOf(owner.path) !== rootKey) return false;
+          return findRootForPath(keepRoots, absDir) === null;
+        }
         if (!tab.path) return false;
         const owner = findRootForPath(rootsRef.current, tab.path);
         if (!owner || rootKeyOf(owner.path) !== rootKey) return false;
@@ -2837,15 +3180,59 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         showToast(`移除文件夹失败：${(err as Error)?.message ?? err}`);
         return;
       }
-      for (const key of closeKeys) clearTabTimers(key);
-      if (closeKeys.size > 0) {
-        tabsRef.current = tabsRef.current.filter(
-          (tab) => !closeKeys.has(tab.key),
-        );
-        setTabs((prev) => prev.filter((tab) => !closeKeys.has(tab.key)));
-        applyPaneLayout((layout) =>
-          removeKeysFromLayout(layout, (key) => closeKeys.has(key)),
-        );
+      for (const key of closeKeys) {
+        clearTabTimers(key);
+        for (const paneId of ["left", "right"] as PaneId[]) {
+          scrollPositionsRef.current.delete(scrollPositionKey(paneId, key));
+        }
+      }
+      // Overview tabs whose stored root was removed but whose directory is
+      // still covered by a surviving nested root are rewritten and kept.
+      const overviewRewrites = new Map<string, DocumentSession>();
+      const overviewKeyMap = new Map<string, string>();
+      for (const tab of tabsRef.current) {
+        if (closeKeys.has(tab.key)) continue;
+        if (tab.kind !== "overview" || !tab.overview) continue;
+        if (rootKeyOf(tab.overview.rootPath) !== rootKey) continue;
+        const absDir = absDirOf(tab.overview.rootPath, tab.overview.relDir);
+        const target = resolveOverviewTargetAfterMove(keepRoots, absDir, absDir);
+        if (!target) continue;
+        const owner = findRootForPath(keepRoots, absDir);
+        const rootName = owner?.name ?? baseNameOfPath(target.rootPath);
+        const nextKey = overviewTabKey(target.rootPath, target.relDir);
+        overviewRewrites.set(tab.key, {
+          ...tab,
+          key: nextKey,
+          fileName: overviewTabTitle(rootName, target.relDir),
+          overview: target,
+        });
+        if (nextKey !== tab.key) overviewKeyMap.set(tab.key, nextKey);
+      }
+      if (closeKeys.size > 0 || overviewRewrites.size > 0) {
+        const filterAndRewrite = (tabs: DocumentSession[]) =>
+          tabs
+            .filter((tab) => !closeKeys.has(tab.key))
+            .map((tab) => overviewRewrites.get(tab.key) ?? tab);
+        tabsRef.current = filterAndRewrite(tabsRef.current);
+        setTabs(filterAndRewrite);
+        applyPaneLayout((layout) => {
+          const kept = removeKeysFromLayout(layout, (key) => closeKeys.has(key));
+          if (overviewKeyMap.size === 0) return kept;
+          return replaceKeyInLayout(
+            kept,
+            (key) => overviewKeyMap.get(key) ?? key,
+          );
+        });
+        for (const [oldKey, nextKey] of overviewKeyMap) {
+          migrateScrollPositions(oldKey, nextKey);
+        }
+        if (overviewKeyMap.size > 0) {
+          remapNavHistories((tabKey, path) =>
+            overviewKeyMap.has(tabKey)
+              ? { tabKey: overviewKeyMap.get(tabKey)!, path }
+              : null,
+          );
+        }
       }
       commitRoots(removeRootFromList(rootsRef.current, rootKey));
       setRootTrees((prev) => {
@@ -2867,8 +3254,10 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       clearTabTimers,
       commitRoots,
       flushPendingContent,
+      migrateScrollPositions,
       persistPathSession,
       persistSessionNow,
+      remapNavHistories,
       saveAsSession,
       showToast,
     ],
@@ -2896,24 +3285,36 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   useEffect(() => {
     let active = true;
     (async () => {
-      const [recent, drafts, pending, savedSession, pins, sortPrefs, trashSettings] =
-        await Promise.all([
-          ipc.listRecentFiles().catch(() => [] as RecentFile[]),
-          ipc.listCrashDrafts().catch(() => [] as CrashDraftRecord[]),
-          ipc.takePendingOpenPaths().catch(() => [] as string[]),
-          ipc.loadSession().catch(() => null as SessionSnapshot | null),
-          ipc.listPinnedFiles().catch(() => [] as string[]),
-          ipc.getSidebarSortPrefs().catch(() => defaultSidebarSortPrefs()),
-          ipc
-            .getTrashSettings()
-            .catch(() => ({ retentionDays: 30 as TrashRetentionDays })),
-        ]);
+      const [
+        recent,
+        drafts,
+        pending,
+        savedSession,
+        pins,
+        sortPrefs,
+        overviewPrefs,
+        trashSettings,
+      ] = await Promise.all([
+        ipc.listRecentFiles().catch(() => [] as RecentFile[]),
+        ipc.listCrashDrafts().catch(() => [] as CrashDraftRecord[]),
+        ipc.takePendingOpenPaths().catch(() => [] as string[]),
+        ipc.loadSession().catch(() => null as SessionSnapshot | null),
+        ipc.listPinnedFiles().catch(() => [] as string[]),
+        ipc.getSidebarSortPrefs().catch(() => defaultSidebarSortPrefs()),
+        ipc
+          .getFolderOverviewPrefs()
+          .catch(() => defaultFolderOverviewPrefs()),
+        ipc
+          .getTrashSettings()
+          .catch(() => ({ retentionDays: 30 as TrashRetentionDays })),
+      ]);
       if (!active) return;
       setRecentFiles(recent);
       setCrashDrafts(drafts);
       setPinnedPaths(pins);
       setTrashRetentionDays(trashSettings.retentionDays);
       sortPrefsStoreRef.current?.initialize(sortPrefs);
+      folderOverviewStoreRef.current?.initialize(overviewPrefs);
 
       const restored = savedSession
         ? await restoreSession(savedSession, () => active)
@@ -4022,8 +4423,15 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       if (discardKeys.length === 0) return;
       for (const key of discardKeys) discardPendingContent(key);
       setTabs((prev) => applyRelocatedFilesToTabs(prev, files));
+      bumpOverviewRevision();
     },
-    [discardPendingContent, recordDiskFingerprint, setTabs, tabsRef],
+    [
+      bumpOverviewRevision,
+      discardPendingContent,
+      recordDiskFingerprint,
+      setTabs,
+      tabsRef,
+    ],
   );
 
   const handleRenamePath = async (
@@ -4066,29 +4474,80 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
           renamedKeys.set(t.key, replacePathPrefix(t.path, oldAbs, finalPath));
         }
       }
+      const overviewRewrites = new Map<string, DocumentSession>();
+      const overviewKeyMap = new Map<string, string>();
+      const overviewCloses = new Set<string>();
+      for (const entry of overviewTabsAffectedByPath(tabsRef.current, oldAbs)
+        .rewrites) {
+        const nextAbsDir = replacePathPrefix(entry.absDir, oldAbs, finalPath);
+        const target = resolveOverviewTargetAfterMove(
+          rootsRef.current,
+          oldAbs,
+          nextAbsDir,
+        );
+        if (!target) {
+          overviewCloses.add(entry.tab.key);
+          continue;
+        }
+        const owner = findRootForPath(rootsRef.current, nextAbsDir);
+        const rootName = owner?.name ?? baseNameOfPath(target.rootPath);
+        const nextKey = overviewTabKey(target.rootPath, target.relDir);
+        overviewRewrites.set(entry.tab.key, {
+          ...entry.tab,
+          key: nextKey,
+          fileName: overviewTabTitle(rootName, target.relDir),
+          overview: target,
+        });
+        if (nextKey !== entry.tab.key) {
+          overviewKeyMap.set(entry.tab.key, nextKey);
+        }
+      }
+      for (const closedKey of overviewCloses) {
+        clearTabTimers(closedKey);
+        for (const paneId of ["left", "right"] as PaneId[]) {
+          scrollPositionsRef.current.delete(
+            scrollPositionKey(paneId, closedKey),
+          );
+        }
+      }
       setTabs((prev) =>
-        prev.map((t) => {
-          if (!t.path || !pathIsUnder(t.path, oldAbs)) return t;
-          const nextPath = replacePathPrefix(t.path, oldAbs, finalPath);
-          const extension = extensionOf(nextPath);
-          return {
-            ...t,
-            key: nextPath,
-            path: nextPath,
-            fileName: baseNameOf(nextPath),
-            extension,
-            editorKind: editorKindFor(extension),
-          };
-        }),
+        prev
+          .filter((t) => !overviewCloses.has(t.key))
+          .map((t) => {
+            if (overviewRewrites.has(t.key)) {
+              return overviewRewrites.get(t.key)!;
+            }
+            if (!t.path || !pathIsUnder(t.path, oldAbs)) return t;
+            const nextPath = replacePathPrefix(t.path, oldAbs, finalPath);
+            const extension = extensionOf(nextPath);
+            return {
+              ...t,
+              key: nextPath,
+              path: nextPath,
+              fileName: baseNameOf(nextPath),
+              extension,
+              editorKind: editorKindFor(extension),
+            };
+          }),
       );
-      applyPaneLayout((layout) =>
-        replaceKeyInLayout(layout, (key) => renamedKeys.get(key) ?? key),
-      );
+      applyPaneLayout((layout) => {
+        const kept = overviewCloses.size
+          ? removeKeysFromLayout(layout, (key) => overviewCloses.has(key))
+          : layout;
+        return replaceKeyInLayout(
+          kept,
+          (key) =>
+            renamedKeys.get(key) ?? overviewKeyMap.get(key) ?? key,
+        );
+      });
       for (const [oldKey, nextKey] of renamedKeys) {
         migrateScrollPositions(oldKey, nextKey);
       }
+      for (const [oldKey, nextKey] of overviewKeyMap) {
+        migrateScrollPositions(oldKey, nextKey);
+      }
       remapNavHistories((tabKey, path) => {
-        const mappedKey = renamedKeys.get(tabKey);
+        const mappedKey = renamedKeys.get(tabKey) ?? overviewKeyMap.get(tabKey);
         const mappedPath =
           path && pathIsUnder(path, oldAbs)
             ? replacePathPrefix(path, oldAbs, finalPath)
@@ -4103,6 +4562,11 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
           path: mappedPath,
         };
       });
+      if (overviewCloses.size > 0) {
+        showToast("概览标签已关闭：目录不再属于已打开的文件夹", null, {
+          type: "warning",
+        });
+      }
       await refreshRoot(rootKey);
       applyRelocatedFiles(result.updatedFiles, { oldAbs, newAbs: finalPath });
       onCommentsPathChangedRef?.current?.({ oldAbs, newAbs: finalPath });
@@ -4175,6 +4639,12 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
           .filter((t) => t.path && pathIsUnder(t.path, abs))
           .map((t) => t.key),
       );
+      const trashedOverviewKeys = new Set(
+        overviewTabsAffectedByPath(tabsRef.current, abs).closes.map(
+          (entry) => entry.key,
+        ),
+      );
+      for (const key of trashedOverviewKeys) removedKeys.add(key);
       for (const key of removedKeys) {
         clearTabTimers(key);
         for (const paneId of ["left", "right"] as PaneId[]) {
@@ -4182,18 +4652,25 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         }
       }
       setTabs((prev) =>
-        prev.filter((t) => !(t.path && pathIsUnder(t.path, abs))),
+        prev.filter(
+          (t) =>
+            !removedKeys.has(t.key) &&
+            !(t.path && pathIsUnder(t.path, abs)),
+        ),
       );
       applyPaneLayout((layout) =>
         removeKeysFromLayout(layout, (key) => removedKeys.has(key)),
       );
+      bumpOverviewRevision();
       await refreshRoot(rootKey);
       onCommentsPathChangedRef?.current?.({ oldAbs: abs, newAbs: null });
       void refreshRecents();
       void refreshPinnedFiles();
       void refreshSidebarSortPrefs();
       showToast(
-        "已移入回收站",
+        trashedOverviewKeys.size > 0
+          ? "当前目录已移入回收站，概览标签已关闭"
+          : "已移入回收站",
         onOpenTrash ? { label: "打开回收站…", onClick: onOpenTrash } : null,
         entry.kind === "dir"
           ? { type: "success", detail: `${entry.childCount} 个文件` }
@@ -4229,29 +4706,71 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
           movedKeys.set(t.key, replacePathPrefix(t.path, oldAbs, finalPath));
         }
       }
+      const overviewRewrites = new Map<string, DocumentSession>();
+      const overviewKeyMap = new Map<string, string>();
+      const overviewCloses = new Set<string>();
+      for (const entry of overviewTabsAffectedByPath(tabsRef.current, oldAbs)
+        .rewrites) {
+        const nextAbsDir = replacePathPrefix(entry.absDir, oldAbs, finalPath);
+        const target = resolveOverviewTargetAfterMove(
+          rootsRef.current,
+          oldAbs,
+          nextAbsDir,
+        );
+        if (!target) {
+          overviewCloses.add(entry.tab.key);
+          continue;
+        }
+        const owner = findRootForPath(rootsRef.current, nextAbsDir);
+        const rootName = owner?.name ?? baseNameOfPath(target.rootPath);
+        const nextKey = overviewTabKey(target.rootPath, target.relDir);
+        overviewRewrites.set(entry.tab.key, {
+          ...entry.tab,
+          key: nextKey,
+          fileName: overviewTabTitle(rootName, target.relDir),
+          overview: target,
+        });
+        if (nextKey !== entry.tab.key) {
+          overviewKeyMap.set(entry.tab.key, nextKey);
+        }
+      }
       setTabs((prev) =>
-        prev.map((t) => {
-          if (!t.path || !pathIsUnder(t.path, oldAbs)) return t;
-          const nextPath = replacePathPrefix(t.path, oldAbs, finalPath);
-          const extension = extensionOf(nextPath);
-          return {
-            ...t,
-            key: nextPath,
-            path: nextPath,
-            fileName: baseNameOf(nextPath),
-            extension,
-            editorKind: editorKindFor(extension),
-          };
-        }),
+        prev
+          .filter((t) => !overviewCloses.has(t.key))
+          .map((t) => {
+            if (overviewRewrites.has(t.key)) {
+              return overviewRewrites.get(t.key)!;
+            }
+            if (!t.path || !pathIsUnder(t.path, oldAbs)) return t;
+            const nextPath = replacePathPrefix(t.path, oldAbs, finalPath);
+            const extension = extensionOf(nextPath);
+            return {
+              ...t,
+              key: nextPath,
+              path: nextPath,
+              fileName: baseNameOf(nextPath),
+              extension,
+              editorKind: editorKindFor(extension),
+            };
+          }),
       );
-      applyPaneLayout((layout) =>
-        replaceKeyInLayout(layout, (key) => movedKeys.get(key) ?? key),
-      );
+      applyPaneLayout((layout) => {
+        const kept = overviewCloses.size
+          ? removeKeysFromLayout(layout, (key) => overviewCloses.has(key))
+          : layout;
+        return replaceKeyInLayout(
+          kept,
+          (key) => movedKeys.get(key) ?? overviewKeyMap.get(key) ?? key,
+        );
+      });
       for (const [oldKey, nextKey] of movedKeys) {
         migrateScrollPositions(oldKey, nextKey);
       }
+      for (const [oldKey, nextKey] of overviewKeyMap) {
+        migrateScrollPositions(oldKey, nextKey);
+      }
       remapNavHistories((tabKey, path) => {
-        const mappedKey = movedKeys.get(tabKey);
+        const mappedKey = movedKeys.get(tabKey) ?? overviewKeyMap.get(tabKey);
         const mappedPath =
           path && pathIsUnder(path, oldAbs)
             ? replacePathPrefix(path, oldAbs, finalPath)
@@ -4266,8 +4785,20 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
           path: mappedPath,
         };
       });
+      if (overviewCloses.size > 0) {
+        showToast("概览标签已关闭：目录不再属于已打开的文件夹", null, {
+          type: "warning",
+        });
+      }
+      bumpOverviewRevision();
     },
-    [applyPaneLayout, migrateScrollPositions, remapNavHistories],
+    [
+      applyPaneLayout,
+      bumpOverviewRevision,
+      migrateScrollPositions,
+      remapNavHistories,
+      showToast,
+    ],
   );
 
   const handleMovePath = async (
@@ -4611,6 +5142,11 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     setPinnedPaths,
     sidebarSortPrefs,
     setSidebarSortPrefs,
+    folderOverviewPrefs,
+    overviewRevision,
+    handleSetFolderOverviewViewMode,
+    handleSetFolderOverviewSort,
+    handleToggleFolderOverviewSort,
     unusedScan,
     setUnusedScan,
     trashRetentionDays,
@@ -4706,6 +5242,8 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     openFolderPath,
     openPath,
     openPathRef,
+    openFolderOverview,
+    handleNavigateOverview,
     restoreSession,
     cycleTab,
     reopenClosedTab,

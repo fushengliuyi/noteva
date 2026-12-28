@@ -18,6 +18,7 @@ import { CommentsPanel } from "./components/CommentsPanel";
 import { ExportMarkdownModal } from "./components/ExportMarkdownModal";
 import { ExternalDropLayer } from "./components/ExternalDropLayer";
 import { FolderCommentsDialog } from "./components/FolderCommentsDialog";
+import { FolderOverview } from "./components/FolderOverview";
 import { ImportWizardModal } from "./components/ImportWizardModal";
 import { LogoMark } from "./components/LogoMark";
 import { OutlinePanel } from "./components/OutlinePanel";
@@ -93,6 +94,7 @@ import {
   getCommentCreationBlockReason,
   useComments,
 } from "./hooks/useComments";
+import "./styles/folder-overview.css";
 
 /** Keep up to this many visited editors mounted (undo history + caret). */
 const EDITOR_INSTANCE_LIMIT = 8;
@@ -197,6 +199,12 @@ export function App() {
     searchSeed,
     setSearchSeed,
     pinnedPaths,
+    folderOverviewPrefs,
+    overviewRevision,
+    handleSetFolderOverviewViewMode,
+    handleToggleFolderOverviewSort,
+    openFolderOverview,
+    handleNavigateOverview,
     sidebarSortPrefs,
     unusedScan,
     setUnusedScan,
@@ -290,6 +298,7 @@ export function App() {
     handleCreateEntry,
     handleRevealInExplorer,
     revealPath,
+    copyFilePath,
     handleCopyFilePath,
     handleRevealTab,
     handleCopyTabPath,
@@ -600,11 +609,12 @@ export function App() {
       if (paneId === "right" && !splitOpen) continue;
       const paneTabs = selectPaneTabs(tabs, layout.keys);
       for (const session of paneTabs) {
+        if (session.kind === "overview") continue;
         valid.add(editorDocKey(session, markdownSourceMode, paneId));
       }
       const active =
         paneTabs.find((session) => session.key === layout.active) ?? paneTabs[0];
-      if (active) {
+      if (active && active.kind !== "overview") {
         activeKeys.push(editorDocKey(active, markdownSourceMode, paneId));
       }
     }
@@ -673,6 +683,9 @@ export function App() {
           <div className="editor-stack">
             {paneTabs
               .filter((session) => {
+                if (session.kind === "overview") {
+                  return session.key === paneActiveKey;
+                }
                 if (session.key === paneActiveKey) return true;
                 return cachedEditorKeys.includes(
                   editorDocKey(session, markdownSourceMode, paneId),
@@ -680,6 +693,46 @@ export function App() {
               })
               .map((session) => {
                 const visible = session.key === paneActiveKey;
+                if (session.kind === "overview") {
+                  return (
+                    <div
+                      key={session.key}
+                      className="editor-stack-item"
+                      hidden={!visible}
+                      aria-hidden={!visible}
+                    >
+                      <FolderOverview
+                        paneId={paneId}
+                        tab={session}
+                        roots={roots}
+                        visible={visible && !hiddenByFocus}
+                        overviewRevision={overviewRevision}
+                        prefs={folderOverviewPrefs}
+                        pinnedPaths={pinnedPaths}
+                        onOpenPath={(absPath, opts) =>
+                          void openPath(absPath, opts)
+                        }
+                        onOpenInSplitPath={(absPath) =>
+                          void openPath(absPath, { split: true })
+                        }
+                        onTogglePinned={(absPath, pinned) =>
+                          void handleTogglePinned(absPath, pinned)
+                        }
+                        onCloseTab={(key) => void handleCloseTab(key, paneId)}
+                        onRevealPath={(absPath) => void revealPath(absPath)}
+                        onCopyPath={(absPath) => void copyFilePath(absPath)}
+                        onSetViewMode={(mode) =>
+                          void handleSetFolderOverviewViewMode(mode)
+                        }
+                        onToggleSort={(absDirKey, key) =>
+                          void handleToggleFolderOverviewSort(absDirKey, key)
+                        }
+                        onNavigate={handleNavigateOverview}
+                        showToast={showToast}
+                      />
+                    </div>
+                  );
+                }
                 const sessionCrashDraft = session.path
                   ? (crashDrafts.find((d) => d.path === session.path) ?? null)
                   : null;
@@ -1007,6 +1060,17 @@ export function App() {
         "ctrl+shift+o",
       ],
       run: () => void handleOpenFolderDialog(),
+    },
+    {
+      id: "palette.folder-overview",
+      title: "打开文件夹概览",
+      keywords: ["folder", "overview", "文件夹", "概览", "wjgl"],
+      state: roots.length > 0 ? undefined : "需文件夹",
+      run: () => {
+        const targetRoot = activeRoot ?? roots[0];
+        if (!targetRoot) return;
+        openFolderOverview(targetRoot.path, "");
+      },
     },
     {
       id: "palette.trash.open",
@@ -1368,6 +1432,12 @@ export function App() {
             onOpenFile={() => void handleOpenFileDialog()}
             onAddFolder={() => void handleOpenFolderDialog()}
             onToggleRootActive={(rootKey) => handleSetActiveRoot(rootKey)}
+            onOpenOverview={(rootKey, relDir) => {
+              const root = roots.find(
+                (item) => rootKeyOf(item.path) === rootKey,
+              );
+              if (root) openFolderOverview(root.path, relDir);
+            }}
             onRefreshFolder={(rootKey) => void refreshRoot(rootKey)}
             onToggleRootPinned={(rootKey, pinned) =>
               handleToggleRootPinned(rootKey, pinned)
@@ -1715,7 +1785,7 @@ export function App() {
 
         {!focusMode && (
         <StatusBar
-          session={activeSession}
+          session={activeSession?.kind === "overview" ? null : activeSession}
           selectedText={selectedText}
           markdownSourceMode={markdownSourceMode}
           htmlPreviewMode={htmlPreviewKeys.has(
@@ -1792,6 +1862,11 @@ export function App() {
           folderName={activeRoot ? activeRoot.name : null}
           exportingFolder={exportingFolder}
           onExportFolderZip={() => void handleExportFolderZip(activeRootKey)}
+          onOpenFolderOverview={
+            activeRoot
+              ? () => openFolderOverview(activeRoot.path, "")
+              : undefined
+          }
           folderZipJob={folderZipJob}
           onCancelFolderZip={cancelFolderZipExport}
           onPrint={runPrint}

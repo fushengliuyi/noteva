@@ -90,4 +90,53 @@ describe("buildSessionSnapshot", () => {
     ]);
     expect(snapshot.roots).not.toBe(roots);
   });
+
+  it("passes overview tab fields through and keeps legacy tabs untouched", () => {
+    const overviewTab: SessionTabSnapshot = {
+      path: null,
+      fileName: "概览 · Notes",
+      content: "",
+      encoding: "utf-8",
+      eol: "lf",
+      dirty: false,
+      pinned: true,
+      scrollTop: 0,
+      modifiedMs: null,
+      createdMs: null,
+      kind: "overview",
+      overviewRootPath: "F:/Notes",
+      overviewRelDir: "Archive",
+    };
+    const legacyTab: SessionTabSnapshot = {
+      path: "F:/Notes/a.md",
+      fileName: "a.md",
+      content: "hello",
+      encoding: "utf-8",
+      eol: "lf",
+      dirty: false,
+    };
+    const roots: FolderRoot[] = [
+      { path: "F:/Notes", name: "Notes", collapsed: false, pinned: false },
+    ];
+    const snapshot = buildSessionSnapshot({
+      roots,
+      searchScope: "active",
+      activeTab: overviewTab.fileName,
+      sidebarOpen: true,
+      tabs: [overviewTab, legacyTab],
+      split: null,
+    });
+    expect(snapshot.tabs[0]).toEqual(overviewTab);
+    expect(snapshot.tabs[0]).toMatchObject({
+      path: null,
+      kind: "overview",
+      overviewRootPath: "F:/Notes",
+      overviewRelDir: "Archive",
+      dirty: false,
+      pinned: true,
+    });
+    expect(snapshot.tabs[1]).toEqual(legacyTab);
+    expect("kind" in snapshot.tabs[1]).toBe(false);
+    expect("kind" in snapshot.tabs[0]).toBe(true);
+  });
 });

@@ -15,12 +15,14 @@ import {
   FileCode2,
   FileText,
   FolderOpen,
+  LayoutGrid,
   ListX,
   Pin,
   PinOff,
   X,
 } from "lucide-react";
 import type { PaneId, DropPlacement } from "../core/paneLayout";
+import { overviewTabRootTag } from "../core/folderOverview";
 import type { DocumentSession } from "../types/document";
 
 interface TabBarProps {
@@ -47,6 +49,9 @@ interface TabBarProps {
 }
 
 function TabIcon({ session }: { session: DocumentSession }) {
+  if (session.kind === "overview") {
+    return <LayoutGrid size={13} className="icon-overview" />;
+  }
   if (session.editorKind === "md") {
     return <FileText size={13} className="icon-md" />;
   }
@@ -60,6 +65,11 @@ function parentFolderName(path: string | null): string {
   if (!path) return "";
   const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
   return parts.length >= 2 ? parts[parts.length - 2] : "";
+}
+
+function tabTitle(tab: DocumentSession): string {
+  if (tab.kind === "overview") return tab.fileName;
+  return tab.path ?? `${tab.fileName}（未保存）`;
 }
 
 interface ContextMenuState {
@@ -289,8 +299,8 @@ function TabBarComponent({
           className="tab-bar-single"
           title={
             only.pinned
-              ? `${only.path ?? `${only.fileName}（未保存）`}（已固定）`
-              : (only.path ?? `${only.fileName}（未保存）`)
+              ? `${tabTitle(only)}（已固定）`
+              : tabTitle(only)
           }
           onContextMenu={(event) => openMenu(event, only.key)}
         >
@@ -327,7 +337,8 @@ function TabBarComponent({
         {tabs.map((tab) => {
           const isActive = tab.key === activeKey;
           const showDisambiguator =
-            duplicateNames.has(tab.fileName) && tab.path !== null;
+            duplicateNames.has(tab.fileName) &&
+            (tab.path !== null || tab.kind === "overview");
           const dropClass =
             dropTarget?.key === tab.key ? ` drop-${dropTarget.placement}` : "";
 
@@ -402,15 +413,17 @@ function TabBarComponent({
               }}
               title={
                 tab.pinned
-                  ? `${tab.path ?? `${tab.fileName}（未保存）`}（已固定）`
-                  : (tab.path ?? `${tab.fileName}（未保存）`)
+                  ? `${tabTitle(tab)}（已固定）`
+                  : tabTitle(tab)
               }
             >
               <TabIcon session={tab} />
               <span className="tab-title">{tab.fileName}</span>
               {showDisambiguator && (
                 <span className="tab-root-tag">
-                  {parentFolderName(tab.path)}
+                  {tab.kind === "overview"
+                    ? (overviewTabRootTag(tab) ?? "")
+                    : parentFolderName(tab.path)}
                 </span>
               )}
               {tab.isDirty && <span className="dirty-dot" title="未保存更改" />}
@@ -449,14 +462,17 @@ function TabBarComponent({
   );
 }
 
-function sameTabDisplay(a: DocumentSession, b: DocumentSession): boolean {
+export function sameTabDisplay(a: DocumentSession, b: DocumentSession): boolean {
   return (
     a.key === b.key &&
     a.fileName === b.fileName &&
     a.isDirty === b.isDirty &&
     a.pinned === b.pinned &&
     a.path === b.path &&
-    a.editorKind === b.editorKind
+    a.editorKind === b.editorKind &&
+    a.kind === b.kind &&
+    a.overview?.rootPath === b.overview?.rootPath &&
+    a.overview?.relDir === b.overview?.relDir
   );
 }
 

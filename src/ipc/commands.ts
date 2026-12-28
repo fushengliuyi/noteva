@@ -3,6 +3,9 @@ import type {
   DiskFingerprint,
   FileEncoding,
   FileEol,
+  FolderOverviewOptions,
+  FolderOverviewPayload,
+  FolderOverviewPrefs,
   ImagePlacement,
   ReadDocumentPayload,
   RelocateResult,
@@ -535,6 +538,15 @@ export interface NotevaIpcClient
     mode: FolderSortOverride | null,
   ): Promise<void>;
   setManualSortOrder(parentPath: string, names: string[]): Promise<void>;
+  /** Read-only folder overview listing (summaries and word samples are capped by Rust). */
+  readFolderOverview(
+    rootPath: string,
+    relDir: string,
+    options?: FolderOverviewOptions,
+  ): Promise<FolderOverviewPayload>;
+  /** Folder overview preferences stored only in AppData/app_settings. */
+  getFolderOverviewPrefs(): Promise<FolderOverviewPrefs>;
+  setFolderOverviewPrefs(prefs: FolderOverviewPrefs): Promise<void>;
   /** Unreferenced images under `assets/` or Obsidian attachment folders in the opened root. */
   findUnusedAssets(rootPath: string): Promise<UnusedAsset[]>;
   /** Send confirmed unused assets to the OS recycle bin (never permanent). */

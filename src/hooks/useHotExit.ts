@@ -74,20 +74,37 @@ export function useHotExit({
       searchScope: searchScopeRef.current,
       activeTab: activeKeyRef.current,
       sidebarOpen: sidebarOpenRef.current,
-      tabs: tabsRef.current.map((tab) => ({
-        path: tab.path,
-        fileName: tab.fileName,
-        content: tab.path ? (tab.isDirty ? tab.content : "") : tab.content,
-        encoding: tab.encoding,
-        eol: tab.eol,
-        dirty: tab.isDirty,
-        baseDiskSha256: tab.diskSha256,
-        untitledSeq: tab.path ? null : untitledSeqOf(tab.key),
-        pinned: tab.pinned,
-        scrollTop: scrollTopFor(tab.key),
-        modifiedMs: tab.modifiedMs ?? null,
-        createdMs: tab.createdMs ?? null,
-      })),
+      tabs: tabsRef.current.map((tab) => {
+        const isOverview = tab.kind === "overview";
+        return {
+          path: tab.path,
+          fileName: tab.fileName,
+          content: isOverview
+            ? ""
+            : tab.path
+              ? tab.isDirty
+                ? tab.content
+                : ""
+              : tab.content,
+          encoding: tab.encoding,
+          eol: tab.eol,
+          dirty: isOverview ? false : tab.isDirty,
+          baseDiskSha256: isOverview ? "" : tab.diskSha256,
+          untitledSeq:
+            tab.path || isOverview ? null : untitledSeqOf(tab.key),
+          pinned: tab.pinned,
+          scrollTop: isOverview ? 0 : scrollTopFor(tab.key),
+          modifiedMs: isOverview ? null : (tab.modifiedMs ?? null),
+          createdMs: isOverview ? null : (tab.createdMs ?? null),
+          ...(isOverview
+            ? {
+                kind: "overview" as const,
+                overviewRootPath: tab.overview?.rootPath ?? "",
+                overviewRelDir: tab.overview?.relDir ?? "",
+              }
+            : {}),
+        };
+      }),
       split: isSplitOpen(layout)
         ? {
             ratio: layout.ratio,
