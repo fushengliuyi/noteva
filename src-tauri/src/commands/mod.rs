@@ -2,6 +2,7 @@ pub mod comments;
 pub mod export_zip;
 pub mod import;
 pub mod keybindings;
+pub mod overview;
 pub mod paths;
 pub mod picker;
 pub mod quick_note;

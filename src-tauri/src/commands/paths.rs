@@ -25,14 +25,14 @@ use super::run_blocking;
 
 /// Only a small prefix is read: a card summary is a preview, never the whole
 /// note, and a huge/malformed file must not cross the IPC boundary.
-const NOTE_SUMMARY_BYTE_CAP: usize = 16 * 1024;
+pub(crate) const NOTE_SUMMARY_BYTE_CAP: usize = 16 * 1024;
 const NOTE_SUMMARY_MAX_LINES: usize = 8;
 const NOTE_SUMMARY_MAX_CHARS: usize = 400;
 /// Full-text read-only preview of an embedded note. Anything larger is refused
 /// outright instead of streaming a partial document into the card preview.
 const NOTE_PREVIEW_BYTE_CAP: usize = 256 * 1024;
 
-fn is_markdown_name(path: &Path) -> bool {
+pub(crate) fn is_markdown_name(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown"))
@@ -44,7 +44,7 @@ fn is_markdown_name(path: &Path) -> bool {
  * multi-byte character cut by the byte cap) yields `None` instead of a
  * replacement-character string.
  */
-fn summarize_note_prefix(bytes: &[u8]) -> Option<String> {
+pub(crate) fn summarize_note_prefix(bytes: &[u8]) -> Option<String> {
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text,
         Err(err) if err.error_len().is_none() => {
@@ -73,18 +73,30 @@ fn summarize_note_prefix(bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn read_note_summary_file(target: &Path) -> Option<String> {
-    if !is_markdown_name(target) {
-        return None;
-    }
-    let file = std::fs::File::open(target).ok()?;
+/// Read at most `cap` bytes from the start of a regular file. Returns the
+/// prefix plus whether the file continues past the cap (detected by asking
+/// for one extra byte). Non-files and unreadable paths yield `None`.
+pub(crate) fn read_note_prefix_capped(path: &Path, cap: usize) -> Option<(Vec<u8>, bool)> {
+    let file = std::fs::File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(NOTE_SUMMARY_BYTE_CAP as u64)
+    file.take((cap as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .ok()?;
+    let truncated = bytes.len() > cap;
+    if truncated {
+        bytes.truncate(cap);
+    }
+    Some((bytes, truncated))
+}
+
+fn read_note_summary_file(target: &Path) -> Option<String> {
+    if !is_markdown_name(target) {
+        return None;
+    }
+    let (bytes, _) = read_note_prefix_capped(target, NOTE_SUMMARY_BYTE_CAP)?;
     summarize_note_prefix(&bytes)
 }
 

@@ -42,6 +42,19 @@ pub struct SessionTabSnapshot {
     /// (written before scroll memory existed) deserialize cleanly.
     #[serde(default)]
     pub scroll_top: f64,
+    /// Tab kind: absent/"document" for document tabs, "overview" for a folder
+    /// overview view. Overview tabs carry no content, no path and are pure
+    /// view state, so an invalid one is dropped instead of failing the save.
+    /// Omitted when absent so document-only snapshots stay byte-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Trusted root folder the overview tab was opened on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview_root_path: Option<String>,
+    /// Normalized "/"-separated directory relative to the overview root
+    /// ("" = the root itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview_rel_dir: Option<String>,
 }
 
 /// Saved two-pane split layout. Tab identifiers are absolute paths or
@@ -113,6 +126,27 @@ fn default_sidebar_open() -> bool {
     true
 }
 
+/// Safety check for an overview tab's relative directory: it must stay
+/// relative (no leading slash, no drive prefix, no `..` segment, no NUL and no
+/// `:` segment) so it can never address anything outside its root. The empty
+/// string is valid and names the root itself.
+fn overview_rel_dir_is_safe(rel_dir: &str) -> bool {
+    if rel_dir.contains('\0') {
+        return false;
+    }
+    let unified = rel_dir.replace('\\', "/");
+    if unified.starts_with('/') {
+        return false;
+    }
+    let bytes = unified.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    !unified
+        .split('/')
+        .any(|segment| segment == ".." || segment.contains(':'))
+}
+
 /// Clean up and validate a session snapshot before it is written: empty root
 /// entries are dropped, and every root, the legacy `folder` (when it is not
 /// the first root) and every tab path must already be trusted this session.
@@ -145,6 +179,23 @@ fn sanitize_and_validate_snapshot(
             }
         }
     }
+    // Overview tabs are pure view state: drop any whose root is not trusted or
+    // whose relDir fails the safety check instead of failing the whole save.
+    snapshot.tabs.retain(|tab| {
+        if tab.kind.as_deref() != Some("overview") {
+            return true;
+        }
+        let Some(root) = tab.overview_root_path.as_deref() else {
+            return false;
+        };
+        if root.trim().is_empty() || !allowed.is_allowed(Path::new(root)) {
+            return false;
+        }
+        match tab.overview_rel_dir.as_deref() {
+            Some(rel_dir) => overview_rel_dir_is_safe(rel_dir),
+            None => false,
+        }
+    });
     Ok(())
 }
 
@@ -289,6 +340,9 @@ mod tests {
                 untitled_seq: None,
                 pinned: true,
                 scroll_top: 640.5,
+                kind: None,
+                overview_root_path: None,
+                overview_rel_dir: None,
             }],
             split: Some(SessionSplitSnapshot {
                 ratio: 0.35,
@@ -355,6 +409,9 @@ mod tests {
             untitled_seq: None,
             pinned: false,
             scroll_top: 0.0,
+            kind: None,
+            overview_root_path: None,
+            overview_rel_dir: None,
         }
     }
 
@@ -619,6 +676,182 @@ mod tests {
         assert!(!allowed.is_allowed(&missing_dir));
         assert!(!allowed.is_allowed(&missing_file));
         assert_eq!(allowed.folder_roots().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn overview_tab_snapshot(root: Option<&str>, rel_dir: Option<&str>) -> SessionTabSnapshot {
+        SessionTabSnapshot {
+            path: None,
+            file_name: "概览 · 目录".into(),
+            content: String::new(),
+            encoding: "utf-8".into(),
+            eol: "lf".into(),
+            dirty: false,
+            base_disk_sha256: String::new(),
+            untitled_seq: None,
+            pinned: false,
+            scroll_top: 0.0,
+            kind: Some("overview".into()),
+            overview_root_path: root.map(str::to_string),
+            overview_rel_dir: rel_dir.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn legacy_tabs_without_overview_fields_deserialize_as_documents() {
+        let raw = r#"{
+            "folder": null,
+            "activeTab": "C:/notes/a.md",
+            "tabs": [{
+                "path": "C:/notes/a.md",
+                "fileName": "a.md"
+            }]
+        }"#;
+        let snapshot: SessionSnapshot = serde_json::from_str(raw).unwrap();
+        let tab = &snapshot.tabs[0];
+        assert!(tab.kind.is_none());
+        assert!(tab.overview_root_path.is_none());
+        assert!(tab.overview_rel_dir.is_none());
+        // Legacy tabs still serialize without any overview fields.
+        let raw = serde_json::to_string(tab).unwrap();
+        assert!(!raw.contains("overviewRootPath"));
+        assert!(!raw.contains("overviewRelDir"));
+    }
+
+    #[test]
+    fn overview_tab_round_trips_kind_and_overview_fields() {
+        let snapshot = SessionSnapshot {
+            folder: None,
+            roots: vec![root_snapshot("C:/notes")],
+            search_scope: None,
+            active_tab: Some("overview:C:/notes::sub/dir".into()),
+            sidebar_open: true,
+            tabs: vec![overview_tab_snapshot(Some("C:/notes"), Some("sub/dir"))],
+            split: None,
+        };
+        let raw = serde_json::to_string(&snapshot).unwrap();
+        assert!(raw.contains("\"kind\":\"overview\""));
+        assert!(raw.contains("\"overviewRootPath\":\"C:/notes\""));
+        assert!(raw.contains("\"overviewRelDir\":\"sub/dir\""));
+        assert!(raw.contains("\"path\":null"));
+
+        let back: SessionSnapshot = serde_json::from_str(&raw).unwrap();
+        let tab = &back.tabs[0];
+        assert_eq!(tab.kind.as_deref(), Some("overview"));
+        assert_eq!(tab.overview_root_path.as_deref(), Some("C:/notes"));
+        assert_eq!(tab.overview_rel_dir.as_deref(), Some("sub/dir"));
+        assert!(tab.path.is_none());
+    }
+
+    #[test]
+    fn save_validation_drops_overview_tabs_with_bad_rel_dir_but_keeps_others() {
+        let base = temp_dir();
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let note = root.join("note.md");
+        std::fs::write(&note, "note").unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let note_s = note.to_string_lossy().into_owned();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&root).unwrap();
+
+        let mut snapshot = snapshot_with(
+            vec![root_snapshot(&root_s)],
+            Some(root_s.clone()),
+            vec![
+                tab_snapshot(Some(&note_s)),
+                overview_tab_snapshot(Some(&root_s), Some("")),
+                overview_tab_snapshot(Some(&root_s), Some("sub/nested")),
+                overview_tab_snapshot(Some(&root_s), Some("..")),
+                overview_tab_snapshot(Some(&root_s), Some("sub/../escape")),
+                overview_tab_snapshot(Some(&root_s), Some("/abs/path")),
+                overview_tab_snapshot(Some(&root_s), Some("C:/drive")),
+                overview_tab_snapshot(Some(&root_s), Some("sub\\..\\escape")),
+                overview_tab_snapshot(Some(&root_s), Some("bad\0segment")),
+                overview_tab_snapshot(Some(&root_s), None),
+            ],
+        );
+
+        assert!(sanitize_and_validate_snapshot(&allowed, &mut snapshot).is_ok());
+        assert_eq!(snapshot.tabs.len(), 3);
+        assert_eq!(snapshot.tabs[0].path.as_deref(), Some(note_s.as_str()));
+        assert_eq!(snapshot.tabs[1].overview_rel_dir.as_deref(), Some(""));
+        assert_eq!(
+            snapshot.tabs[2].overview_rel_dir.as_deref(),
+            Some("sub/nested")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_validation_drops_overview_tabs_with_untrusted_root() {
+        let base = temp_dir();
+        let root = base.join("root");
+        let other = base.join("other");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let note = root.join("note.md");
+        std::fs::write(&note, "note").unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let other_s = other.to_string_lossy().into_owned();
+        let note_s = note.to_string_lossy().into_owned();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&root).unwrap();
+
+        let mut snapshot = snapshot_with(
+            vec![root_snapshot(&root_s)],
+            Some(root_s.clone()),
+            vec![
+                tab_snapshot(Some(&note_s)),
+                overview_tab_snapshot(Some(&other_s), Some("")),
+                overview_tab_snapshot(None, Some("")),
+                overview_tab_snapshot(Some("   "), Some("")),
+            ],
+        );
+        assert!(sanitize_and_validate_snapshot(&allowed, &mut snapshot).is_ok());
+        assert_eq!(snapshot.tabs.len(), 1);
+        assert_eq!(snapshot.tabs[0].path.as_deref(), Some(note_s.as_str()));
+
+        // A non-overview kind stays on the strict document path rule.
+        let mut strict = tab_snapshot(Some(&other_s));
+        strict.kind = Some("document".into());
+        let mut snapshot = snapshot_with(
+            vec![root_snapshot(&root_s)],
+            Some(root_s.clone()),
+            vec![strict],
+        );
+        assert!(matches!(
+            sanitize_and_validate_snapshot(&allowed, &mut snapshot),
+            Err(AppError::PathOutsideWorkspace(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_validation_keeps_overview_tab_with_empty_or_backslash_rel_dir() {
+        let base = temp_dir();
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&root).unwrap();
+
+        let mut snapshot = snapshot_with(
+            vec![root_snapshot(&root_s)],
+            Some(root_s.clone()),
+            vec![
+                overview_tab_snapshot(Some(&root_s), Some("")),
+                overview_tab_snapshot(Some(&root_s), Some("sub\\nested")),
+                overview_tab_snapshot(Some(&root_s), Some("./sub//nested/")),
+            ],
+        );
+        assert!(sanitize_and_validate_snapshot(&allowed, &mut snapshot).is_ok());
+        assert_eq!(snapshot.tabs.len(), 3);
 
         let _ = std::fs::remove_dir_all(&base);
     }

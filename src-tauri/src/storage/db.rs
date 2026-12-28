@@ -37,6 +37,7 @@ pub const QUICK_NOTE_SETTINGS_KEY: &str = "quickNote.settings";
 pub const QUICK_NOTE_DRAFT_KEY: &str = "quickNote.draft";
 pub const OPEN_PRESENTATION_KEY: &str = "window.openPresentation";
 pub const TRAY_SETTINGS_KEY: &str = "tray.settings";
+pub const FOLDER_OVERVIEW_PREFS_KEY: &str = "folder_overview_prefs";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrashEntryRecord {
@@ -704,6 +705,15 @@ impl AppDb {
 
     pub fn set_tray_settings(&self, json: &str) -> Result<(), AppError> {
         self.set_app_setting_raw(TRAY_SETTINGS_KEY, json)
+    }
+
+    /// Raw JSON value for the folder-overview view/sort preferences.
+    pub fn get_folder_overview_prefs_json(&self) -> Result<Option<String>, AppError> {
+        self.get_app_setting_raw(FOLDER_OVERVIEW_PREFS_KEY)
+    }
+
+    pub fn set_folder_overview_prefs_json(&self, json: &str) -> Result<(), AppError> {
+        self.set_app_setting_raw(FOLDER_OVERVIEW_PREFS_KEY, json)
     }
 
     fn get_app_setting_raw(&self, key: &str) -> Result<Option<String>, AppError> {
@@ -2843,6 +2853,54 @@ mod tests {
         assert_eq!(parse_tray_settings(read_back.as_deref()), TraySettings::default());
 
         drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folder_overview_prefs_json_wrapper_persists_upserts_and_survives_reopen() {
+        let (dir, db) = temp_db();
+        assert_eq!(db.get_folder_overview_prefs_json().unwrap(), None);
+
+        let first = r#"{"version":1,"viewMode":"card","folderSorts":{}}"#;
+        db.set_folder_overview_prefs_json(first).unwrap();
+        assert_eq!(
+            db.get_folder_overview_prefs_json().unwrap().as_deref(),
+            Some(first)
+        );
+
+        // Upsert keeps one row per key and returns the raw JSON verbatim.
+        let second = r#"{"version":1,"viewMode":"list","folderSorts":{"c:/notes":{"key":"size","dir":"desc"}}}"#;
+        db.set_folder_overview_prefs_json(second).unwrap();
+        assert_eq!(
+            db.get_folder_overview_prefs_json().unwrap().as_deref(),
+            Some(second)
+        );
+        {
+            let conn = db.lock().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM app_settings WHERE key = ?1",
+                    params![FOLDER_OVERVIEW_PREFS_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        // Raw JSON is returned verbatim; corrupt JSON is left for the command layer.
+        db.set_folder_overview_prefs_json("{broken").unwrap();
+        assert_eq!(
+            db.get_folder_overview_prefs_json().unwrap().as_deref(),
+            Some("{broken")
+        );
+
+        drop(db);
+        let reopened = AppDb::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_folder_overview_prefs_json().unwrap().as_deref(),
+            Some("{broken")
+        );
+        drop(reopened);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
