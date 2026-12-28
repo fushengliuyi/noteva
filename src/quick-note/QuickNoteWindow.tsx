@@ -339,10 +339,20 @@ export function QuickNoteWindow() {
       setSaving(false);
       void persistDraftNow(current.title, current.body);
     } catch (saveError) {
+      const current: DraftFields = {
+        title: titleRef.current,
+        body: bodyRef.current,
+      };
       savingRef.current = false;
       setSaving(false);
       setError(formatQuickNoteError(saveError));
       bodyInputRef.current?.focus();
+      if (
+        current.title !== snapshot.title ||
+        current.body !== snapshot.body
+      ) {
+        void persistDraftNow(current.title, current.body);
+      }
     }
   }, [clearDraftTimer, clearHintTimer, persistDraftNow, showStatusHint]);
 

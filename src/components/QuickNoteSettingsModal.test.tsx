@@ -104,6 +104,7 @@ function targetSection(): HTMLElement {
 
 interface MountOptions {
   settings?: QuickNoteSettings;
+  settingsPromise?: Promise<QuickNoteSettings>;
   runtime?: QuickNoteRuntimeStatus;
   openFolderPath?: string | null;
   openFolderName?: string | null;
@@ -112,9 +113,13 @@ interface MountOptions {
 }
 
 async function mount(options: MountOptions = {}) {
-  mocks.ipc.getQuickNoteSettings.mockResolvedValue(
-    options.settings ?? baseSettings,
-  );
+  if (options.settingsPromise) {
+    mocks.ipc.getQuickNoteSettings.mockReturnValue(options.settingsPromise);
+  } else {
+    mocks.ipc.getQuickNoteSettings.mockResolvedValue(
+      options.settings ?? baseSettings,
+    );
+  }
   mocks.ipc.getQuickNoteRuntimeStatus.mockResolvedValue(
     options.runtime ?? { hotkeyActive: false, lastError: null },
   );
@@ -757,6 +762,70 @@ describe("QuickNoteSettingsModal runtime status and actions", () => {
     expect(onClose).not.toHaveBeenCalled();
     await click(dialog());
     expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+describe("QuickNoteSettingsModal ready gating", () => {
+  it("keeps setting controls disabled until the controller is ready", async () => {
+    let resolveSettings!: (settings: QuickNoteSettings) => void;
+    const pendingSettings = new Promise<QuickNoteSettings>((resolve) => {
+      resolveSettings = resolve;
+    });
+    await mount({
+      settingsPromise: pendingSettings,
+      openFolderPath: "F:/Notes/MyFolder",
+      openFolderName: "MyFolder",
+    });
+
+    const initialControls = [
+      switchButton(),
+      buttonByText(shortcutControls(), "修改"),
+      buttonByText(shortcutControls(), "清除"),
+      buttonByText(shortcutControls(), "恢复默认"),
+      buttonByText(targetSection(), "选择文件夹…"),
+      buttonByText(targetSection(), "使用当前文件夹的「速记」子目录"),
+      ...radios(),
+      buttonByText(dialog(), "打开速记窗口"),
+    ];
+    for (const control of initialControls) {
+      expect(control.disabled).toBe(true);
+      expect(control.getAttribute("aria-disabled")).toBe("true");
+    }
+    expect(buttonByText(dialog(), "完成").disabled).toBe(false);
+
+    await click(switchButton());
+    await click(buttonByText(targetSection(), "使用当前文件夹的「速记」子目录"));
+    await click(buttonByText(dialog(), "打开速记窗口"));
+    expect(mocks.ipc.setQuickNoteSettings).not.toHaveBeenCalled();
+    expect(mocks.ipc.useOpenFolderQuickNotes).not.toHaveBeenCalled();
+    expect(mocks.ipc.showQuickNoteWindow).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSettings(baseSettings);
+      await flush();
+    });
+
+    const readyControls = [
+      switchButton(),
+      buttonByText(shortcutControls(), "修改"),
+      buttonByText(shortcutControls(), "清除"),
+      buttonByText(shortcutControls(), "恢复默认"),
+      buttonByText(targetSection(), "更改…"),
+      buttonByText(targetSection(), "清除"),
+      buttonByText(targetSection(), "使用当前文件夹的「速记」子目录"),
+      ...radios(),
+      buttonByText(dialog(), "打开速记窗口"),
+    ];
+    for (const control of readyControls) {
+      expect(control.disabled).toBe(false);
+      expect(control.getAttribute("aria-disabled")).toBe("false");
+    }
+    await click(switchButton());
+    expect(mocks.ipc.setQuickNoteSettings).toHaveBeenCalledTimes(1);
+    expect(mocks.ipc.setQuickNoteSettings).toHaveBeenCalledWith({
+      ...baseSettings,
+      enabled: true,
+    });
   });
 });
 

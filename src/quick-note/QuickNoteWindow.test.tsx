@@ -477,12 +477,61 @@ describe("QuickNoteWindow saving", () => {
     );
     // Draft flushed before the save attempt remains available for retry.
     expect(mocks.ipc.saveQuickNoteDraft).toHaveBeenCalledWith("标题", "正文");
+    // The content did not change during the failed save, so no extra draft
+    // write is needed.
+    expect(mocks.ipc.saveQuickNoteDraft).toHaveBeenCalledTimes(1);
 
     // A later successful attempt clears the error bar.
     configureSaveSuccess();
     await press({ key: "Enter", code: "Enter", ctrlKey: true });
     expect(document.querySelector('[role="alert"]')).toBeNull();
     expect(mocks.ipc.hideQuickNoteWindow).toHaveBeenCalledTimes(1);
+  });
+
+  it("persists new input typed during a failed save, keeping the window and input", async () => {
+    const pending = deferred<{
+      path: string;
+      fileName: string;
+      targetDir: string;
+      mode: "newFile";
+      created: boolean;
+    }>();
+    mocks.ipc.saveQuickNote.mockReturnValue(pending.promise);
+    await mount();
+    await typeInto(titleInput(), "原标题");
+    await typeInto(bodyInput(), "第一条");
+    await press({ key: "Enter", code: "Enter", ctrlKey: true });
+    expect(mocks.ipc.saveQuickNote).toHaveBeenCalledWith("原标题", "第一条");
+    expect(mocks.ipc.saveQuickNoteDraft).toHaveBeenCalledTimes(1);
+    expect(mocks.ipc.saveQuickNoteDraft).toHaveBeenLastCalledWith(
+      "原标题",
+      "第一条",
+    );
+
+    await typeInto(bodyInput(), "第二条");
+    expect(mocks.ipc.saveQuickNoteDraft).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pending.reject({
+        code: "QUICK_NOTE_PERMISSION_DENIED",
+        message: "没有写入权限，请检查文件夹权限",
+      });
+      await flush();
+    });
+    expect(mocks.ipc.saveQuickNoteDraft).toHaveBeenCalledTimes(2);
+    expect(mocks.ipc.saveQuickNoteDraft).toHaveBeenLastCalledWith(
+      "原标题",
+      "第二条",
+    );
+    expect(titleInput().value).toBe("原标题");
+    expect(bodyInput().value).toBe("第二条");
+    expect(mocks.ipc.hideQuickNoteWindow).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe(
+      "没有写入权限，请检查文件夹权限",
+    );
+    expect(document.querySelector(".quick-note-status")?.getAttribute("aria-busy")).toBe(
+      "false",
+    );
   });
 
   it("ignores IME composition for Esc and Ctrl+Enter", async () => {

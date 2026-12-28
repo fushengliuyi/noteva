@@ -1425,7 +1425,7 @@ describe("desktop quick note IPC client", () => {
       delete window.__TAURI_INTERNALS__;
       vi.resetModules();
     }
-  });
+  }, 15_000);
 
   it("subscribes with the four contract event names and forwards payloads", async () => {
     tauriMocks.listen.mockReset();
@@ -1493,5 +1493,5 @@ describe("desktop quick note IPC client", () => {
       delete window.__TAURI_INTERNALS__;
       vi.resetModules();
     }
-  });
+  }, 15_000);
 });

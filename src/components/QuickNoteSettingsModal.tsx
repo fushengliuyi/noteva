@@ -102,6 +102,7 @@ function QuickNoteSettingsModalBody({
   const {
     settings,
     runtime,
+    ready,
     saving,
     isDesktop,
     update,
@@ -137,7 +138,7 @@ function QuickNoteSettingsModalBody({
   onCloseRef.current = onClose;
 
   const disabledForPreview = !isDesktop;
-  const baseDisabled = disabledForPreview || saving;
+  const baseDisabled = disabledForPreview || saving || !ready;
   const shortcutDisabled = baseDisabled || recording !== null;
   const switchDisabled =
     baseDisabled || recording !== null || settings.shortcut === null;

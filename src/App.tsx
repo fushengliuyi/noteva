@@ -81,6 +81,7 @@ import {
 import { getToastsSnapshot, pushToast } from "./core/toastStore";
 import { PRESET_ORDER, presetLabel } from "./core/theme";
 import { quickNoteStatusSummary } from "./core/quickNote";
+import { createQuickNotePaletteCommand } from "./app/quickNotePalette";
 import { useNotevaApp, type CommentsPathChange } from "./hooks/useNotevaApp";
 import { useAppearance } from "./hooks/useAppearance";
 import { useQuickNoteSettings } from "./hooks/useQuickNoteSettings";
@@ -1259,22 +1260,7 @@ export function App() {
       keywords: ["shortcuts", "kuaijiejian"],
       run: () => setShortcutsOpen(true),
     },
-    {
-      id: "palette.quick-note",
-      title: "速记设置…",
-      keywords: [
-        "速记",
-        "快记",
-        "全局快捷键",
-        "速记窗口",
-        "quick note",
-        "quicknote",
-        "suji",
-        "kuaiji",
-      ],
-      state: quickNoteSummary,
-      run: openQuickNoteSettings,
-    },
+    createQuickNotePaletteCommand(quickNoteSummary, openQuickNoteSettings),
     {
       id: "palette.check-updates",
       title: "检查更新",
