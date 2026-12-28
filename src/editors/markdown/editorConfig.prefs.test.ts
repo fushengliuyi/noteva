@@ -1,0 +1,338 @@
+// @vitest-environment jsdom
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { Editor, getSchema } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { EditorState, TextSelection } from "@tiptap/pm/state";
+import type { Node as PMNode } from "@tiptap/pm/model";
+import {
+  DEFAULT_EDITOR_PREFS,
+  type EditorPrefs,
+  type EditorPrefsSource,
+} from "../../core/editorPrefs";
+import {
+  buildEditorConfig,
+  type EditorConfigContext,
+} from "./editorConfig";
+import type { EditorInstance } from "./helpers";
+
+const schema = getSchema([
+  StarterKit.configure({ blockquote: false, hardBreak: false }),
+]);
+
+function ref<T>(value: T) {
+  return { current: value };
+}
+
+function makePrefsSource(initial: Partial<EditorPrefs> = {}) {
+  let current: EditorPrefs = { ...DEFAULT_EDITOR_PREFS, ...initial };
+  return {
+    source: {
+      getSnapshot: () => current,
+      subscribe: () => () => {},
+    } satisfies EditorPrefsSource,
+    set(patch: Partial<EditorPrefs>) {
+      current = { ...current, ...patch };
+    },
+  };
+}
+
+function makeContext(options: {
+  body?: string;
+  prefs?: EditorPrefsSource;
+} = {}) {
+  const chain: Record<string, ReturnType<typeof vi.fn>> = {};
+  for (const method of [
+    "focus",
+    "toggleHeading",
+    "setParagraph",
+    "toggleCodeBlock",
+    "toggleBlockquote",
+    "toggleStrike",
+    "toggleHighlight",
+  ]) {
+    chain[method] = vi.fn(() => chain);
+  }
+  chain.run = vi.fn(() => true);
+  const editorRef = ref({
+    chain: () => chain,
+    commands: { setHardBreak: vi.fn() },
+  } as unknown as EditorInstance);
+  const ctx: EditorConfigContext = {
+    initialSplit: { body: options.body ?? "", frontmatter: null },
+    docPath: "C:/docs/note.md",
+    readOnly: false,
+    readingModeRef: ref(false),
+    suppressFoldEscapeRef: ref(false),
+    editorRef,
+    docPathRef: ref("C:/docs/note.md"),
+    workspaceNotesRef: ref([]),
+    onOpenLocalLinkRef: ref(undefined),
+    onTocJumpRef: ref(undefined),
+    onOpenWikiLinkRef: ref(undefined),
+    isComposingRef: ref(false),
+    plainPasteRef: ref(false),
+    blockSelectionRef: ref(null),
+    handleTableKeyDownRef: ref(null),
+    lastInputRef: ref(null),
+    typewriterPausedRef: ref(false),
+    setBlockHandle: vi.fn(),
+    syncBlockContext: vi.fn(),
+    syncImageBar: vi.fn(),
+    centerTypewriterCaret: vi.fn(),
+    focusDocEnd: vi.fn(),
+    flushPendingEmit: vi.fn(),
+    emitRef: ref(vi.fn()),
+    find: {
+      findUiRef: ref({
+        open: false,
+        query: "",
+        caseSensitive: false,
+        regex: false,
+        index: 0,
+      }),
+      openFind: vi.fn(),
+      refreshFind: vi.fn(),
+    },
+    bubble: {
+      linkInputOpenRef: ref(false),
+      setLinkInputOpen: vi.fn(),
+      setBubbleState: vi.fn(),
+      openLinkPopover: vi.fn(),
+      copyFormatFromSelection: vi.fn(),
+      applyCopiedFormat: vi.fn(),
+    },
+    image: { syncImageBar: vi.fn(), setImageViewer: vi.fn() },
+    slash: {
+      setSlashState: vi.fn(),
+      closeSlash: vi.fn(),
+      openSlashFromTrigger: vi.fn(),
+    },
+    wiki: { closeWiki: vi.fn(), syncWikiTrigger: vi.fn(() => false) },
+    commentsEnabledRef: ref(true),
+    commentShortcutRef: ref(null),
+    ...(options.prefs ? { editorPrefs: options.prefs } : {}),
+  };
+  return { ctx, editorRef, chain };
+}
+
+const mounted: Array<{ editor: Editor; element: HTMLDivElement }> = [];
+
+function mountConfigEditor(ctx: EditorConfigContext, content?: string): Editor {
+  const config = buildEditorConfig(ctx);
+  const element = document.createElement("div");
+  document.body.appendChild(element);
+  const editor = new Editor({
+    element,
+    extensions: config.extensions,
+    editable: config.editable,
+    editorProps: config.editorProps,
+    content: content ?? config.content,
+  });
+  mounted.push({ editor, element });
+  return editor;
+}
+
+beforeAll(() => {
+  const emptyRects = (): DOMRectList =>
+    Object.assign([], { item: () => null }) as unknown as DOMRectList;
+  const zeroRect = (): DOMRect =>
+    ({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      width: 0,
+      height: 0,
+      toJSON: () => ({}),
+    }) as DOMRect;
+  if (!Range.prototype.getClientRects) Range.prototype.getClientRects = emptyRects;
+  if (!Range.prototype.getBoundingClientRect) {
+    Range.prototype.getBoundingClientRect = zeroRect;
+  }
+  if (!Element.prototype.getClientRects) {
+    Element.prototype.getClientRects = emptyRects;
+  }
+  if (!Element.prototype.getBoundingClientRect) {
+    Element.prototype.getBoundingClientRect = zeroRect;
+  }
+  if (!HTMLElement.prototype.scrollIntoView) {
+    HTMLElement.prototype.scrollIntoView = () => {};
+  }
+  if (typeof window.matchMedia !== "function") {
+    window.matchMedia = (() =>
+      ({
+        matches: false,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }) as unknown as MediaQueryList) as typeof window.matchMedia;
+  }
+});
+
+afterEach(() => {
+  for (const entry of mounted.splice(0)) {
+    entry.editor.destroy();
+    entry.element.remove();
+  }
+});
+
+afterAll(() => {
+  vi.restoreAllMocks();
+});
+
+type TabHandler = (
+  view: EditorInstance["view"],
+  event: KeyboardEvent,
+) => boolean;
+
+function getHandleKeyDown(ctx: EditorConfigContext): TabHandler {
+  const config = buildEditorConfig(ctx);
+  const props = config.editorProps as
+    | { handleKeyDown?: TabHandler }
+    | undefined;
+  if (!props?.handleKeyDown) throw new Error("handleKeyDown missing");
+  return props.handleKeyDown;
+}
+
+function tabView(text: string, pos: number) {
+  const doc: PMNode = schema.node("doc", null, [
+    schema.node("codeBlock", null, [schema.text(text)]),
+  ]);
+  const state = EditorState.create({
+    schema,
+    doc,
+    selection: TextSelection.create(doc, pos),
+  });
+  const dom = document.createElement("div");
+  document.body.appendChild(dom);
+  const dispatch = vi.fn();
+  const view = {
+    state,
+    dom,
+    dispatch,
+    editable: true,
+  } as unknown as EditorInstance["view"];
+  return { view, dispatch, dom };
+}
+
+function tabEvent(shiftKey = false): KeyboardEvent {
+  return new KeyboardEvent("keydown", {
+    key: "Tab",
+    bubbles: true,
+    cancelable: true,
+    shiftKey,
+  });
+}
+
+describe("editorConfig preference pipeline (#35)", () => {
+  it("keeps spellcheck off by default and turns it on from preferences", () => {
+    const offConfig = buildEditorConfig(makeContext().ctx);
+    expect(
+      (offConfig.editorProps as { attributes?: Record<string, string> })
+        .attributes?.spellcheck,
+    ).toBe("false");
+
+    const prefs = makePrefsSource({ spellcheck: true });
+    const onConfig = buildEditorConfig(makeContext({ prefs: prefs.source }).ctx);
+    expect(
+      (onConfig.editorProps as { attributes?: Record<string, string> })
+        .attributes?.spellcheck,
+    ).toBe("true");
+  });
+
+  it("renders the prose root with the initial spellcheck attribute and marks inline code as unchecked", () => {
+    const offEditor = mountConfigEditor(makeContext({ body: "`x`" }).ctx);
+    expect(offEditor.view.dom.getAttribute("spellcheck")).toBe("false");
+    expect(offEditor.view.dom.querySelector("code")?.getAttribute("spellcheck")).toBe(
+      "false",
+    );
+
+    const prefs = makePrefsSource({ spellcheck: true });
+    const onEditor = mountConfigEditor(
+      makeContext({ body: "`x`", prefs: prefs.source }).ctx,
+    );
+    expect(onEditor.view.dom.getAttribute("spellcheck")).toBe("true");
+    expect(onEditor.view.dom.querySelector("code")?.getAttribute("spellcheck")).toBe(
+      "false",
+    );
+  });
+
+  it("feeds code block line-number and wrap preferences into the node view", () => {
+    const prefs = makePrefsSource({
+      codeBlockLineNumbers: true,
+      codeBlockWrap: true,
+    });
+    const editor = mountConfigEditor(
+      makeContext({
+        body: "```javascript\nconst a = 1;\nconst b = 2;\n```",
+        prefs: prefs.source,
+      }).ctx,
+    );
+    const wrapper = editor.view.dom.querySelector<HTMLElement>(
+      ".noteva-codeblock",
+    );
+    expect(wrapper).not.toBeNull();
+    expect(wrapper?.classList.contains("has-line-numbers")).toBe(true);
+    expect(wrapper?.classList.contains("is-wrap")).toBe(true);
+    // The fenced block keeps its trailing newline, so it counts three lines.
+    expect(
+      wrapper?.querySelectorAll(".noteva-codeblock-ln"),
+    ).toHaveLength(3);
+  });
+
+  it("registers the AutoPair, InlineEval and SmoothCaret plugins", () => {
+    const editor = mountConfigEditor(makeContext({ body: "hello" }).ctx);
+    const keys = editor.state.plugins.map((plugin) =>
+      String((plugin as unknown as { key?: string }).key),
+    );
+    expect(keys.some((key) => key.startsWith("notevaAutoPair"))).toBe(true);
+    expect(keys.some((key) => key.startsWith("notevaInlineEval"))).toBe(true);
+    expect(keys.some((key) => key.startsWith("notevaSmoothCaret"))).toBe(true);
+  });
+
+  it("indents code blocks with two spaces by default", () => {
+    const { view, dispatch, dom } = tabView("x", 2);
+    const handler = getHandleKeyDown(makeContext().ctx);
+    const event = tabEvent();
+    expect(handler(view, event)).toBe(true);
+    expect(event.defaultPrevented).toBe(true);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const tr = dispatch.mock.calls[0][0];
+    expect(tr.doc.textContent).toBe("x  ");
+    dom.remove();
+  });
+
+  it("honours 4-space and Tab indentation units and outdents accordingly", () => {
+    const four = makePrefsSource({ codeBlockIndent: "4" });
+    const fourView = tabView("x", 2);
+    const fourHandler = getHandleKeyDown(makeContext({ prefs: four.source }).ctx);
+    expect(fourHandler(fourView.view, tabEvent())).toBe(true);
+    expect(fourView.dispatch.mock.calls[0][0].doc.textContent).toBe("x    ");
+    fourView.dom.remove();
+
+    const tab = makePrefsSource({ codeBlockIndent: "tab" });
+    const tabTabView = tabView("x", 2);
+    const tabHandler = getHandleKeyDown(makeContext({ prefs: tab.source }).ctx);
+    expect(tabHandler(tabTabView.view, tabEvent())).toBe(true);
+    expect(tabTabView.dispatch.mock.calls[0][0].doc.textContent).toBe("x\t");
+    tabTabView.dom.remove();
+
+    const outdentView = tabView("    x", 2);
+    expect(fourHandler(outdentView.view, tabEvent(true))).toBe(true);
+    expect(outdentView.dispatch.mock.calls[0][0].doc.textContent).toBe("x");
+    outdentView.dom.remove();
+
+    const shifted = makePrefsSource({ codeBlockIndent: "tab" });
+    const shiftedView = tabView("\tx", 2);
+    const shiftedHandler = getHandleKeyDown(
+      makeContext({ prefs: shifted.source }).ctx,
+    );
+    expect(shiftedHandler(shiftedView.view, tabEvent(true))).toBe(true);
+    expect(shiftedView.dispatch.mock.calls[0][0].doc.textContent).toBe("x");
+    shiftedView.dom.remove();
+  });
+});

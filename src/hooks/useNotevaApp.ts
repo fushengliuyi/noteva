@@ -127,6 +127,11 @@ import {
 } from "../core/folderOverview";
 import { FolderOverviewPrefsStore } from "../core/folderOverviewPrefsStore";
 import {
+  DEFAULT_EDITOR_PREFS,
+  type EditorPrefs,
+} from "../core/editorPrefs";
+import { EditorPrefsStore } from "../core/editorPrefsStore";
+import {
   completeMarkdownExport,
   markdownExportErrorText,
   markdownExportFileName,
@@ -474,6 +479,9 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   const folderOverviewPrefsRef = useRef<FolderOverviewPrefs>(
     folderOverviewPrefs,
   );
+  const [editorPrefs, setEditorPrefs] =
+    useState<EditorPrefs>(DEFAULT_EDITOR_PREFS);
+  const editorPrefsRef = useRef<EditorPrefs>(editorPrefs);
   const [overviewRevision, setOverviewRevision] = useState(0);
   const bumpOverviewRevision = useCallback(() => {
     setOverviewRevision((n) => n + 1);
@@ -1173,6 +1181,39 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       onChange: applyFolderOverviewPrefs,
     });
   }
+
+  const applyEditorPrefs = useCallback((next: EditorPrefs) => {
+    editorPrefsRef.current = next;
+    setEditorPrefs(next);
+  }, []);
+
+  const editorPrefsStoreRef = useRef<EditorPrefsStore | null>(null);
+  if (!editorPrefsStoreRef.current) {
+    editorPrefsStoreRef.current = new EditorPrefsStore({
+      initialPrefs: editorPrefsRef.current,
+      io: {
+        getPrefs: () => ipc.getEditorPrefs(),
+        setPrefs: (prefs) => ipc.setEditorPrefs(prefs),
+      },
+      onChange: applyEditorPrefs,
+    });
+  }
+  const editorPrefsStore = editorPrefsStoreRef.current;
+
+  const handleUpdateEditorPrefs = useCallback(
+    (patch: Partial<Omit<EditorPrefs, "version">>) => {
+      void editorPrefsStoreRef.current?.update(patch);
+    },
+    [],
+  );
+
+  const handleResetEditorPrefs = useCallback(() => {
+    void editorPrefsStoreRef.current?.resetDefaults();
+  }, []);
+
+  const refreshEditorPrefs = useCallback(async () => {
+    await editorPrefsStoreRef.current?.refresh();
+  }, []);
 
   const handleSetFolderOverviewViewMode = useCallback(
     async (mode: FolderOverviewPrefs["viewMode"]) => {
@@ -3294,6 +3335,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         sortPrefs,
         overviewPrefs,
         trashSettings,
+        loadedEditorPrefs,
       ] = await Promise.all([
         ipc.listRecentFiles().catch(() => [] as RecentFile[]),
         ipc.listCrashDrafts().catch(() => [] as CrashDraftRecord[]),
@@ -3307,6 +3349,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
         ipc
           .getTrashSettings()
           .catch(() => ({ retentionDays: 30 as TrashRetentionDays })),
+        ipc.getEditorPrefs().catch(() => DEFAULT_EDITOR_PREFS),
       ]);
       if (!active) return;
       setRecentFiles(recent);
@@ -3315,6 +3358,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       setTrashRetentionDays(trashSettings.retentionDays);
       sortPrefsStoreRef.current?.initialize(sortPrefs);
       folderOverviewStoreRef.current?.initialize(overviewPrefs);
+      editorPrefsStoreRef.current?.initialize(loadedEditorPrefs);
 
       const restored = savedSession
         ? await restoreSession(savedSession, () => active)
@@ -5147,6 +5191,11 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     handleSetFolderOverviewViewMode,
     handleSetFolderOverviewSort,
     handleToggleFolderOverviewSort,
+    editorPrefs,
+    editorPrefsStore,
+    handleUpdateEditorPrefs,
+    handleResetEditorPrefs,
+    refreshEditorPrefs,
     unusedScan,
     setUnusedScan,
     trashRetentionDays,

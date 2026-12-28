@@ -3,6 +3,11 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { setOutlinePanelVisible } from "../core/outline";
+import {
+  DEFAULT_EDITOR_PREFS,
+  type EditorPrefs,
+  type EditorPrefsSource,
+} from "../core/editorPrefs";
 import { FLUSH_EDITORS_EVENT } from "../hooks/useAutoSave";
 import { MarkdownEditor } from "./MarkdownEditor";
 
@@ -92,6 +97,7 @@ function mountEditor(
   extra: {
     onActiveHeadingChange?: (index: number) => void;
     onSelectionTextChange?: (text: string) => void;
+    editorPrefsStore?: EditorPrefsSource;
   } = {},
 ) {
   const container = document.createElement("div");
@@ -110,6 +116,27 @@ function mountEditor(
   return { root, container };
 }
 
+function makePrefsSource(initial: Partial<EditorPrefs> = {}) {
+  let snapshot: EditorPrefs = { ...DEFAULT_EDITOR_PREFS, ...initial };
+  const listeners = new Set<(prefs: EditorPrefs) => void>();
+  const source: EditorPrefsSource = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+  return {
+    source,
+    emit(patch: Partial<EditorPrefs>) {
+      snapshot = { ...snapshot, ...patch };
+      listeners.forEach((listener) => listener(snapshot));
+    },
+  };
+}
+
 describe("MarkdownEditor deferred emit and strong flush", () => {
   let root: Root | null = null;
   let container: HTMLDivElement | null = null;
@@ -123,6 +150,7 @@ describe("MarkdownEditor deferred emit and strong flush", () => {
     }
     container?.remove();
     container = null;
+    document.body.innerHTML = "";
     setOutlinePanelVisible(false);
   });
 
@@ -250,5 +278,69 @@ describe("MarkdownEditor deferred emit and strong flush", () => {
     root = null;
     expect(onChange).toHaveBeenCalled();
     expect(onChange.mock.calls.at(-1)?.[0]).toContain("z");
+  });
+
+  it("applies editor preference changes to the live view without emitting a document change", async () => {
+    const onChange = vi.fn();
+    const prefs = makePrefsSource();
+    const mounted = mountEditor(onChange, { editorPrefsStore: prefs.source });
+    root = mounted.root;
+    container = mounted.container;
+    await settle();
+    const editor = getEditor();
+    onChange.mockClear();
+
+    expect(editor.view.dom.getAttribute("spellcheck")).toBe("false");
+    expect(
+      document.body.querySelector(".noteva-smooth-caret-layer"),
+    ).not.toBeNull();
+    expect(
+      container.querySelector(".md-editor-scroll")?.classList.contains(
+        "noteva-smooth-caret-on",
+      ),
+    ).toBe(false);
+
+    act(() => {
+      prefs.emit({ spellcheck: true });
+    });
+    expect(editor.view.dom.getAttribute("spellcheck")).toBe("true");
+
+    const view = editor.view as unknown as {
+      hasFocus: () => boolean;
+      coordsAtPos: (pos: number) => {
+        left: number;
+        right: number;
+        top: number;
+        bottom: number;
+      };
+    };
+    vi.spyOn(view, "hasFocus").mockReturnValue(true);
+    vi.spyOn(view, "coordsAtPos").mockReturnValue({
+      left: 24,
+      right: 26,
+      top: 40,
+      bottom: 58,
+    });
+    act(() => {
+      prefs.emit({ smoothCaret: true });
+      editor.commands.setTextSelection(1);
+    });
+    await settle(60);
+    const host = container.querySelector(".md-editor-scroll")!;
+    expect(host.classList.contains("noteva-smooth-caret-on")).toBe(true);
+    const caret = document.body.querySelector<HTMLElement>(
+      ".noteva-smooth-caret-layer .noteva-smooth-caret",
+    );
+    expect(caret).not.toBeNull();
+    expect(caret!.style.transform).toContain("translate3d(24px, 40px, 0)");
+    expect(caret!.style.height).toBe("18px");
+
+    act(() => {
+      prefs.emit({ smoothCaret: false });
+    });
+    await settle(20);
+    expect(host.classList.contains("noteva-smooth-caret-on")).toBe(false);
+    expect(caret!.classList.contains("is-hidden")).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
   });
 });

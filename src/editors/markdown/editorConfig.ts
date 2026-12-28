@@ -1,4 +1,4 @@
-import type { MutableRefObject } from "react";
+import type { MutableRefObject, RefObject } from "react";
 import type { UseEditorOptions } from "@tiptap/react";
 import { NodeSelection, TextSelection } from "@tiptap/pm/state";
 import type { EditorView } from "@tiptap/pm/view";
@@ -51,6 +51,13 @@ import { findWikiLinkAtOffset } from "../../core/wikiLinks";
 import { ipc, resolveLocalImageUrl } from "../../ipc/bridge";
 import { CalloutBlockquote } from "../extensions/Callout";
 import { NotevaCodeBlock } from "../extensions/CodeBlockView";
+import { AutoPair } from "../extensions/AutoPair";
+import { InlineEval } from "../extensions/InlineEval";
+import { SmoothCaret } from "../extensions/SmoothCaret";
+import {
+  DEFAULT_EDITOR_PREFS_SOURCE,
+  type EditorPrefsSource,
+} from "../../core/editorPrefs";
 import { mdLowlight } from "../extensions/lowlight";
 import { NotevaListItem } from "../extensions/NotevaListItem";
 import { ParagraphFocus } from "../extensions/ParagraphFocus";
@@ -179,6 +186,12 @@ export interface EditorConfigContext {
   commentShortcutRef: MutableRefObject<
     ((target: CommentShortcutTarget) => void) | null
   >;
+  /** Quiet writing preferences; omitted in unit contexts -> all defaults. */
+  editorPrefs?: EditorPrefsSource;
+  /** Body-level portal layer hosting the smooth-caret overlay element. */
+  smoothCaretLayerRef?: RefObject<HTMLElement | null>;
+  /** Scroll container that receives the smooth-caret host class. */
+  smoothCaretHostRef?: RefObject<HTMLElement | null>;
 }
 
 function clipboardImageFile(data: DataTransfer | null): File | null {
@@ -231,7 +244,9 @@ export function buildEditorConfig(
     wiki,
     commentsEnabledRef,
     commentShortcutRef,
+    editorPrefs = DEFAULT_EDITOR_PREFS_SOURCE,
   } = ctx;
+  const getPrefs = () => editorPrefs.getSnapshot();
 
   /**
    * Resolve the relative `.md` link or `[[wiki-link]]` under the pointer and
@@ -613,6 +628,9 @@ export function buildEditorConfig(
     extensions: [
       StarterKit.configure({
         heading: { levels: [1, 2, 3, 4, 5, 6] },
+        // Inline code never gets system spellcheck decoration, even when the
+        // prose root opts in.
+        code: { HTMLAttributes: { spellcheck: "false" } },
         // Callout-aware blockquote replaces the default starter-kit blockquote.
         blockquote: false,
         // Syntax-highlighted code blocks replace the plain starter-kit code block.
@@ -628,6 +646,15 @@ export function buildEditorConfig(
         lowlight: mdLowlight,
         defaultLanguage: null,
         HTMLAttributes: { class: "noteva-code-block" },
+        editorPrefs,
+      }),
+      AutoPair.configure({ getPrefs, isComposingRef }),
+      InlineEval.configure({ getPrefs, isComposingRef }),
+      SmoothCaret.configure({
+        getPrefs,
+        getLayer: () => ctx.smoothCaretLayerRef?.current ?? null,
+        getHost: () => ctx.smoothCaretHostRef?.current ?? null,
+        subscribePrefs: (listener) => editorPrefs.subscribe(listener),
       }),
       CalloutBlockquote,
       FindHighlightExtension,
@@ -691,7 +718,7 @@ export function buildEditorConfig(
     editorProps: {
       attributes: {
         class: "noteva-prose",
-        spellcheck: "false",
+        spellcheck: getPrefs().spellcheck ? "true" : "false",
       },
       handleDOMEvents: {
         // Double-clicking an image opens the lightbox.
@@ -926,7 +953,9 @@ export function buildEditorConfig(
           !event.metaKey &&
           !event.altKey
         ) {
-          if (handleCodeBlockTab(view, event.shiftKey)) {
+          if (
+            handleCodeBlockTab(view, event.shiftKey, getPrefs().codeBlockIndent)
+          ) {
             event.preventDefault();
             return true;
           }

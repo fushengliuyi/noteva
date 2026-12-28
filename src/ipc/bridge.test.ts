@@ -2126,3 +2126,128 @@ describe("browser preview folder overview mocks (#60)", () => {
     localStorage.removeItem(key);
   });
 });
+
+describe("browser preview editor preferences", () => {
+  const key = "noteva.preview.editorPrefs";
+  const defaults = {
+    version: 1,
+    spellcheck: false,
+    codeBlockLineNumbers: false,
+    codeBlockWrap: false,
+    codeBlockIndent: "2",
+    autoPair: false,
+    smoothCaret: false,
+    inlineEval: false,
+  };
+
+  it("returns defaults when nothing is stored", async () => {
+    localStorage.removeItem(key);
+    expect(await ipc.getEditorPrefs()).toEqual(defaults);
+  });
+
+  it("falls back to defaults on malformed JSON and unreadable storage", async () => {
+    localStorage.setItem(key, "{not-json");
+    expect(await ipc.getEditorPrefs()).toEqual(defaults);
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage disabled");
+    });
+    expect(await ipc.getEditorPrefs()).toEqual(defaults);
+    vi.restoreAllMocks();
+    localStorage.removeItem(key);
+  });
+
+  it("round-trips normalized preferences through localStorage", async () => {
+    localStorage.removeItem(key);
+    const saved = await ipc.setEditorPrefs({
+      ...defaults,
+      spellcheck: true,
+      codeBlockIndent: "tab",
+      smoothCaret: true,
+    } as Parameters<typeof ipc.setEditorPrefs>[0]);
+    const stored = JSON.parse(localStorage.getItem(key) ?? "null") as unknown;
+    expect(stored).toEqual({
+      ...defaults,
+      spellcheck: true,
+      codeBlockIndent: "tab",
+      smoothCaret: true,
+    });
+    expect(saved).toEqual(stored);
+    expect(await ipc.getEditorPrefs()).toEqual(stored);
+    localStorage.removeItem(key);
+  });
+
+  it("corrects bad fields on write and returns the normalized value", async () => {
+    localStorage.removeItem(key);
+    const saved = await ipc.setEditorPrefs({
+      version: 1,
+      spellcheck: "yes",
+      codeBlockLineNumbers: true,
+      codeBlockWrap: 1,
+      codeBlockIndent: " 4 ",
+      autoPair: false,
+      smoothCaret: "no",
+      inlineEval: true,
+      extra: "dropped",
+    } as unknown as Parameters<typeof ipc.setEditorPrefs>[0]);
+    expect(saved).toEqual({
+      ...defaults,
+      codeBlockLineNumbers: true,
+      inlineEval: true,
+    });
+    expect(JSON.parse(localStorage.getItem(key) ?? "null")).toEqual(saved);
+    localStorage.removeItem(key);
+  });
+
+  it("stays silent and returns the normalized value when storage writes throw", async () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota exceeded");
+    });
+    const saved = await ipc.setEditorPrefs({
+      ...defaults,
+      autoPair: true,
+    } as Parameters<typeof ipc.setEditorPrefs>[0]);
+    expect(saved).toEqual({ ...defaults, autoPair: true });
+    vi.restoreAllMocks();
+  });
+});
+
+describe("desktop editor preferences IPC client", () => {
+  it("invokes get_editor_prefs and set_editor_prefs with camelCase prefs", async () => {
+    tauriMocks.invoke.mockReset();
+    tauriMocks.invoke.mockResolvedValue({
+      version: 1,
+      spellcheck: true,
+      codeBlockLineNumbers: false,
+      codeBlockWrap: false,
+      codeBlockIndent: "2",
+      autoPair: false,
+      smoothCaret: false,
+      inlineEval: false,
+    });
+    window.__TAURI_INTERNALS__ = {};
+    vi.resetModules();
+    try {
+      const mod = await import("./bridge");
+      const desktop = mod.ipc;
+      await desktop.getEditorPrefs();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("get_editor_prefs");
+      const prefs = {
+        version: 1 as const,
+        spellcheck: true,
+        codeBlockLineNumbers: false,
+        codeBlockWrap: false,
+        codeBlockIndent: "4" as const,
+        autoPair: false,
+        smoothCaret: false,
+        inlineEval: false,
+      };
+      await desktop.setEditorPrefs(prefs);
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("set_editor_prefs", {
+        prefs,
+      });
+    } finally {
+      delete window.__TAURI_INTERNALS__;
+      vi.resetModules();
+    }
+  });
+});

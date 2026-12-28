@@ -524,6 +524,40 @@ describe("raw HTML block full-pipeline boundaries", () => {
     }
   });
 
+  it("round-trips code block details, inline code, math and eval-style text byte-for-byte", () => {
+    const samples = [
+      "```js\nconst a = 1;\n\nconsole.log(a);\n```\n",
+      "```text\nplain text\n```\n",
+      "```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n",
+      "```sql\nSELECT 1;\n```\n",
+      "```mermaid\ngraph TD\n  A --> B\n```\n",
+      "```\n\n```\n",
+      "行内 `a + b` 与 $x^2$ 公式。\n",
+      "$$\na^2 + b^2 = c^2\n$$\n",
+      "2+3 = 5\n\n3.14*2.5+144^0.5 = 19.85\n",
+      "带行号的代码块：\n\n```python\nprint(1)\nprint(2)\n```\n",
+    ];
+    for (const markdown of samples) {
+      const once = roundTrip(markdown);
+      expect(once).toBe(markdown);
+      expect(roundTrip(once)).toBe(once);
+    }
+  });
+
+  it("keeps default editor preferences out of the markdown codec result", () => {
+    const markdown = "```js\nconst a = 1;\n```\n";
+    const json = htmlToJson(markdownToHtml(markdown)) as {
+      content?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+    };
+    const block = json.content?.[0];
+    expect(block?.type).toBe("codeBlock");
+    expect(block?.attrs?.language).toBe("js");
+    // Line-number/wrap/indent preferences are view-only and never serialize.
+    const serialized = tiptapJsonToMarkdown(json);
+    expect(serialized).toBe(markdown);
+    expect(serialized).not.toContain("lineno");
+  });
+
   it("keeps raw HTML blocks nested in blockquote and list items after the full round trip", () => {
     const quoted = roundTrip(fullDocs[3]);
     const quotedJson = htmlToJson(markdownToHtml(quoted)) as {

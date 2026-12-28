@@ -2,7 +2,8 @@ import { useEditor } from "@tiptap/react";
 import { TextSelection } from "@tiptap/pm/state";
 import { EditorView } from "@tiptap/pm/view";
 import type { Node as PMNode } from "@tiptap/pm/model";
-import { outdentWidth } from "../../core/codeIndent";
+import { indentText, outdentWidth } from "../../core/codeIndent";
+import type { CodeBlockIndent } from "../../core/editorPrefs";
 import { planSiblingMove } from "../../core/blockMove";
 import type { WorkspaceNote } from "../../types/workspace";
 import { ipc } from "../../ipc/bridge";
@@ -111,12 +112,16 @@ export function insertParagraphAfterBlock(
 
 /**
  * Tab / Shift+Tab inside a code block. Wide selections indent or outdent every
- * touched line by two spaces in a single undoable transaction; a bare caret
- * inserts two spaces (Tab) or removes up to two leading spaces of its line
- * (Shift+Tab). Returns false outside code blocks so Tab keeps its normal
- * focus-movement behavior.
+ * touched line by the chosen unit (default two spaces) in a single undoable
+ * transaction; a bare caret inserts the unit (Tab) or removes one leading
+ * outdent step of its line (Shift+Tab). Returns false outside code blocks so
+ * Tab keeps its normal focus-movement behavior.
  */
-export function handleCodeBlockTab(view: EditorView, outdent: boolean): boolean {
+export function handleCodeBlockTab(
+  view: EditorView,
+  outdent: boolean,
+  unit: CodeBlockIndent = "2",
+): boolean {
   if (!view.editable) return false;
   const { state } = view;
   const selection = state.selection;
@@ -139,17 +144,20 @@ export function handleCodeBlockTab(view: EditorView, outdent: boolean): boolean 
   const startOffset = selection.from - blockStart;
   const endOffset = selection.to - blockStart;
   const tr = state.tr;
+  const insert = indentText(unit);
 
   if (selection.empty) {
     if (!outdent) {
-      tr.insertText("  ", selection.from);
-      tr.setSelection(TextSelection.create(tr.doc, selection.from + 2));
+      tr.insertText(insert, selection.from);
+      tr.setSelection(
+        TextSelection.create(tr.doc, selection.from + insert.length),
+      );
     } else {
       const lineStart =
         startOffset === 0
           ? 0
           : text.lastIndexOf("\n", startOffset - 1) + 1;
-      const remove = outdentWidth(text, lineStart);
+      const remove = outdentWidth(text, lineStart, unit);
       if (remove > 0) {
         tr.delete(blockStart + lineStart, blockStart + lineStart + remove);
       }
@@ -177,12 +185,12 @@ export function handleCodeBlockTab(view: EditorView, outdent: boolean): boolean 
     for (let i = targets.length - 1; i >= 0; i--) {
       const lineStart = targets[i];
       if (outdent) {
-        const remove = outdentWidth(text, lineStart);
+        const remove = outdentWidth(text, lineStart, unit);
         if (remove > 0) {
           tr.delete(blockStart + lineStart, blockStart + lineStart + remove);
         }
       } else {
-        tr.insertText("  ", blockStart + lineStart);
+        tr.insertText(insert, blockStart + lineStart);
       }
     }
     const anchor = tr.mapping.map(selection.anchor, -1);

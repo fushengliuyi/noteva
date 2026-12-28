@@ -22,6 +22,7 @@ import type {
   UnusedAsset,
 } from "../types/workspace";
 import type { MarkdownExportAttachment } from "../core/markdownExport";
+import type { EditorPrefs } from "../core/editorPrefs";
 import type {
   FolderSortOverride,
   SidebarSortMode,
@@ -547,6 +548,9 @@ export interface NotevaIpcClient
   /** Folder overview preferences stored only in AppData/app_settings. */
   getFolderOverviewPrefs(): Promise<FolderOverviewPrefs>;
   setFolderOverviewPrefs(prefs: FolderOverviewPrefs): Promise<void>;
+  /** Quiet writing preferences stored only in AppData/app_settings. */
+  getEditorPrefs(): Promise<EditorPrefs>;
+  setEditorPrefs(prefs: EditorPrefs): Promise<EditorPrefs>;
   /** Unreferenced images under `assets/` or Obsidian attachment folders in the opened root. */
   findUnusedAssets(rootPath: string): Promise<UnusedAsset[]>;
   /** Send confirmed unused assets to the OS recycle bin (never permanent). */

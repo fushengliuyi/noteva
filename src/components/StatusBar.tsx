@@ -36,6 +36,7 @@ import {
   Printer,
   RefreshCw,
   Save,
+  SlidersHorizontal,
   StickyNote,
   Sun,
   Trash2,
@@ -111,6 +112,8 @@ interface StatusBarProps {
   onOpenShortcuts: () => void;
   onOpenQuickNote?: () => void;
   quickNoteSummary?: string;
+  /** Open the Quiet writing preferences dialog (optional entry). */
+  onOpenEditorPrefs?: () => void;
   openPresentation?: OpenPresentation;
   onSetOpenPresentation?: (value: OpenPresentation) => void;
   traySettings?: TraySettingsView;
@@ -232,6 +235,7 @@ export function StatusBar({
   onOpenShortcuts,
   onOpenQuickNote,
   quickNoteSummary = "未启用",
+  onOpenEditorPrefs,
   openPresentation = "otherScreen",
   onSetOpenPresentation,
   traySettings,
@@ -714,6 +718,15 @@ export function StatusBar({
                 <span>速记设置…</span>
                 <span className="status-menu-value">{quickNoteSummary}</span>
               </button>
+              {onOpenEditorPrefs && (
+                <button
+                  type="button"
+                  onClick={runAndClose(() => onOpenEditorPrefs?.())}
+                >
+                  <SlidersHorizontal size={13} />
+                  <span>编辑偏好…</span>
+                </button>
+              )}
               <div className="status-menu-divider" />
               <div className="status-menu-section">打开文件时窗口显示在</div>
               <button

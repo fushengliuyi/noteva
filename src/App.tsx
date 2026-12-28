@@ -24,6 +24,7 @@ import { LogoMark } from "./components/LogoMark";
 import { OutlinePanel } from "./components/OutlinePanel";
 import { PanelResizer } from "./components/PanelResizer";
 import { QuickNoteSettingsModal } from "./components/QuickNoteSettingsModal";
+import { EditorPrefsModal } from "./components/EditorPrefsModal";
 import { SearchModal } from "./components/SearchModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import {
@@ -129,6 +130,9 @@ export function App() {
     () => setQuickNoteSettingsOpen(false),
     [],
   );
+  const [editorPrefsOpen, setEditorPrefsOpen] = useState(false);
+  const openEditorPrefs = useCallback(() => setEditorPrefsOpen(true), []);
+  const closeEditorPrefs = useCallback(() => setEditorPrefsOpen(false), []);
   const statusOverflowButtonRef = useRef<HTMLButtonElement | null>(null);
   const handleTrashChanged = useCallback(
     () => setTrashVersion((value) => value + 1),
@@ -203,6 +207,7 @@ export function App() {
     overviewRevision,
     handleSetFolderOverviewViewMode,
     handleToggleFolderOverviewSort,
+    editorPrefsStore,
     openFolderOverview,
     handleNavigateOverview,
     sidebarSortPrefs,
@@ -780,6 +785,7 @@ export function App() {
                     <EditorHost
                       session={session}
                       keybindingsRef={keybindings.keybindingsRef}
+                      editorPrefsStore={editorPrefsStore}
                       paneId={paneId}
                       isActivePane={isActivePane && visible}
                       visible={visible}
@@ -1141,6 +1147,29 @@ export function App() {
         appearance.resolved === "dark" ? "深色" : "浅色"
       }`,
       run: openAppearance,
+    },
+    {
+      id: "palette.editor-prefs",
+      title: "编辑偏好…",
+      keywords: [
+        "编辑偏好",
+        "写作设置",
+        "拼写检查",
+        "自动配对",
+        "平滑光标",
+        "行内算式",
+        "代码块",
+        "行号",
+        "缩进",
+        "前缀",
+        "editor preferences",
+        "writing",
+        "spellcheck",
+        "autopair",
+        "pianhao",
+        "bianji",
+      ],
+      run: openEditorPrefs,
     },
     {
       id: "palette.theme",
@@ -1841,6 +1870,7 @@ export function App() {
           onOpenShortcuts={() => setShortcutsOpen(true)}
           onOpenQuickNote={openQuickNoteSettings}
           quickNoteSummary={quickNoteSummary}
+          onOpenEditorPrefs={openEditorPrefs}
           openPresentation={openPresentation.openPresentation}
           onSetOpenPresentation={openPresentation.setOpenPresentation}
           traySettings={traySettings.traySettings}
@@ -2009,6 +2039,14 @@ export function App() {
           openFolderName={activeRootAuthorized?.name ?? null}
           returnFocusRef={statusOverflowButtonRef}
           onClose={closeQuickNoteSettings}
+        />
+      )}
+
+      {editorPrefsOpen && editorPrefsStore && (
+        <EditorPrefsModal
+          store={editorPrefsStore}
+          returnFocusRef={statusOverflowButtonRef}
+          onClose={closeEditorPrefs}
         />
       )}
 

@@ -45,6 +45,7 @@ interface StatusBarOverrides {
   openPresentation?: OpenPresentation;
   traySettings?: TraySettingsView;
   isDesktopRuntime?: boolean;
+  onOpenEditorPrefs?: () => void;
 }
 
 function renderStatusBar(
@@ -62,6 +63,7 @@ function renderStatusBar(
   const onOpenAppearance = vi.fn();
   const onSetColorScheme = vi.fn();
   const onOpenQuickNote = vi.fn();
+  const onOpenEditorPrefs = overrides.onOpenEditorPrefs ?? vi.fn();
   const onSetOpenPresentation = vi.fn();
   const onSetTraySettings = vi.fn();
   act(() => {
@@ -108,6 +110,7 @@ function renderStatusBar(
         onResetEditorZoom: noop,
         onOpenShortcuts: noop,
         onOpenQuickNote,
+        onOpenEditorPrefs: overrides.onOpenEditorPrefs,
         quickNoteSummary: overrides.quickNoteSummary,
         openPresentation: overrides.openPresentation,
         onSetOpenPresentation,
@@ -144,6 +147,7 @@ function renderStatusBar(
     onOpenAppearance,
     onSetColorScheme,
     onOpenQuickNote,
+    onOpenEditorPrefs,
     onSetOpenPresentation,
     onSetTraySettings,
   };
@@ -556,6 +560,41 @@ describe("StatusBar quick note entry", () => {
       container = null;
       document.body.innerHTML = "";
     }
+  });
+});
+
+describe("StatusBar editor prefs entry", () => {
+  it("lists 编辑偏好… right after 速记设置… when the callback is provided", () => {
+    renderStatusBar(undefined, { onOpenEditorPrefs: vi.fn() });
+    const menu = openOverflowMenu();
+    const buttons = Array.from(menu!.querySelectorAll("button"));
+    const labels = buttons.map((button) => button.textContent?.trim() ?? "");
+    const quickNoteIndex = labels.findIndex((label) =>
+      label.startsWith("速记设置…"),
+    );
+    const editorPrefsIndex = labels.findIndex((label) =>
+      label.startsWith("编辑偏好…"),
+    );
+    expect(quickNoteIndex).toBeGreaterThanOrEqual(0);
+    expect(editorPrefsIndex).toBe(quickNoteIndex + 1);
+    expect(labels[editorPrefsIndex]).toBe("编辑偏好…");
+    expect(labels[editorPrefsIndex + 1]).toMatch(/^另一块屏幕/);
+  });
+
+  it("omits the entry when the callback is not provided", () => {
+    renderStatusBar();
+    const menu = openOverflowMenu();
+    expect(menu!.textContent).not.toContain("编辑偏好…");
+  });
+
+  it("invokes onOpenEditorPrefs and closes the menu", () => {
+    const onOpenEditorPrefs = vi.fn();
+    const { onOpenQuickNote } = renderStatusBar(undefined, { onOpenEditorPrefs });
+    const menu = openOverflowMenu();
+    clickText(menu!, "编辑偏好…");
+    expect(onOpenEditorPrefs).toHaveBeenCalledTimes(1);
+    expect(onOpenQuickNote).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
   });
 });
 

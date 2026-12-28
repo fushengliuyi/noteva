@@ -6,6 +6,7 @@ import {
   type MutableRefObject,
 } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
+import { createPortal } from "react-dom";
 import { TextSelection, type Transaction } from "@tiptap/pm/state";
 import { DecorationSet } from "@tiptap/pm/view";
 import { Paintbrush } from "lucide-react";
@@ -47,6 +48,11 @@ import { FLUSH_EDITORS_EVENT } from "../hooks/useAutoSave";
 import { starterFrontmatter } from "../core/frontmatterProps";
 import { tagAtTextOffset } from "../core/tags";
 import { pushToast } from "../core/toastStore";
+import {
+  DEFAULT_EDITOR_PREFS_SOURCE,
+  type EditorPrefs,
+  type EditorPrefsSource,
+} from "../core/editorPrefs";
 import type { WorkspaceNote } from "../types/workspace";
 import { alignTableColumnTransaction } from "./tableAlign";
 import {
@@ -270,6 +276,8 @@ interface MarkdownEditorProps {
   onResolutionsReported?: (resolutions: Map<string, AnchorResolution>) => void;
   /** Shared resolved keymap for the markdown action registry. */
   keybindingsRef?: MutableRefObject<ResolvedKeymap>;
+  /** Quiet writing preferences source shared by every WYSIWYG editor. */
+  editorPrefsStore?: EditorPrefsSource;
   onChange: (markdown: string) => void;
 }
 
@@ -323,8 +331,10 @@ export function MarkdownEditor({
   onOpenComment,
   onResolutionsReported,
   keybindingsRef,
+  editorPrefsStore,
   onChange,
 }: MarkdownEditorProps) {
+  const editorPrefs = editorPrefsStore ?? DEFAULT_EDITOR_PREFS_SOURCE;
   const initialSplit = useMemo(
     () => extractFrontmatter(initialContent),
     // Only recompute split when switching documents
@@ -403,6 +413,7 @@ export function MarkdownEditor({
   /** Highest drag-drop image seq already inserted; the prop is replayable. */
   const pendingImageSeqRef = useRef(0);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
+  const smoothCaretLayerRef = useRef<HTMLDivElement | null>(null);
   const initialScrollTopRef = useRef<number>(initialScrollTop);
   const onScrollTopChangeRef = useRef(onScrollTopChange);
   onScrollTopChangeRef.current = onScrollTopChange;
@@ -741,8 +752,27 @@ export function MarkdownEditor({
         closeWiki: wiki.closeWiki,
         syncWikiTrigger: wiki.syncWikiTrigger,
       },
+      editorPrefs,
+      smoothCaretLayerRef,
+      smoothCaretHostRef: scrollWrapRef,
     }),
   );
+
+  // Spellcheck lives on the ProseMirror root attribute; toggling it never
+  // creates a transaction, so focus, undo history and dirty state stay intact.
+  useEffect(() => {
+    const instance = editor;
+    if (!instance || instance.isDestroyed) return;
+    const apply = (prefs: EditorPrefs) => {
+      if (instance.isDestroyed) return;
+      instance.view.dom.setAttribute(
+        "spellcheck",
+        prefs.spellcheck ? "true" : "false",
+      );
+    };
+    apply(editorPrefs.getSnapshot());
+    return editorPrefs.subscribe(apply);
+  }, [editor, editorPrefs]);
 
   editorRef.current = editor;
 
@@ -2212,6 +2242,16 @@ export function MarkdownEditor({
             }}
             onClose={dismissCommentHoverNow}
           />
+        )}
+
+      {typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={smoothCaretLayerRef}
+            className="noteva-smooth-caret-layer"
+            aria-hidden="true"
+          />,
+          document.body,
         )}
     </div>
   );

@@ -40,3 +40,16 @@ export const CODE_LANGUAGES: Array<{ value: string; label: string }> = [
   { value: "markdown", label: "Markdown" },
   { value: "mermaid", label: "Mermaid" },
 ];
+
+const PLAIN_ALIASES = new Set(["", "text", "plaintext", "txt", "plain"]);
+
+/**
+ * Human-facing language label for the code-block picker. Only the option text
+ * changes; the node's `language` attribute and serialized fence stay as typed.
+ */
+export function languageDisplayLabel(language: string): string {
+  const lower = language.toLowerCase();
+  if (PLAIN_ALIASES.has(lower)) return "纯文本";
+  const known = CODE_LANGUAGES.find((item) => item.value === language);
+  return known ? known.label : language;
+}

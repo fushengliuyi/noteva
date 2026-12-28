@@ -13,6 +13,7 @@ import type {
 import type { CommentRecord } from "../ipc/commands";
 import type { ResolvedKeymap } from "../core/keybindings";
 import type { EditorCommentCreatePayload } from "./MarkdownEditor";
+import type { EditorPrefsSource } from "../core/editorPrefs";
 import { HtmlPreview } from "./HtmlPreview";
 
 // The two editors are the heaviest part of the bundle (TipTap/ProseMirror and
@@ -127,6 +128,7 @@ interface EditorHostProps {
   onResolutionsReported?: (resolutions: Map<string, AnchorResolution>) => void;
   /** Shared resolved keymap for markdown actions. */
   keybindingsRef?: MutableRefObject<ResolvedKeymap>;
+  editorPrefsStore?: EditorPrefsSource;
 }
 
 /**
@@ -197,6 +199,7 @@ export function EditorHost({
   onOpenComment,
   onResolutionsReported,
   keybindingsRef,
+  editorPrefsStore,
 }: EditorHostProps) {
   const docKey = editorDocKey(session, markdownSourceMode, paneId);
   const readOnly = session.isLargeFile;
@@ -311,6 +314,7 @@ export function EditorHost({
                 onOpenComment={onOpenComment}
                 onResolutionsReported={onResolutionsReported}
                 keybindingsRef={keybindingsRef}
+                editorPrefsStore={editorPrefsStore}
                 onChange={onContentChange}
               />
             ) : (

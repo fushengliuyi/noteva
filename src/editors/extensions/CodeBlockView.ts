@@ -1,10 +1,18 @@
 import type { NodeViewRendererProps } from "@tiptap/core";
-import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
+import CodeBlockLowlight, {
+  type CodeBlockLowlightOptions,
+} from "@tiptap/extension-code-block-lowlight";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import type { NodeView, ViewMutationRecord } from "@tiptap/pm/view";
 import { resolveMermaidTheme, type MermaidTheme } from "../../core/theme";
 import { isKeyRecording } from "../../core/keyRecording";
-import { CODE_LANGUAGES } from "./lowlight";
+import { codeBlockLineNumbers } from "../../core/codeBlockDisplay";
+import {
+  DEFAULT_EDITOR_PREFS_SOURCE,
+  type EditorPrefs,
+  type EditorPrefsSource,
+} from "../../core/editorPrefs";
+import { CODE_LANGUAGES, languageDisplayLabel } from "./lowlight";
 
 const COPY_LABEL = "复制";
 const COPIED_LABEL = "已复制";
@@ -19,6 +27,23 @@ interface CodeBlockParts {
   preview: HTMLDivElement;
   mermaidToggle: HTMLButtonElement;
   mermaidZoom: HTMLButtonElement;
+  body: HTMLDivElement;
+  gutter: HTMLDivElement;
+}
+
+function nextFrame(callback: () => void): number {
+  if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+    return window.requestAnimationFrame(callback);
+  }
+  return window.setTimeout(callback, 16);
+}
+
+function cancelFrame(id: number): void {
+  if (typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+    window.cancelAnimationFrame(id);
+    return;
+  }
+  window.clearTimeout(id);
 }
 
 type MermaidModule = (typeof import("mermaid"))["default"];
@@ -105,7 +130,7 @@ function ensureLanguageOption(select: HTMLSelectElement, language: string) {
   // by showing the raw language instead of pretending it is plain text.
   const option = document.createElement("option");
   option.value = language;
-  option.textContent = language;
+  option.textContent = languageDisplayLabel(language);
   select.appendChild(option);
 }
 
@@ -127,9 +152,11 @@ function syncEditable(parts: CodeBlockParts, editable: boolean) {
 function buildCodeBlockDom(
   language: string,
   editable: boolean,
+  prefs: EditorPrefs,
 ): CodeBlockParts {
   const wrapper = document.createElement("div");
   wrapper.className = "noteva-codeblock";
+  wrapper.setAttribute("spellcheck", "false");
 
   const header = document.createElement("div");
   header.className = "noteva-codeblock-header";
@@ -174,15 +201,28 @@ function buildCodeBlockDom(
   header.append(select, spacer, mermaidToggle, mermaidZoom, copy);
 
   const pre = document.createElement("pre");
+  pre.setAttribute("spellcheck", "false");
   const code = document.createElement("code");
+  code.setAttribute("spellcheck", "false");
   pre.appendChild(code);
+
+  const body = document.createElement("div");
+  body.className = "noteva-codeblock-body";
+  const gutter = document.createElement("div");
+  gutter.className = "noteva-codeblock-gutter";
+  gutter.setAttribute("contenteditable", "false");
+  gutter.setAttribute("aria-hidden", "true");
+  gutter.setAttribute("spellcheck", "false");
+  body.append(gutter, pre);
 
   const preview = document.createElement("div");
   preview.className = "noteva-mermaid-preview";
   preview.setAttribute("contenteditable", "false");
   preview.hidden = true;
 
-  wrapper.append(header, pre, preview);
+  wrapper.append(header, body, preview);
+  wrapper.classList.toggle("has-line-numbers", prefs.codeBlockLineNumbers);
+  wrapper.classList.toggle("is-wrap", prefs.codeBlockWrap);
 
   const parts: CodeBlockParts = {
     wrapper,
@@ -194,21 +234,26 @@ function buildCodeBlockDom(
     preview,
     mermaidToggle,
     mermaidZoom,
+    body,
+    gutter,
   };
   syncLanguage(parts, language);
   syncEditable(parts, editable);
   return parts;
 }
 
-function createCodeBlockNodeView({
-  node,
-  editor,
-  getPos,
-}: NodeViewRendererProps): NodeView {
+function createCodeBlockNodeView(
+  { node, editor, getPos }: NodeViewRendererProps,
+  editorPrefs: EditorPrefsSource = DEFAULT_EDITOR_PREFS_SOURCE,
+): NodeView {
   let current: PMNode = node;
   let lastLanguage = String(node.attrs.language ?? "");
   let copyTimer: number | null = null;
   let destroyed = false;
+  let prefs: EditorPrefs = editorPrefs.getSnapshot();
+  let gutterFrame: number | null = null;
+  let lastGutterLineCount = 0;
+  let resizeObserver: ResizeObserver | null = null;
   let mermaidMode: "preview" | "code" =
     lastLanguage === "mermaid" ? "preview" : "code";
   let mermaidToken = 0;
@@ -216,7 +261,7 @@ function createCodeBlockNodeView({
   let lastRenderedTheme: MermaidTheme | null = null;
   let zoomOverlay: HTMLDivElement | null = null;
   let zoomKeyHandler: ((event: KeyboardEvent) => void) | null = null;
-  const parts = buildCodeBlockDom(lastLanguage, editor.isEditable);
+  const parts = buildCodeBlockDom(lastLanguage, editor.isEditable, prefs);
 
   const setLanguage = (next: string) => {
     const pos = getPos();
@@ -293,6 +338,142 @@ function createCodeBlockNodeView({
     window.addEventListener("keydown", zoomKeyHandler, true);
     document.body.appendChild(overlay);
     zoomOverlay = overlay;
+  };
+
+  const measureLineHeight = (): number => {
+    try {
+      const computed = window.getComputedStyle(parts.pre);
+      const lineHeight = parseFloat(computed.lineHeight);
+      if (Number.isFinite(lineHeight) && lineHeight > 0) return lineHeight;
+      const fontSize = parseFloat(computed.fontSize);
+      if (Number.isFinite(fontSize) && fontSize > 0) return fontSize * 1.65;
+    } catch {
+      // Fall through to a conservative default.
+    }
+    return 20;
+  };
+
+  const measureGutter = (text: string) => {
+    if (!prefs.codeBlockWrap || !prefs.codeBlockLineNumbers) return;
+    const spans = Array.from(
+      parts.gutter.querySelectorAll<HTMLElement>(".noteva-codeblock-ln"),
+    );
+    if (spans.length === 0) return;
+    if (parts.pre.hidden) return;
+    // Hidden tabs/zero-layout blocks keep the equal-height default.
+    if (parts.pre.getClientRects().length === 0) return;
+    const textNodes: Array<{ node: Text; start: number }> = [];
+    let cursor = 0;
+    const walker = document.createTreeWalker(parts.code, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node) {
+      const textNode = node as Text;
+      textNodes.push({ node: textNode, start: cursor });
+      cursor += textNode.data.length;
+      node = walker.nextNode();
+    }
+    const fallbackHeight = measureLineHeight();
+    let lineStart = 0;
+    let firstIdx = 0;
+    let lastIdx = 0;
+    for (let line = 0; line < spans.length; line += 1) {
+      const newlineAt = text.indexOf("\n", lineStart);
+      const lineEnd = newlineAt < 0 ? text.length : newlineAt;
+      while (
+        firstIdx < textNodes.length &&
+        textNodes[firstIdx].start + textNodes[firstIdx].node.data.length <=
+          lineStart
+      ) {
+        firstIdx += 1;
+      }
+      let height = 0;
+      if (lineEnd > lineStart && firstIdx < textNodes.length) {
+        if (lastIdx < firstIdx) lastIdx = firstIdx;
+        while (
+          lastIdx + 1 < textNodes.length &&
+          textNodes[lastIdx + 1].start < lineEnd
+        ) {
+          lastIdx += 1;
+        }
+        const first = textNodes[firstIdx];
+        const last = textNodes[lastIdx];
+        if (first.start < lineEnd && last.start + last.node.data.length > lineStart) {
+          try {
+            const range = document.createRange();
+            range.setStart(
+              first.node,
+              Math.max(0, lineStart - first.start),
+            );
+            range.setEnd(
+              last.node,
+              Math.max(0, Math.min(last.node.data.length, lineEnd - last.start)),
+            );
+            const rects = Array.from(range.getClientRects()).filter(
+              (rect) => rect.height > 0,
+            );
+            if (rects.length > 0) {
+              let top = Infinity;
+              let bottom = -Infinity;
+              for (const rect of rects) {
+                if (rect.top < top) top = rect.top;
+                if (rect.bottom > bottom) bottom = rect.bottom;
+              }
+              height = bottom - top;
+            }
+          } catch {
+            height = 0;
+          }
+        }
+      }
+      spans[line].style.height = `${Math.max(
+        fallbackHeight,
+        Math.ceil(height || fallbackHeight),
+      )}px`;
+      if (newlineAt < 0) break;
+      lineStart = newlineAt + 1;
+    }
+  };
+
+  const syncGutter = () => {
+    if (destroyed) return;
+    if (!prefs.codeBlockLineNumbers) {
+      if (parts.gutter.childElementCount > 0) {
+        parts.gutter.textContent = "";
+        lastGutterLineCount = 0;
+      }
+      return;
+    }
+    const text = current.textContent;
+    const numbers = codeBlockLineNumbers(text);
+    if (numbers.length !== lastGutterLineCount) {
+      const fragment = document.createDocumentFragment();
+      for (const label of numbers) {
+        const span = document.createElement("span");
+        span.className = "noteva-codeblock-ln";
+        span.setAttribute("data-lineno", label);
+        fragment.appendChild(span);
+      }
+      parts.gutter.textContent = "";
+      parts.gutter.appendChild(fragment);
+      lastGutterLineCount = numbers.length;
+    }
+    measureGutter(text);
+  };
+
+  const scheduleGutter = () => {
+    if (destroyed) return;
+    if (gutterFrame !== null) return;
+    gutterFrame = nextFrame(() => {
+      gutterFrame = null;
+      syncGutter();
+    });
+  };
+
+  const applyPrefs = (next: EditorPrefs) => {
+    prefs = next;
+    parts.wrapper.classList.toggle("has-line-numbers", next.codeBlockLineNumbers);
+    parts.wrapper.classList.toggle("is-wrap", next.codeBlockWrap);
+    syncGutter();
   };
 
   const paintMermaidControls = () => {
@@ -458,6 +639,19 @@ function createCodeBlockNodeView({
   if (lastLanguage === "mermaid") {
     void renderMermaid();
   }
+  syncGutter();
+  const unsubscribePrefs = editorPrefs.subscribe((next) => {
+    if (destroyed) return;
+    applyPrefs(next);
+  });
+  if (typeof ResizeObserver !== "undefined") {
+    try {
+      resizeObserver = new ResizeObserver(() => scheduleGutter());
+      resizeObserver.observe(parts.pre);
+    } catch {
+      resizeObserver = null;
+    }
+  }
 
   return {
     dom: parts.wrapper,
@@ -476,6 +670,9 @@ function createCodeBlockNodeView({
       }
       syncEditable(parts, editor.isEditable);
       paintMermaidControls();
+      if (updated.textContent !== prevText) {
+        scheduleGutter();
+      }
       if (lastLanguage === "mermaid") {
         if (next !== prevLanguage || updated.textContent !== prevText) {
           void renderMermaid();
@@ -486,6 +683,13 @@ function createCodeBlockNodeView({
     ignoreMutation(mutation: ViewMutationRecord): boolean {
       // Header chrome (language select / copy button) is not editable content.
       if (parts.header.contains(mutation.target)) return true;
+      // Gutter line spans are managed entirely by the node view.
+      if (
+        mutation.target instanceof Node &&
+        (parts.gutter.contains(mutation.target) || mutation.target === parts.gutter)
+      ) {
+        return true;
+      }
       // Mermaid preview panel is managed entirely by the node view.
       if (
         mutation.target instanceof Node &&
@@ -512,6 +716,11 @@ function createCodeBlockNodeView({
       mermaidToken += 1;
       closeZoom();
       themeObserver?.disconnect();
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+      unsubscribePrefs();
+      if (gutterFrame !== null) cancelFrame(gutterFrame);
+      gutterFrame = null;
       if (copyTimer !== null) window.clearTimeout(copyTimer);
     },
   };
@@ -523,8 +732,21 @@ function createCodeBlockNodeView({
  * <pre><code> content area stays managed by ProseMirror. `mermaid` blocks also
  * get an on-demand SVG preview with a code/preview toggle and zoom view.
  */
-export const NotevaCodeBlock = CodeBlockLowlight.extend({
+export interface NotevaCodeBlockOptions extends CodeBlockLowlightOptions {
+  editorPrefs: EditorPrefsSource;
+}
+
+export const NotevaCodeBlock = CodeBlockLowlight.extend<NotevaCodeBlockOptions>({
+  addOptions() {
+    return {
+      ...(this.parent?.() as CodeBlockLowlightOptions),
+      editorPrefs: DEFAULT_EDITOR_PREFS_SOURCE,
+    };
+  },
   addNodeView() {
-    return (props: NodeViewRendererProps) => createCodeBlockNodeView(props);
+    const editorPrefs =
+      this.options.editorPrefs ?? DEFAULT_EDITOR_PREFS_SOURCE;
+    return (props: NodeViewRendererProps) =>
+      createCodeBlockNodeView(props, editorPrefs);
   },
 });

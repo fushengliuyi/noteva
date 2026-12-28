@@ -10,6 +10,11 @@ import {
 } from "../core/folderOverview";
 import { joinFolderPath } from "../core/paths";
 import {
+  DEFAULT_EDITOR_PREFS,
+  normalizeEditorPrefs,
+  type EditorPrefs,
+} from "../core/editorPrefs";
+import {
   defaultSidebarSortPrefs,
   normalizeSortPrefs,
   normalizeTreePath,
@@ -458,6 +463,14 @@ const tauriClient: NotevaIpcClient = {
 
   setFolderOverviewPrefs(prefs) {
     return invoke<void>("set_folder_overview_prefs", { prefs });
+  },
+
+  getEditorPrefs() {
+    return invoke<EditorPrefs>("get_editor_prefs");
+  },
+
+  setEditorPrefs(prefs) {
+    return invoke<EditorPrefs>("set_editor_prefs", { prefs });
   },
 
   setSidebarSortMode(mode) {
@@ -1200,6 +1213,25 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
   // ---- Folder overview (browser preview) --------------------------------
   const FOLDER_OVERVIEW_PREFS_KEY = "noteva.preview.folderOverviewPrefs";
+  const EDITOR_PREFS_KEY = "noteva.preview.editorPrefs";
+  const readMockEditorPrefs = (): EditorPrefs => {
+    try {
+      const raw = localStorage.getItem(EDITOR_PREFS_KEY);
+      if (!raw) return { ...DEFAULT_EDITOR_PREFS };
+      return normalizeEditorPrefs(JSON.parse(raw) as unknown);
+    } catch {
+      return { ...DEFAULT_EDITOR_PREFS };
+    }
+  };
+  const writeMockEditorPrefs = (prefs: EditorPrefs): EditorPrefs => {
+    const normalized = normalizeEditorPrefs(prefs);
+    try {
+      localStorage.setItem(EDITOR_PREFS_KEY, JSON.stringify(normalized));
+    } catch {
+      // Preferences are a convenience; storage failures are silent.
+    }
+    return normalized;
+  };
   const MOCK_OVERVIEW_PREFIX_CAP = 16 * 1024;
   const MOCK_OVERVIEW_TEXT_EXTS = new Set([
     "sql",
@@ -3244,6 +3276,14 @@ function createBrowserPreviewClient(): NotevaIpcClient {
 
     async setFolderOverviewPrefs(prefs) {
       writeMockFolderOverviewPrefs(prefs);
+    },
+
+    async getEditorPrefs() {
+      return readMockEditorPrefs();
+    },
+
+    async setEditorPrefs(prefs) {
+      return writeMockEditorPrefs(prefs);
     },
 
     async readNotePreview(path) {
