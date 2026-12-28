@@ -26,6 +26,7 @@ pub struct EditorPrefs {
     pub auto_pair: bool,
     pub smooth_caret: bool,
     pub inline_eval: bool,
+    pub vim_mode: bool,
 }
 
 impl Default for EditorPrefs {
@@ -39,6 +40,7 @@ impl Default for EditorPrefs {
             auto_pair: false,
             smooth_caret: false,
             inline_eval: false,
+            vim_mode: false,
         }
     }
 }
@@ -75,6 +77,7 @@ pub fn editor_prefs_from_value(v: &Value) -> EditorPrefs {
         auto_pair: bool_field(v, "autoPair"),
         smooth_caret: bool_field(v, "smoothCaret"),
         inline_eval: bool_field(v, "inlineEval"),
+        vim_mode: bool_field(v, "vimMode"),
     }
 }
 
@@ -124,7 +127,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn assert_bool_fields(prefs: &EditorPrefs, expected: [bool; 6]) {
+    fn assert_bool_fields(prefs: &EditorPrefs, expected: [bool; 7]) {
         assert_eq!(
             [
                 prefs.spellcheck,
@@ -133,6 +136,7 @@ mod tests {
                 prefs.auto_pair,
                 prefs.smooth_caret,
                 prefs.inline_eval,
+                prefs.vim_mode,
             ],
             expected
         );
@@ -152,8 +156,12 @@ mod tests {
                 auto_pair: false,
                 smooth_caret: false,
                 inline_eval: false,
+                vim_mode: false,
             }
         );
+        assert!(!prefs.vim_mode);
+        let serialized = serde_json::to_string(&prefs).expect("serialize prefs");
+        assert!(serialized.contains(r#""vimMode":false"#));
     }
 
     #[test]
@@ -206,6 +214,7 @@ mod tests {
             ("autoPair", 3),
             ("smoothCaret", 4),
             ("inlineEval", 5),
+            ("vimMode", 6),
         ];
         let bad_values = [json!("yes"), json!(1), Value::Null, json!([]), json!({})];
         for (field, index) in fields {
@@ -219,11 +228,12 @@ mod tests {
                     "autoPair": true,
                     "smoothCaret": true,
                     "inlineEval": true,
+                    "vimMode": true,
                 });
                 let object = value.as_object_mut().expect("test object");
                 object.insert(field.to_string(), bad.clone());
                 let parsed = editor_prefs_from_value(&value);
-                let mut expected = [true; 6];
+                let mut expected = [true; 7];
                 expected[index] = false;
                 assert_bool_fields(&parsed, expected);
                 assert_eq!(parsed.code_block_indent, "4");
@@ -248,10 +258,11 @@ mod tests {
                 "autoPair": true,
                 "smoothCaret": true,
                 "inlineEval": true,
+                "vimMode": true,
             });
             let parsed = editor_prefs_from_value(&value);
             assert_eq!(parsed.code_block_indent, "2");
-            assert_bool_fields(&parsed, [true; 6]);
+            assert_bool_fields(&parsed, [true; 7]);
         }
     }
 
@@ -268,8 +279,9 @@ mod tests {
         assert!(parsed.spellcheck);
         let serialized = serde_json::to_value(&parsed).expect("serialize prefs");
         assert_eq!(serialized["version"], json!(1));
+        assert_eq!(serialized["vimMode"], json!(false));
         let object = serialized.as_object().expect("serialized object");
-        assert_eq!(object.len(), 8);
+        assert_eq!(object.len(), 9);
         assert!(!object.contains_key("unknown"));
         assert!(!object.contains_key("extra"));
     }
@@ -312,6 +324,7 @@ mod tests {
             auto_pair: true,
             smooth_caret: true,
             inline_eval: true,
+            vim_mode: true,
         };
         let value = serde_json::to_value(&prefs).expect("serialize prefs");
         let object = value.as_object().expect("serialized object");
@@ -328,6 +341,7 @@ mod tests {
                 "smoothCaret",
                 "spellcheck",
                 "version",
+                "vimMode",
             ]
         );
         assert_eq!(object["version"], json!(1));
@@ -338,7 +352,9 @@ mod tests {
         assert_eq!(object["autoPair"], json!(true));
         assert_eq!(object["smoothCaret"], json!(true));
         assert_eq!(object["inlineEval"], json!(true));
+        assert_eq!(object["vimMode"], json!(true));
         assert!(object.get("code_block_line_numbers").is_none());
+        assert!(object.get("vim_mode").is_none());
     }
 
     #[test]
@@ -352,8 +368,68 @@ mod tests {
             auto_pair: true,
             smooth_caret: false,
             inline_eval: true,
+            vim_mode: true,
         };
         let json = serde_json::to_string(&prefs).expect("serialize prefs");
         assert_eq!(parse_editor_prefs(Some(&json)), prefs);
+    }
+
+    #[test]
+    fn parse_editor_prefs_v0621_json_without_vim_mode_keeps_fields_and_defaults_vim_mode_false() {
+        let raw = r#"{"version":1,"spellcheck":true,"codeBlockLineNumbers":false,"codeBlockWrap":true,"codeBlockIndent":"4","autoPair":false,"smoothCaret":true,"inlineEval":false}"#;
+        let parsed = parse_editor_prefs(Some(raw));
+        assert_eq!(
+            parsed,
+            EditorPrefs {
+                version: 1,
+                spellcheck: true,
+                code_block_line_numbers: false,
+                code_block_wrap: true,
+                code_block_indent: "4".to_string(),
+                auto_pair: false,
+                smooth_caret: true,
+                inline_eval: false,
+                vim_mode: false,
+            }
+        );
+    }
+
+    #[test]
+    fn editor_prefs_vim_mode_round_trips_true_and_falls_back_when_non_boolean() {
+        let expected = EditorPrefs {
+            spellcheck: true,
+            code_block_indent: "tab".to_string(),
+            inline_eval: true,
+            vim_mode: true,
+            ..EditorPrefs::default()
+        };
+        let serialized = serde_json::to_string(&expected).expect("serialize prefs");
+        assert!(serialized.contains(r#""vimMode":true"#));
+        assert_eq!(parse_editor_prefs(Some(&serialized)), expected);
+
+        for bad in [
+            json!("true"),
+            json!(1),
+            json!(0),
+            Value::Null,
+            json!([]),
+            json!({}),
+        ] {
+            let value = json!({
+                "spellcheck": true,
+                "codeBlockLineNumbers": true,
+                "codeBlockWrap": true,
+                "codeBlockIndent": "tab",
+                "autoPair": true,
+                "smoothCaret": true,
+                "inlineEval": true,
+                "vimMode": bad,
+            });
+            let parsed = editor_prefs_from_value(&value);
+            assert!(!parsed.vim_mode, "vimMode={bad}");
+            assert_bool_fields(&parsed, [true, true, true, true, true, true, false]);
+            assert_eq!(parsed.code_block_indent, "tab");
+            assert_eq!(parsed.version, 1);
+        }
     }
 }
