@@ -326,6 +326,8 @@ pub fn run() {
             commands::overview::read_folder_overview,
             commands::overview::get_folder_overview_prefs,
             commands::overview::set_folder_overview_prefs,
+            commands::settings::get_editor_prefs,
+            commands::settings::set_editor_prefs,
             commands::paths::read_html_source,
             commands::paths::rename_path,
             commands::paths::trash_path,

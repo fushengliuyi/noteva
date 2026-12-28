@@ -38,6 +38,7 @@ pub const QUICK_NOTE_DRAFT_KEY: &str = "quickNote.draft";
 pub const OPEN_PRESENTATION_KEY: &str = "window.openPresentation";
 pub const TRAY_SETTINGS_KEY: &str = "tray.settings";
 pub const FOLDER_OVERVIEW_PREFS_KEY: &str = "folder_overview_prefs";
+pub const EDITOR_PREFS_KEY: &str = "editor_prefs";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrashEntryRecord {
@@ -714,6 +715,15 @@ impl AppDb {
 
     pub fn set_folder_overview_prefs_json(&self, json: &str) -> Result<(), AppError> {
         self.set_app_setting_raw(FOLDER_OVERVIEW_PREFS_KEY, json)
+    }
+
+    /// Raw JSON value for the Quiet writing editor preferences.
+    pub fn get_editor_prefs_json(&self) -> Result<Option<String>, AppError> {
+        self.get_app_setting_raw(EDITOR_PREFS_KEY)
+    }
+
+    pub fn set_editor_prefs_json(&self, json: &str) -> Result<(), AppError> {
+        self.set_app_setting_raw(EDITOR_PREFS_KEY, json)
     }
 
     fn get_app_setting_raw(&self, key: &str) -> Result<Option<String>, AppError> {
@@ -2898,6 +2908,54 @@ mod tests {
         let reopened = AppDb::open(&dir).unwrap();
         assert_eq!(
             reopened.get_folder_overview_prefs_json().unwrap().as_deref(),
+            Some("{broken")
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn editor_prefs_json_wrapper_persists_upserts_and_survives_reopen() {
+        let (dir, db) = temp_db();
+        assert_eq!(db.get_editor_prefs_json().unwrap(), None);
+
+        let first = r#"{"version":1,"spellcheck":false,"codeBlockLineNumbers":false,"codeBlockWrap":false,"codeBlockIndent":"2","autoPair":false,"smoothCaret":false,"inlineEval":false}"#;
+        db.set_editor_prefs_json(first).unwrap();
+        assert_eq!(
+            db.get_editor_prefs_json().unwrap().as_deref(),
+            Some(first)
+        );
+
+        // Upsert keeps one row per key and returns the raw JSON verbatim.
+        let second = r#"{"version":1,"spellcheck":true,"codeBlockLineNumbers":true,"codeBlockWrap":true,"codeBlockIndent":"tab","autoPair":true,"smoothCaret":true,"inlineEval":true}"#;
+        db.set_editor_prefs_json(second).unwrap();
+        assert_eq!(
+            db.get_editor_prefs_json().unwrap().as_deref(),
+            Some(second)
+        );
+        {
+            let conn = db.lock().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM app_settings WHERE key = ?1",
+                    params![EDITOR_PREFS_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        // Raw JSON is returned verbatim; corrupt JSON is left for the command layer.
+        db.set_editor_prefs_json("{broken").unwrap();
+        assert_eq!(
+            db.get_editor_prefs_json().unwrap().as_deref(),
+            Some("{broken")
+        );
+
+        drop(db);
+        let reopened = AppDb::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_editor_prefs_json().unwrap().as_deref(),
             Some("{broken")
         );
         drop(reopened);

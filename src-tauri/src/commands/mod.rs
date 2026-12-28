@@ -7,6 +7,7 @@ pub mod paths;
 pub mod picker;
 pub mod quick_note;
 pub mod session;
+pub mod settings;
 pub mod templates;
 pub mod themes;
 pub mod trash;
