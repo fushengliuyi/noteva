@@ -549,6 +549,45 @@ pub async fn search_folder_text(
     Ok(matches)
 }
 
+/// Drop the session grant for a sidebar root the user closed. Other roots
+/// that stay open (including a root nested inside the removed one) are
+/// re-granted only when they were already trusted and still exist as a
+/// directory before the revoke; nothing new is ever granted. The asset
+/// protocol scope is intentionally left untouched: Tauri 2 cannot remove an
+/// allowed directory, and a permanent deny would break images if the folder
+/// is added back in the same process (known limitation, A-1 / B-19).
+fn revoke_folder_root_core(allowed: &mut AllowedPaths, path: &str, keep_roots: &[String]) {
+    let keep: Vec<PathBuf> = keep_roots
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| allowed.is_allowed(p) && p.is_dir())
+        .collect(); // decided before the revoke, while they are still trusted
+    if !path.trim().is_empty() {
+        allowed.revoke(Path::new(path));
+    }
+    for root in keep {
+        if let Ok(canon) = std::fs::canonicalize(&root) {
+            let _ = allowed.grant(&canon);
+        }
+    }
+}
+
+/// Remove a sidebar root's session authorization when the root is closed.
+#[tauri::command]
+pub async fn revoke_folder_root(
+    app: AppHandle,
+    path: String,
+    keep_roots: Vec<String>,
+) -> Result<(), AppError> {
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut allowed = state.allowed.lock().map_err(|_| AppError::LockPoisoned)?;
+        revoke_folder_root_core(&mut allowed, &path, &keep_roots);
+        Ok(())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn list_recent_files(app: AppHandle) -> Result<Vec<RecentFileRecord>, AppError> {
     run_blocking(move || {
@@ -1492,8 +1531,9 @@ mod tests {
         is_html_name, migrate_document_path, move_entry_core, normalized_document_key,
         read_html_source_file, read_note_preview_file,
         read_note_summary_file, record_document_saved, remove_document_records, remove_link_entry,
-        rename_entry, resolve_document_entry, summarize_note_prefix, trash_entry_core,
-        validate_entry_name, CopiedImagePayload, HTML_SOURCE_BYTE_CAP, NOTE_PREVIEW_BYTE_CAP,
+        rename_entry, resolve_document_entry, revoke_folder_root_core, summarize_note_prefix,
+        trash_entry_core, validate_entry_name, CopiedImagePayload, HTML_SOURCE_BYTE_CAP,
+        NOTE_PREVIEW_BYTE_CAP,
     };
     use crate::allowed::AllowedPaths;
     use crate::error::AppError;
@@ -2585,5 +2625,164 @@ mod tests {
         );
         drop(db);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revoke_folder_root_core_revokes_root_and_keeps_other_roots() {
+        let base = temp_dir();
+        let a = base.join("a");
+        let b = base.join("b");
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(b.join("sub")).unwrap();
+        let a_file = a.join("sub").join("one.md");
+        let b_file = b.join("sub").join("two.md");
+        fs::write(&a_file, "a").unwrap();
+        fs::write(&b_file, "b").unwrap();
+
+        let mut allowed = AllowedPaths::default();
+        let a_canon = allowed.grant(&a).unwrap();
+        let b_canon = allowed.grant(&b).unwrap();
+        assert!(allowed.is_allowed(&a_file));
+        assert!(allowed.is_allowed(&b_file));
+
+        let a_s = a.to_string_lossy().into_owned();
+        let b_s = b.to_string_lossy().into_owned();
+        revoke_folder_root_core(&mut allowed, &a_s, &[b_s]);
+
+        assert!(!allowed.is_allowed(&a));
+        assert!(!allowed.is_allowed(&a_file));
+        assert!(allowed.is_allowed(&b));
+        assert!(allowed.is_allowed(&b_file));
+        let roots = allowed.folder_roots();
+        assert_eq!(roots.len(), 1);
+        assert!(roots.contains(&b_canon));
+        assert!(!roots.contains(&a_canon));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn revoke_folder_root_core_regrants_nested_kept_root() {
+        let base = temp_dir();
+        let a = base.join("a");
+        let sub = a.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let other = a.join("other.md");
+        let sub_file = sub.join("x.md");
+        fs::write(&other, "o").unwrap();
+        fs::write(&sub_file, "x").unwrap();
+        let a_s = a.to_string_lossy().into_owned();
+        let sub_s = sub.to_string_lossy().into_owned();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&a).unwrap();
+        let sub_canon = allowed.grant(&sub).unwrap();
+        assert!(allowed.is_allowed(&other));
+        assert!(allowed.is_allowed(&sub_file));
+
+        revoke_folder_root_core(&mut allowed, &a_s, std::slice::from_ref(&sub_s));
+
+        assert!(!allowed.is_allowed(&a));
+        assert!(!allowed.is_allowed(&other));
+        assert!(allowed.is_allowed(&sub));
+        assert!(allowed.is_allowed(&sub_file));
+        let roots = allowed.folder_roots();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0], sub_canon);
+
+        // Reverse direction: removing the inner root leaves the outer grant covering it.
+        let mut allowed = AllowedPaths::default();
+        let a_canon = allowed.grant(&a).unwrap();
+        allowed.grant(&sub).unwrap();
+        revoke_folder_root_core(&mut allowed, &sub_s, &[a_s]);
+
+        // The outer root still covers the inner one; only its own grant is gone.
+        assert!(allowed.is_allowed(&sub));
+        assert!(allowed.is_allowed(&sub_file));
+        assert_eq!(allowed.folder_roots(), vec![a_canon]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn revoke_folder_root_core_never_grants_unauthorized_keep() {
+        let base = temp_dir();
+        let a = base.join("a");
+        let b = base.join("b");
+        let c = base.join("c");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::create_dir_all(&c).unwrap();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&a).unwrap();
+        let b_canon = allowed.grant(&b).unwrap();
+        assert!(!allowed.is_allowed(&c));
+
+        let a_s = a.to_string_lossy().into_owned();
+        let b_s = b.to_string_lossy().into_owned();
+        let c_s = c.to_string_lossy().into_owned();
+        revoke_folder_root_core(&mut allowed, &a_s, &[c_s, b_s]);
+
+        assert!(!allowed.is_allowed(&a));
+        assert!(!allowed.is_allowed(&c));
+        assert!(allowed.is_allowed(&b));
+        let roots = allowed.folder_roots();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0], b_canon);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn revoke_folder_root_core_revokes_single_file_grants_under_root() {
+        let base = temp_dir();
+        let a = base.join("a");
+        let b = base.join("b");
+        let loose = a.join("loose.md");
+        let outside = base.join("outside.md");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(&loose, "loose").unwrap();
+        fs::write(&outside, "out").unwrap();
+
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&a).unwrap();
+        allowed.grant(&b).unwrap();
+        allowed.grant(&loose).unwrap();
+        allowed.grant(&outside).unwrap();
+        assert!(allowed.is_allowed(&loose));
+        assert!(allowed.is_allowed(&outside));
+
+        let a_s = a.to_string_lossy().into_owned();
+        let b_s = b.to_string_lossy().into_owned();
+        revoke_folder_root_core(&mut allowed, &a_s, &[b_s]);
+
+        assert!(!allowed.is_allowed(&a));
+        assert!(!allowed.is_allowed(&loose));
+        assert!(allowed.is_allowed(&b));
+        assert!(allowed.is_allowed(&outside));
+        assert_eq!(
+            allowed.granted_files(),
+            vec![fs::canonicalize(&outside).unwrap()]
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn revoke_folder_root_core_empty_path_is_noop() {
+        let base = temp_dir();
+        let a = base.join("a");
+        let b = base.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&a).unwrap();
+        allowed.grant(&b).unwrap();
+        let b_s = b.to_string_lossy().into_owned();
+
+        revoke_folder_root_core(&mut allowed, "  ", &[b_s]);
+
+        assert!(allowed.is_allowed(&a));
+        assert!(allowed.is_allowed(&b));
+        assert_eq!(allowed.folder_roots().len(), 2);
+        let _ = fs::remove_dir_all(&base);
     }
 }

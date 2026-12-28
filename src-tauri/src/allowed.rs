@@ -1557,4 +1557,56 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn revoke_parent_drops_nested_folder_and_file_grants() {
+        let root = temp_dir();
+        let a = root.join("a");
+        let sub = a.join("sub");
+        let file = a.join("file.md");
+        write_file(&sub.join("x.md"));
+        write_file(&file);
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&a).unwrap();
+        allowed.grant(&sub).unwrap();
+        allowed.grant(&file).unwrap();
+        assert!(allowed.is_allowed(&sub.join("x.md")));
+        assert!(allowed.is_allowed(&file));
+
+        allowed.revoke(&a);
+
+        assert!(!allowed.is_allowed(&a));
+        assert!(!allowed.is_allowed(&sub));
+        assert!(!allowed.is_allowed(&sub.join("x.md")));
+        assert!(!allowed.is_allowed(&file));
+        assert!(allowed.folder_roots().is_empty());
+        assert!(allowed.granted_files().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn regrant_after_revoke_restores_only_that_subtree() {
+        let root = temp_dir();
+        let a = root.join("a");
+        let sub = a.join("sub");
+        let other = a.join("other.md");
+        write_file(&sub.join("x.md"));
+        write_file(&other);
+        let mut allowed = AllowedPaths::default();
+        allowed.grant(&a).unwrap();
+        allowed.grant(&sub).unwrap();
+        allowed.revoke(&a);
+        assert!(!allowed.is_allowed(&sub.join("x.md")));
+
+        let canon_sub = fs::canonicalize(&sub).unwrap();
+        let granted = allowed.grant(&canon_sub).unwrap();
+        assert_eq!(granted, canon_sub);
+        assert!(allowed.is_allowed(&sub.join("x.md")));
+        assert!(!allowed.is_allowed(&other));
+        assert!(!allowed.is_allowed(&a));
+        let roots = allowed.folder_roots();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0], canon_sub);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
