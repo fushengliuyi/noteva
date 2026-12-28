@@ -52,6 +52,7 @@ import type {
   PageWidthMode,
 } from "../types/document";
 import type { ColorMode, ResolvedColorScheme } from "../core/theme";
+import type { OpenPresentation } from "../ipc/commands";
 
 interface StatusBarProps {
   session: DocumentSession | null;
@@ -104,6 +105,8 @@ interface StatusBarProps {
   onOpenShortcuts: () => void;
   onOpenQuickNote?: () => void;
   quickNoteSummary?: string;
+  openPresentation?: OpenPresentation;
+  onSetOpenPresentation?: (value: OpenPresentation) => void;
   readingShortcut?: string | null;
   paragraphFocusShortcut?: string | null;
   focusShortcut?: string | null;
@@ -217,6 +220,8 @@ export function StatusBar({
   onOpenShortcuts,
   onOpenQuickNote,
   quickNoteSummary = "未启用",
+  openPresentation = "otherScreen",
+  onSetOpenPresentation,
   readingShortcut = null,
   paragraphFocusShortcut = null,
   focusShortcut = null,
@@ -683,6 +688,44 @@ export function StatusBar({
                 <StickyNote size={13} />
                 <span>速记设置…</span>
                 <span className="status-menu-value">{quickNoteSummary}</span>
+              </button>
+              <div className="status-menu-divider" />
+              <div className="status-menu-section">打开文件时窗口显示在</div>
+              <button
+                type="button"
+                onClick={runAndClose(() =>
+                  onSetOpenPresentation?.("otherScreen"),
+                )}
+              >
+                <Monitor size={13} />
+                <span>另一块屏幕</span>
+                {openPresentation === "otherScreen" && (
+                  <span className="status-menu-value">当前</span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={runAndClose(() =>
+                  onSetOpenPresentation?.("currentScreen"),
+                )}
+              >
+                <Monitor size={13} />
+                <span>当前屏幕</span>
+                {openPresentation === "currentScreen" && (
+                  <span className="status-menu-value">当前</span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={runAndClose(() =>
+                  onSetOpenPresentation?.("backgroundOnly"),
+                )}
+              >
+                <Monitor size={13} />
+                <span>只在后台切换</span>
+                {openPresentation === "backgroundOnly" && (
+                  <span className="status-menu-value">当前</span>
+                )}
               </button>
               <div className="status-menu-divider" />
               <div className="status-menu-section">外观</div>

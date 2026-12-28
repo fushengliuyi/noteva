@@ -85,6 +85,7 @@ import { createQuickNotePaletteCommand } from "./app/quickNotePalette";
 import { useNotevaApp, type CommentsPathChange } from "./hooks/useNotevaApp";
 import { useAppearance } from "./hooks/useAppearance";
 import { useQuickNoteSettings } from "./hooks/useQuickNoteSettings";
+import { useOpenPresentation } from "./hooks/useOpenPresentation";
 import { useTrashCleanup } from "./hooks/useTrashCleanup";
 import {
   getCommentCreationBlockReason,
@@ -292,6 +293,7 @@ export function App() {
     refreshRecents,
     refreshFolder,
   });
+  const openPresentation = useOpenPresentation(showToast);
   const quickNoteSummary = quickNoteStatusSummary(
     quickNote.settings,
     quickNote.runtime,
@@ -1695,6 +1697,8 @@ export function App() {
           onOpenShortcuts={() => setShortcutsOpen(true)}
           onOpenQuickNote={openQuickNoteSettings}
           quickNoteSummary={quickNoteSummary}
+          openPresentation={openPresentation.openPresentation}
+          onSetOpenPresentation={openPresentation.setOpenPresentation}
           readingShortcut={shortcutLabelFor(keybindings.keymap, "view.toggleReading")}
           paragraphFocusShortcut={shortcutLabelFor(
             keybindings.keymap,

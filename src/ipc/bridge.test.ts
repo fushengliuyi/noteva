@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { serializeOverrides } from "../core/keybindings";
+import type { OpenPresentation } from "./commands";
 import { ipc } from "./bridge";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -1226,6 +1227,59 @@ describe("browser mock quick note", () => {
   });
 });
 
+describe("browser mock open presentation", () => {
+  afterEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("defaults to otherScreen and persists valid values under the preview key", async () => {
+    localStorage.clear();
+    expect(await ipc.getOpenPresentation()).toBe("otherScreen");
+    expect(await ipc.setOpenPresentation("currentScreen")).toBe(
+      "currentScreen",
+    );
+    expect(localStorage.getItem("noteva-open-presentation")).toBe(
+      "currentScreen",
+    );
+    expect(await ipc.getOpenPresentation()).toBe("currentScreen");
+
+    expect(await ipc.setOpenPresentation("backgroundOnly")).toBe(
+      "backgroundOnly",
+    );
+    expect(localStorage.getItem("noteva-open-presentation")).toBe(
+      "backgroundOnly",
+    );
+
+    localStorage.setItem("noteva-open-presentation", "bogus");
+    expect(await ipc.getOpenPresentation()).toBe("otherScreen");
+  });
+
+  it("falls back to otherScreen when localStorage reads throw", async () => {
+    const getItem = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(() => {
+        throw new Error("storage unavailable");
+      });
+    expect(await ipc.getOpenPresentation()).toBe("otherScreen");
+    getItem.mockRestore();
+  });
+
+  it("rejects invalid values and returns an inert listener", async () => {
+    localStorage.clear();
+    await expect(
+      ipc.setOpenPresentation("bogus" as unknown as OpenPresentation),
+    ).rejects.toThrow("无效的窗口打开方式");
+    expect(localStorage.getItem("noteva-open-presentation")).toBeNull();
+
+    const listener = vi.fn();
+    const unlisten = await ipc.listenOpenPresentation(listener);
+    expect(typeof unlisten).toBe("function");
+    expect(() => unlisten()).not.toThrow();
+    expect(listener).not.toHaveBeenCalled();
+  });
+});
+
 describe("browser mock keybinding overrides", () => {
   afterEach(() => {
     localStorage.clear();
@@ -1489,6 +1543,114 @@ describe("desktop quick note IPC client", () => {
       unSaved();
       unShow();
       expect(unlisten).toHaveBeenCalledTimes(4);
+    } finally {
+      delete window.__TAURI_INTERNALS__;
+      vi.resetModules();
+    }
+  }, 15_000);
+});
+
+describe("desktop open presentation IPC client", () => {
+  it("maps commands to snake_case invoke names and forwards event payloads", async () => {
+    tauriMocks.invoke.mockReset();
+    tauriMocks.listen.mockReset();
+    tauriMocks.invoke.mockResolvedValue(undefined);
+    const unlisten = vi.fn();
+    tauriMocks.listen.mockResolvedValue(unlisten);
+    window.__TAURI_INTERNALS__ = {};
+    vi.resetModules();
+    try {
+      const mod = await import("./bridge");
+      const desktop = mod.ipc;
+
+      await desktop.getOpenPresentation();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "get_open_presentation",
+      );
+
+      await desktop.setOpenPresentation("backgroundOnly");
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "set_open_presentation",
+        { value: "backgroundOnly" },
+      );
+
+      const listener = vi.fn();
+      const stop = await desktop.listenOpenPresentation(listener);
+      expect(tauriMocks.listen).toHaveBeenCalledWith(
+        "app:open-presentation-changed",
+        expect.any(Function),
+      );
+      const handler = tauriMocks.listen.mock.calls[0][1];
+      handler({ payload: "currentScreen" });
+      expect(listener).toHaveBeenCalledWith("currentScreen");
+      stop();
+      expect(unlisten).toHaveBeenCalledTimes(1);
+    } finally {
+      delete window.__TAURI_INTERNALS__;
+      vi.resetModules();
+    }
+  }, 15_000);
+
+  it("keeps an existing app:open-paths listener independent from open presentation broadcasts", async () => {
+    tauriMocks.listen.mockReset();
+    window.__TAURI_INTERNALS__ = {};
+    vi.resetModules();
+    const listeners = new Map<
+      string,
+      Set<(event: { payload: unknown }) => void>
+    >();
+    const unlisteners: Array<ReturnType<typeof vi.fn>> = [];
+    tauriMocks.listen.mockImplementation(
+      async (
+        eventName: string,
+        handler: (event: { payload: unknown }) => void,
+      ) => {
+        const handlers = listeners.get(eventName) ?? new Set();
+        handlers.add(handler);
+        listeners.set(eventName, handlers);
+        const stop = vi.fn(() => handlers.delete(handler));
+        unlisteners.push(stop);
+        return stop;
+      },
+    );
+    try {
+      const mod = await import("./bridge");
+      const desktop = mod.ipc;
+      const openPaths = vi.fn();
+      const stopOpenPaths = await tauriMocks.listen(
+        "app:open-paths",
+        (event: { payload: unknown }) => openPaths(event.payload),
+      );
+      const presentation = vi.fn();
+      const stopPresentation =
+        await desktop.listenOpenPresentation(presentation);
+
+      expect(Array.from(listeners.keys())).toEqual([
+        "app:open-paths",
+        "app:open-presentation-changed",
+      ]);
+      const paths = ["F:/Notes/a.md"];
+      Array.from(listeners.get("app:open-paths") ?? []).forEach((handler) =>
+        handler({ payload: paths }),
+      );
+      expect(openPaths).toHaveBeenCalledTimes(1);
+      expect(openPaths).toHaveBeenCalledWith(paths);
+      expect(presentation).not.toHaveBeenCalled();
+
+      Array.from(
+        listeners.get("app:open-presentation-changed") ?? [],
+      ).forEach((handler) => handler({ payload: "backgroundOnly" }));
+      expect(presentation).toHaveBeenCalledWith("backgroundOnly");
+      expect(openPaths).toHaveBeenCalledTimes(1);
+
+      stopPresentation();
+      expect(unlisteners[1]).toHaveBeenCalledTimes(1);
+      Array.from(listeners.get("app:open-paths") ?? []).forEach((handler) =>
+        handler({ payload: ["F:/Notes/b.md"] }),
+      );
+      expect(openPaths).toHaveBeenLastCalledWith(["F:/Notes/b.md"]);
+      stopOpenPaths();
+      expect(unlisteners[0]).toHaveBeenCalledTimes(1);
     } finally {
       delete window.__TAURI_INTERNALS__;
       vi.resetModules();

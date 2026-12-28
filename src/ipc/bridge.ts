@@ -70,6 +70,10 @@ import {
   QUICK_NOTE_MIRROR_KEY,
 } from "../app/appSupport";
 import {
+  OPEN_PRESENTATION_EVENTS,
+  type OpenPresentation,
+} from "./commands";
+import {
   parseChord,
   sanitizeOverrides,
   serializeOverrides,
@@ -588,6 +592,21 @@ const tauriClient: NotevaIpcClient = {
   onQuickNoteShow(listener) {
     return listenQuickNoteEvent<null>(QUICK_NOTE_EVENTS.show, () => listener());
   },
+
+  getOpenPresentation() {
+    return invoke<OpenPresentation>("get_open_presentation");
+  },
+
+  setOpenPresentation(value) {
+    return invoke<OpenPresentation>("set_open_presentation", { value });
+  },
+
+  listenOpenPresentation(listener) {
+    return listenQuickNoteEvent<OpenPresentation>(
+      OPEN_PRESENTATION_EVENTS.changed,
+      listener,
+    );
+  },
 };
 
 async function listenQuickNoteEvent<T>(
@@ -602,6 +621,15 @@ async function listenQuickNoteEvent<T>(
 }
 
 const QUICK_NOTE_PREVIEW_ERROR = "速记与全局快捷键仅在桌面版可用";
+const OPEN_PRESENTATION_PREVIEW_KEY = "noteva-open-presentation";
+
+function isOpenPresentationValue(value: unknown): value is OpenPresentation {
+  return (
+    value === "otherScreen" ||
+    value === "currentScreen" ||
+    value === "backgroundOnly"
+  );
+}
 
 function defaultQuickNotePreviewSettings(): QuickNoteSettings {
   return { ...DEFAULT_QUICK_NOTE_SETTINGS };
@@ -2909,6 +2937,31 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async onQuickNoteShow() {
+      return () => {};
+    },
+
+    async getOpenPresentation() {
+      try {
+        const raw = localStorage.getItem(OPEN_PRESENTATION_PREVIEW_KEY);
+        return isOpenPresentationValue(raw) ? raw : "otherScreen";
+      } catch {
+        return "otherScreen";
+      }
+    },
+
+    async setOpenPresentation(value) {
+      if (!isOpenPresentationValue(value)) {
+        throw new Error("无效的窗口打开方式");
+      }
+      try {
+        localStorage.setItem(OPEN_PRESENTATION_PREVIEW_KEY, value);
+      } catch {
+        // localStorage may be unavailable; preview still returns the value.
+      }
+      return value;
+    },
+
+    async listenOpenPresentation() {
       return () => {};
     },
   };

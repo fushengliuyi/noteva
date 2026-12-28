@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StatusBar } from "./StatusBar";
 import { quickNoteStatusSummary } from "../core/quickNote";
 import type { FolderZipJobState } from "../core/folderZipExport";
+import type { OpenPresentation } from "../ipc/commands";
 
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
@@ -41,6 +42,7 @@ interface StatusBarOverrides {
   paragraphFocusShortcut?: string | null;
   focusShortcut?: string | null;
   quickNoteSummary?: string;
+  openPresentation?: OpenPresentation;
 }
 
 function renderStatusBar(
@@ -58,6 +60,7 @@ function renderStatusBar(
   const onOpenAppearance = vi.fn();
   const onSetColorScheme = vi.fn();
   const onOpenQuickNote = vi.fn();
+  const onSetOpenPresentation = vi.fn();
   act(() => {
     root!.render(
       createElement(StatusBar, {
@@ -103,6 +106,8 @@ function renderStatusBar(
         onOpenShortcuts: noop,
         onOpenQuickNote,
         quickNoteSummary: overrides.quickNoteSummary,
+        openPresentation: overrides.openPresentation,
+        onSetOpenPresentation,
         onCopyRichText: noop,
         onExportHtml: noop,
         onExportMarkdown: noop,
@@ -131,6 +136,7 @@ function renderStatusBar(
     onOpenAppearance,
     onSetColorScheme,
     onOpenQuickNote,
+    onSetOpenPresentation,
   };
 }
 
@@ -379,7 +385,8 @@ describe("StatusBar appearance entry", () => {
     const appearanceIndex = sections.indexOf("外观");
     const navIndex = sections.indexOf("导航");
     expect(uiIndex).toBeGreaterThanOrEqual(0);
-    expect(appearanceIndex).toBe(uiIndex + 1);
+    expect(sections[uiIndex + 1]).toBe("打开文件时窗口显示在");
+    expect(appearanceIndex).toBe(uiIndex + 2);
     expect(navIndex).toBe(appearanceIndex + 1);
 
     const buttons = Array.from(menu!.querySelectorAll("button"));
@@ -490,7 +497,8 @@ describe("StatusBar quick note entry", () => {
     ).map((node) => node.textContent?.trim());
     const uiIndex = sections.indexOf("界面");
     expect(uiIndex).toBeGreaterThanOrEqual(0);
-    expect(sections[uiIndex + 1]).toBe("外观");
+    expect(sections[uiIndex + 1]).toBe("打开文件时窗口显示在");
+    expect(sections[uiIndex + 2]).toBe("外观");
   });
 
   it("invokes onOpenQuickNote and closes the menu", () => {
@@ -539,5 +547,110 @@ describe("StatusBar quick note entry", () => {
       container = null;
       document.body.innerHTML = "";
     }
+  });
+});
+
+describe("StatusBar open presentation entry", () => {
+  const labels = ["另一块屏幕", "当前屏幕", "只在后台切换"] as const;
+
+  function findRow(menu: HTMLElement, label: string): HTMLButtonElement {
+    const button = Array.from(
+      menu.querySelectorAll<HTMLButtonElement>("button"),
+    ).find((candidate) => candidate.textContent?.trim().startsWith(label));
+    expect(button).toBeTruthy();
+    return button!;
+  }
+
+  function resetRendered() {
+    if (root) {
+      const current = root;
+      act(() => current.unmount());
+      root = null;
+    }
+    if (container) {
+      container.remove();
+      container = null;
+    }
+    document.body.innerHTML = "";
+  }
+
+  it("renders the section title and three choices after 速记设置… in the 界面 section", () => {
+    renderStatusBar();
+    const menu = openOverflowMenu();
+    expect(menu).toBeTruthy();
+    const sections = Array.from(
+      menu!.querySelectorAll(".status-menu-section"),
+    ).map((node) => node.textContent?.trim());
+    const uiIndex = sections.indexOf("界面");
+    expect(uiIndex).toBeGreaterThanOrEqual(0);
+    expect(sections[uiIndex + 1]).toBe("打开文件时窗口显示在");
+
+    const menuButtons = Array.from(menu!.querySelectorAll("button"));
+    const quickNoteIndex = menuButtons.findIndex((button) =>
+      button.textContent?.includes("速记设置…"),
+    );
+    const firstChoiceIndex = menuButtons.findIndex((button) =>
+      button.textContent?.trim().startsWith(labels[0]),
+    );
+    expect(quickNoteIndex).toBeGreaterThanOrEqual(0);
+    expect(firstChoiceIndex).toBe(quickNoteIndex + 1);
+    labels.forEach((label, index) => {
+      expect(menuButtons[firstChoiceIndex + index]?.textContent?.trim()).toMatch(
+        new RegExp(`^${label}(当前)?$`),
+      );
+    });
+  });
+
+  it("marks 另一块屏幕 current by default and follows openPresentation", () => {
+    renderStatusBar();
+    let menu = openOverflowMenu();
+    expect(
+      findRow(menu!, "另一块屏幕")
+        .querySelector(".status-menu-value")
+        ?.textContent,
+    ).toBe("当前");
+    expect(
+      findRow(menu!, "当前屏幕").querySelector(".status-menu-value"),
+    ).toBeNull();
+    expect(
+      findRow(menu!, "只在后台切换").querySelector(".status-menu-value"),
+    ).toBeNull();
+    resetRendered();
+
+    renderStatusBar(undefined, { openPresentation: "currentScreen" });
+    menu = openOverflowMenu();
+    expect(
+      findRow(menu!, "当前屏幕").querySelector(".status-menu-value")?.textContent,
+    ).toBe("当前");
+    expect(
+      findRow(menu!, "另一块屏幕").querySelector(".status-menu-value"),
+    ).toBeNull();
+    expect(
+      findRow(menu!, "只在后台切换").querySelector(".status-menu-value"),
+    ).toBeNull();
+    resetRendered();
+
+    renderStatusBar(undefined, { openPresentation: "backgroundOnly" });
+    menu = openOverflowMenu();
+    expect(
+      findRow(menu!, "只在后台切换")
+        .querySelector(".status-menu-value")?.textContent,
+    ).toBe("当前");
+    expect(
+      findRow(menu!, "另一块屏幕").querySelector(".status-menu-value"),
+    ).toBeNull();
+    expect(
+      findRow(menu!, "当前屏幕").querySelector(".status-menu-value"),
+    ).toBeNull();
+  });
+
+  it("calls onSetOpenPresentation once with backgroundOnly and closes the menu", () => {
+    const { onSetOpenPresentation, onOpenQuickNote } = renderStatusBar();
+    const menu = openOverflowMenu();
+    clickText(menu!, "只在后台切换");
+    expect(onSetOpenPresentation).toHaveBeenCalledTimes(1);
+    expect(onSetOpenPresentation).toHaveBeenCalledWith("backgroundOnly");
+    expect(onOpenQuickNote).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
   });
 });

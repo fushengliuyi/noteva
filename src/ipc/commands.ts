@@ -70,6 +70,23 @@ export interface QuickNoteSaved {
 /** Unsubscribe callback returned by the quick-note event subscriptions. */
 export type UnlistenFn = () => void;
 
+export type OpenPresentation =
+  | "otherScreen"
+  | "currentScreen"
+  | "backgroundOnly";
+
+export const OPEN_PRESENTATION_EVENTS = {
+  changed: "app:open-presentation-changed",
+} as const;
+
+export interface OpenPresentationIpc {
+  getOpenPresentation(): Promise<OpenPresentation>;
+  setOpenPresentation(value: OpenPresentation): Promise<OpenPresentation>;
+  listenOpenPresentation(
+    listener: (value: OpenPresentation) => void,
+  ): Promise<() => void>;
+}
+
 export interface QuickNoteIpc {
   getQuickNoteSettings(): Promise<QuickNoteSettings>;
   setQuickNoteSettings(settings: QuickNoteSettings): Promise<QuickNoteSettings>;
@@ -390,7 +407,7 @@ export interface CopiedImagePayload {
   clipboardSeq: number | null;
 }
 
-export interface NotevaIpcClient extends QuickNoteIpc {
+export interface NotevaIpcClient extends QuickNoteIpc, OpenPresentationIpc {
   readonly isDesktopRuntime: boolean;
 
   // Editor-first file access (no workspace required)
