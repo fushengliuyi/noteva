@@ -402,6 +402,26 @@ describe("useGlobalShortcuts keybinding runtime", () => {
     }
   });
 
+  it("toggles paragraph focus on F8 inside a ProseMirror editor and its descendants", async () => {
+    const deps = await mountShortcuts();
+    const root = document.createElement("div");
+    root.className = "ProseMirror";
+    root.setAttribute("contenteditable", "true");
+    const paragraph = document.createElement("p");
+    const nested = document.createElement("span");
+    paragraph.appendChild(nested);
+    root.appendChild(paragraph);
+    document.body.append(root);
+    for (const target of [root, paragraph, nested]) {
+      clearMocks(deps);
+      const event = press({ key: "F8", code: "F8" }, target);
+      await flushAsync();
+      expect(event.defaultPrevented, target.tagName).toBe(true);
+      expect(deps.setParagraphFocus, target.tagName).toHaveBeenCalledTimes(1);
+    }
+    root.remove();
+  });
+
   it("pauses all listeners while recording and resumes afterwards", async () => {
     const deps = await mountShortcuts();
     beginKeyRecording();
@@ -769,6 +789,22 @@ describe("useGlobalShortcuts keybinding runtime", () => {
       expect(deps.toggleVimMode).toHaveBeenCalledTimes(1);
     }
     root.remove();
+  });
+
+  it("ignores Mod+Alt+V on a .cm-content root", async () => {
+    const deps = await mountShortcuts();
+    const cmContent = document.createElement("div");
+    cmContent.className = "cm-content";
+    cmContent.setAttribute("contenteditable", "true");
+    document.body.append(cmContent);
+    const event = press(
+      { key: "v", code: "KeyV", ctrlKey: true, altKey: true },
+      cmContent,
+    );
+    await flushAsync();
+    expect(event.defaultPrevented).toBe(false);
+    expect(deps.toggleVimMode).not.toHaveBeenCalled();
+    cmContent.remove();
   });
 
   it("keeps other global shortcuts working inside form fields", async () => {

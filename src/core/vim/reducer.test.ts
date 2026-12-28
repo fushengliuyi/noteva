@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { reduceVimKey, recordInsertText } from "./reducer";
+import { isModifierOnlyKey } from "./keymap";
 import {
   buf,
   codeBlock,
@@ -1134,5 +1135,69 @@ describe("Visual mode", () => {
     const s: VimState = { ...initial("visual"), visualAnchor: 1 };
     const r = reduceVimKey(s, k("h"), b);
     expect(r.effects.length).toBeGreaterThan(0);
+  });
+});
+
+describe("Standalone modifier keys (G-1)", () => {
+  it("isModifierOnlyKey recognizes modifier/lock names and rejects command keys", () => {
+    const modifiers = [
+      "Shift",
+      "Control",
+      "Alt",
+      "Meta",
+      "AltGraph",
+      "CapsLock",
+      "OS",
+      "Super",
+      "Hyper",
+      "Fn",
+      "FnLock",
+      "NumLock",
+      "ScrollLock",
+      "Symbol",
+      "SymbolLock",
+    ];
+    for (const name of modifiers) {
+      expect(isModifierOnlyKey(name), name).toBe(true);
+    }
+    const commands = [
+      "a",
+      "A",
+      "1",
+      "$",
+      "(",
+      '"',
+      "Tab",
+      "Enter",
+      "Escape",
+      "ArrowLeft",
+      "ArrowUp",
+      "F1",
+      "F8",
+      "F12",
+      " ",
+      "",
+    ];
+    for (const name of commands) {
+      expect(isModifierOnlyKey(name), name).toBe(false);
+    }
+  });
+
+  it("reduceVimKey passes through a standalone Shift without changing state or hint", () => {
+    const b = buf(docOf(p("hello")), 3);
+    const state: VimState = {
+      ...initial(),
+      pending: { op: "d", count: 1 },
+      prefix: "f",
+      count: "3",
+      hint: "keep me",
+    };
+    const r = reduceVimKey(state, k("Shift", { shift: true }), b);
+    expect(r.state).toBe(state);
+    expect(r.state.pending).toEqual({ op: "d", count: 1 });
+    expect(r.state.prefix).toBe("f");
+    expect(r.state.count).toBe("3");
+    expect(r.state.hint).toBe("keep me");
+    expect(r.effects).toEqual([{ kind: "passThrough" }]);
   });
 });

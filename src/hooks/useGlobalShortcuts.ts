@@ -37,17 +37,20 @@ function overlayOpen(): boolean {
 function isFormFieldTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName.toLowerCase();
-  if (target.isContentEditable) return true;
-  if (target.closest('[contenteditable="true"], [contenteditable=""]')) return true;
   return tag === "input" || tag === "textarea" || tag === "select";
 }
 
 /**
- * ProseMirror WYSIWYG editor roots are contenteditable, but `edit.toggleVim`
- * is explicitly allowed there (PRD P-09=A); other inputs/editors stay excluded.
+ * `edit.toggleVim` follows PRD P-09=A: form fields stay excluded, and other
+ * contenteditable regions (`.cm-content`, non-editor contenteditable) stay
+ * excluded, while the ProseMirror WYSIWYG root and its descendants allow it.
  */
-function isProseMirrorEditorTarget(target: EventTarget | null): boolean {
-  return target instanceof Element && target.closest(".ProseMirror") !== null;
+function isToggleVimExcludedTarget(target: EventTarget | null): boolean {
+  if (isFormFieldTarget(target)) return true;
+  if (!(target instanceof Element)) return false;
+  const inContentEditable =
+    target.closest('[contenteditable="true"], [contenteditable=""]') !== null;
+  return inContentEditable && target.closest(".ProseMirror") === null;
 }
 
 function isAltOnly(e: KeyboardEvent | { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }): boolean {
@@ -277,8 +280,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
       if (!chord) return;
       if (
         hit.actionId === "edit.toggleVim" &&
-        isFormFieldTarget(e.target) &&
-        !isProseMirrorEditorTarget(e.target)
+        isToggleVimExcludedTarget(e.target)
       ) {
         return;
       }

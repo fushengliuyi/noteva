@@ -3,6 +3,7 @@ import {
   countValue,
   hasCommandModifier,
   isDigitKey,
+  isModifierOnlyKey,
   isPrintableKey,
   isSpaceKey,
   isVimRedoChord,
@@ -1262,6 +1263,11 @@ export function reduceVimKey(
   key: VimKey,
   buffer: VimBuffer,
 ): { state: VimState; effects: VimEffect[] } {
+  // Standalone modifier keydowns (real Shift/Control/etc.) pass through
+  // without touching state or showing a hint.
+  if (isModifierOnlyKey(key.key)) {
+    return { state, effects: [{ kind: "passThrough" }] };
+  }
   const next = cloneVimState(state);
   next.hint = null;
 

@@ -89,6 +89,12 @@ function typeKeys(editor: Editor, keys: string[]): void {
   for (const key of keys) press(editor, key);
 }
 
+/** Real keyboards emit a standalone Shift keydown before the shifted key. */
+function pressShifted(editor: Editor, key: string): void {
+  press(editor, "Shift", { shiftKey: true });
+  press(editor, key, { shiftKey: true });
+}
+
 function setCursor(editor: Editor, pos: number): void {
   editor.view.dispatch(
     editor.state.tr.setSelection(TextSelection.create(editor.state.doc, pos)),
@@ -602,6 +608,125 @@ describe("Normal mode editing", () => {
     expect(pushToast).toHaveBeenCalledWith(
       expect.objectContaining({ message: expect.stringContaining("暂不支持 : 命令") }),
     );
+  });
+});
+
+describe("Standalone modifier keydowns (G-1)", () => {
+  it("ignores a standalone Shift keydown without clearing pending/count or showing a hint", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    press(editor, "d");
+    expect(getVimState(editor.view)?.pending?.op).toBe("d");
+    const shiftEvent = press(editor, "Shift", { shiftKey: true });
+    expect(shiftEvent.defaultPrevented).toBe(false);
+    expect(getVimState(editor.view)?.pending?.op).toBe("d");
+    expect(getVimState(editor.view)?.hint).toBeNull();
+    expect(editor.state.doc.textContent).toBe("hello");
+    expect(pushToast).not.toHaveBeenCalled();
+
+    press(editor, "Escape");
+    press(editor, "3");
+    const countShift = press(editor, "Shift", { shiftKey: true });
+    expect(countShift.defaultPrevented).toBe(false);
+    expect(getVimState(editor.view)?.count).toBe("3");
+    expect(getVimState(editor.view)?.hint).toBeNull();
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("d$ works after the standalone Shift keydown before $", () => {
+    const { editor } = makeEditor("<p>hello world</p>");
+    setCursor(editor, 1);
+    press(editor, "d");
+    pressShifted(editor, "$");
+    expect(editor.state.doc.textContent).toBe("");
+    expect(getVimState(editor.view)?.mode).toBe("normal");
+    expect(getVimState(editor.view)?.hint).toBeNull();
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it(">> wraps a paragraph after standalone Shift keydowns before >", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    setCursor(editor, 1);
+    pressShifted(editor, ">");
+    expect(getVimState(editor.view)?.pending?.op).toBe(">");
+    pressShifted(editor, ">");
+    expect(editor.state.doc.firstChild?.type.name).toBe("blockquote");
+    expect(getVimState(editor.view)?.pending).toBeNull();
+    expect(getVimState(editor.view)?.hint).toBeNull();
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("yi( yanks the inner parenthesized text after the Shift keydown before (", () => {
+    const { editor } = makeEditor("<p>foo (bar) baz</p>");
+    setCursor(editor, 7);
+    press(editor, "y");
+    press(editor, "i");
+    pressShifted(editor, "(");
+    expect(editor.state.doc.textContent).toBe("foo (bar) baz");
+    expect(getVimState(editor.view)?.mode).toBe("normal");
+    expect(getVimState(editor.view)?.pending).toBeNull();
+    expect(getVimState(editor.view)?.hint).toBeNull();
+    expect(getVimState(editor.view)?.register).toEqual({
+      text: "bar",
+      linewise: false,
+    });
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it('di" deletes inside quotes after the Shift keydown before "', () => {
+    const { editor } = makeEditor('<p>say "hello" end</p>');
+    setCursor(editor, 8);
+    press(editor, "d");
+    press(editor, "i");
+    pressShifted(editor, '"');
+    expect(editor.state.doc.textContent).toBe('say "" end');
+    expect(getVimState(editor.view)?.mode).toBe("normal");
+    expect(getVimState(editor.view)?.pending).toBeNull();
+    expect(getVimState(editor.view)?.hint).toBeNull();
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("3G moves to the third paragraph after the Shift keydown before G", () => {
+    const { editor } = makeEditor("<p>one</p><p>two</p><p>three</p>");
+    setCursor(editor, 1);
+    press(editor, "3");
+    pressShifted(editor, "G");
+    expect(editor.state.selection.from).toBe(lastTextPosition(editor, "three"));
+    expect(getVimState(editor.view)?.hint).toBeNull();
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("2f( finds the second parenthesis after the Shift keydown before (", () => {
+    const { editor } = makeEditor("<p>a(b)c(d)e</p>");
+    setCursor(editor, 1);
+    press(editor, "2");
+    press(editor, "f");
+    pressShifted(editor, "(");
+    expect(editor.state.selection.from).toBe(6);
+    expect(getVimState(editor.view)?.hint).toBeNull();
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("a standalone Shift keydown keeps Visual mode and its selection/hint untouched", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    typeKeys(editor, ["v", "l"]);
+    const before = getVimState(editor.view);
+    expect(before?.mode).toBe("visual");
+    const from = editor.state.selection.from;
+    const to = editor.state.selection.to;
+    const shiftEvent = press(editor, "Shift", { shiftKey: true });
+    expect(shiftEvent.defaultPrevented).toBe(false);
+    const after = getVimState(editor.view);
+    expect(after?.mode).toBe("visual");
+    expect(after?.visualAnchor).toBe(before?.visualAnchor);
+    expect(editor.state.selection.from).toBe(from);
+    expect(editor.state.selection.to).toBe(to);
+    expect(after?.hint).toBeNull();
+    expect(editor.state.doc.textContent).toBe("hello");
+    expect(pushToast).not.toHaveBeenCalled();
   });
 });
 

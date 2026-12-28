@@ -12,6 +12,34 @@ export interface KeyboardEventLike {
   defaultPrevented?: boolean;
 }
 
+const MODIFIER_ONLY_KEYS = new Set([
+  "Shift",
+  "Control",
+  "Alt",
+  "Meta",
+  "AltGraph",
+  "CapsLock",
+  "OS",
+  "Super",
+  "Hyper",
+  "Fn",
+  "FnLock",
+  "NumLock",
+  "ScrollLock",
+  "Symbol",
+  "SymbolLock",
+]);
+
+/**
+ * True for standalone modifier/lock keydown events. Real keyboards deliver
+ * an independent `Shift` keydown before the shifted character keydown (e.g.
+ * `Shift` then `$`), so Vim must ignore it instead of treating it as an
+ * unknown command or clearing pending state.
+ */
+export function isModifierOnlyKey(name: string): boolean {
+  return MODIFIER_ONLY_KEYS.has(name);
+}
+
 export function normalizeVimKey(event: KeyboardEventLike): VimKey {
   const raw = event.key ?? "";
   let key = raw;

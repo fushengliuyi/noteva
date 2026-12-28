@@ -32,7 +32,7 @@ import type {
   VimLine,
   VimState,
 } from "../../core/vim/types";
-import { normalizeVimKey } from "../../core/vim/keymap";
+import { isModifierOnlyKey, normalizeVimKey } from "../../core/vim/keymap";
 import {
   recordInsertText,
   reduceVimKey,
@@ -1177,6 +1177,11 @@ export function handleVimKeyDown(
   const state = ctx.getPluginState(view);
   if (!state) return false;
   const current = state.vim;
+
+  // Real keyboards emit a standalone Shift keydown before the shifted
+  // character keydown. Leave it untouched so pending operators/counts survive
+  // and no unknown-command hint is shown.
+  if (isModifierOnlyKey(event.key)) return false;
 
   if (event.defaultPrevented) {
     const cleared = clearTransientState(current);
