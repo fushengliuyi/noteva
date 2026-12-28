@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { reduceVimKey, recordInsertText } from "./reducer";
 import {
@@ -854,6 +855,60 @@ describe("Insert mode", () => {
     expect(recordInsertText(s, "c").insertSession?.text).toBe("abc");
     expect(recordInsertText(s, "", 1).insertSession?.text).toBe("a");
     expect(recordInsertText(initial(), "x")).toEqual(initial());
+  });
+
+  it("recordInsertText applies positional edits inside the session text", () => {
+    const s: VimState = {
+      ...initial("insert"),
+      insertSession: { text: "abc", count: 1, entry: "i", startPos: 1 },
+    };
+    // Delete the middle character (start-internal deletion).
+    expect(
+      recordInsertText(s, "", 1, {
+        edits: [{ offset: 1, remove: 1, insert: "" }],
+      }).insertSession?.text,
+    ).toBe("ac");
+    // Insert in the middle without deleting.
+    expect(
+      recordInsertText(s, "X", 0, {
+        edits: [{ offset: 1, remove: 0, insert: "X" }],
+      }).insertSession?.text,
+    ).toBe("aXbc");
+    // Multiple edits in one transaction use evolving offsets.
+    expect(
+      recordInsertText(s, "", 2, {
+        edits: [
+          { offset: 0, remove: 1, insert: "" },
+          { offset: 1, remove: 1, insert: "" },
+        ],
+      }).insertSession?.text,
+    ).toBe("b");
+  });
+
+  it("recordInsertText clears the session when a deletion crosses its start", () => {
+    const s: VimState = {
+      ...initial("insert"),
+      insertSession: { text: "abc", count: 1, entry: "c", startPos: 5 },
+    };
+    // Cross-start backspace with no insertion.
+    expect(
+      recordInsertText(s, "", 1, { crossesStart: true }).insertSession?.text,
+    ).toBe("");
+    // Cross-start selection delete that also inserted text.
+    expect(
+      recordInsertText(s, "x", 3, {
+        crossesStart: true,
+        edits: [{ offset: 0, remove: 3, insert: "x" }],
+      }).insertSession?.text,
+    ).toBe("");
+    // Cross-start deletion keeps the session metadata but empties text.
+    const cleared = recordInsertText(s, "", 2, { crossesStart: true });
+    expect(cleared.insertSession).toMatchObject({
+      text: "",
+      count: 1,
+      entry: "c",
+      startPos: 5,
+    });
   });
 });
 

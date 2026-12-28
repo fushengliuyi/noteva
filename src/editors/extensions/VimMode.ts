@@ -4,8 +4,10 @@ import {
   Plugin,
   PluginKey,
   TextSelection,
+  type EditorState,
   type Transaction,
 } from "@tiptap/pm/state";
+import { liftListItem, sinkListItem } from "@tiptap/pm/schema-list";
 import type { EditorView } from "@tiptap/pm/view";
 import { closeHistory, redo as pmRedo, undo as pmUndo } from "@tiptap/pm/history";
 import { isKeyRecording } from "../../core/keyRecording";
@@ -31,7 +33,11 @@ import type {
   VimState,
 } from "../../core/vim/types";
 import { normalizeVimKey } from "../../core/vim/keymap";
-import { recordInsertText, reduceVimKey } from "../../core/vim/reducer";
+import {
+  recordInsertText,
+  reduceVimKey,
+  type InsertSessionEdit,
+} from "../../core/vim/reducer";
 import { createInitialVimState } from "../../core/vim/types";
 import { isVimRedoChord } from "../../core/vim/keymap";
 import type { BlockSelectionApi } from "../markdown/useBlockSelection";
@@ -54,6 +60,8 @@ export interface VimModeOptions {
 interface VimPluginState {
   vim: VimState;
   lastSearchQuery: string;
+  /** Position after an accidental Normal/Visual IME commit (B-11). */
+  autoInsertEnd?: number | null;
 }
 
 export const vimModePluginKey = new PluginKey<VimPluginState>("notevaVimMode");
@@ -139,26 +147,93 @@ function currentBuffer(view: EditorView, state: VimState, prefs: EditorPrefs): V
   });
 }
 
-function transactionText(tr: Transaction): { inserted: string; deleted: number } {
+interface InsertStepCandidate {
+  from?: number;
+  to?: number;
+  slice?: {
+    content: {
+      size: number;
+      textBetween: (from: number, to: number, blockSep: string, leafText: string) => string;
+    };
+  };
+}
+
+interface InsertTransactionAnalysis {
+  inserted: string;
+  deleted: number;
+  crossesStart: boolean;
+  edits: InsertSessionEdit[];
+  insertEnd: number | null;
+}
+
+/**
+ * Collect the inserted text, the positional edits relative to the Insert
+ * session start, and whether any deletion reaches before that start (§3.6).
+ */
+function analyzeInsertTransaction(
+  tr: Transaction,
+  session: { startPos: number; text: string },
+): InsertTransactionAnalysis {
+  let start = session.startPos;
+  let textLength = session.text.length;
   let inserted = "";
   let deleted = 0;
-  for (const step of tr.steps) {
-    const candidate = step as unknown as {
-      from?: number;
-      to?: number;
-      slice?: { content: { size: number; textBetween: (from: number, to: number, blockSep: string, leafText: string) => string } };
-    };
+  let crossesStart = false;
+  let insertEnd: number | null = null;
+  const edits: InsertSessionEdit[] = [];
+  const maps = tr.mapping.maps;
+  for (let i = 0; i < tr.steps.length; i += 1) {
+    const candidate = tr.steps[i] as unknown as InsertStepCandidate;
+    let from: number | null = null;
+    let to: number | null = null;
+    let ins = "";
+    let hasSlice = false;
     if (
       typeof candidate.from === "number" &&
       typeof candidate.to === "number" &&
       candidate.slice
     ) {
+      from = candidate.from;
+      to = candidate.to;
+      hasSlice = true;
       const content = candidate.slice.content;
-      inserted += content.textBetween(0, content.size, "\n", "\uFFFC");
-      deleted += candidate.to - candidate.from;
+      ins = content.textBetween(0, content.size, "\n", "\uFFFC");
+      inserted += ins;
+      deleted += Math.max(0, to - from);
+      if (to > from && from < start) {
+        crossesStart = true;
+      } else if (from >= start) {
+        const offset = from - start;
+        const delLen = Math.max(0, to - from);
+        if (offset <= textLength) {
+          if (delLen > 0 || ins) {
+            edits.push({ offset, remove: delLen, insert: ins });
+          }
+          const removed = Math.min(delLen, Math.max(0, textLength - offset));
+          textLength = textLength - removed + ins.length;
+        } else if (ins) {
+          edits.push({ offset: textLength, remove: 0, insert: ins });
+          textLength += ins.length;
+        }
+      }
+      let end = from + content.size;
+      for (let j = i + 1; j < maps.length; j += 1) {
+        end = maps[j].map(end, 1);
+      }
+      if (insertEnd === null || end > insertEnd) insertEnd = end;
+    }
+    const map = maps[i];
+    if (map) {
+      const insertionBeforeStart =
+        hasSlice &&
+        from !== null &&
+        to !== null &&
+        to === from &&
+        from < start;
+      start = map.map(start, insertionBeforeStart ? 1 : -1);
     }
   }
-  return { inserted, deleted };
+  return { inserted, deleted, crossesStart, edits, insertEnd };
 }
 
 function clearTransientState(state: VimState): VimState {
@@ -354,77 +429,69 @@ function applyListOp(
 ): { applied: boolean; cursor: number } {
   const lines = effect.lineIndexes
     .map((i) => buffer.lines[i])
-    .filter((l): l is VimLine => Boolean(l) && Boolean(l.inListItem));
+    .filter(
+      (l): l is VimLine =>
+        Boolean(l) &&
+        Boolean(l.inListItem) &&
+        l.kind !== "code_line" &&
+        l.kind !== "atom" &&
+        !l.table,
+    );
   if (lines.length === 0) return { applied: false, cursor: effect.from };
-  let applied = false;
-  let cursor = effect.from;
-  // Operate on the first (usually only) target line per transaction to keep
-  // transforms simple and within one closeHistory group.
-  for (const line of [...lines].sort((a, b) => b.from - a.from)) {
+  // One command per distinct list item (the first covered line represents it).
+  const seen = new Set<number>();
+  const items: Array<{ lineIndex: number; itemFrom: number }> = [];
+  for (const line of [...lines].sort((a, b) => a.from - b.from)) {
     const item = listItemAncestor(doc, line.from);
-    if (!item) continue;
-    const $pos = doc.resolve(clampDocPos(doc, line.from));
-    const parentDepth = item.depth - 1;
-    if (parentDepth < 1) continue;
-    const listNode = $pos.node(parentDepth);
-    const listFrom = $pos.before(parentDepth);
-    const listTo = $pos.after(parentDepth);
-    const itemIndex = $pos.index(parentDepth);
-
-    if (effect.op === ">") {
-      if (itemIndex <= 0) continue;
-      const itemNode = doc.nodeAt(item.from);
-      if (!itemNode) continue;
-      const prevNode = listNode.child(itemIndex - 1);
-      const prevFrom = item.from - prevNode.nodeSize;
-      void prevFrom;
-      const offsetInItem = line.from - item.from;
-      const newList = listNode.type.create(listNode.attrs, itemNode);
-      const prevEnd = item.from;
-      tr.delete(item.from, item.to);
-      tr.insert(prevEnd - 1, newList);
-      applied = true;
-      cursor = prevEnd - 1 + 1 + offsetInItem;
-      break;
-    } else {
-      const itemNode = doc.nodeAt(item.from);
-      if (!itemNode) continue;
-      const offsetInItem = line.from - item.from;
-      // Nested list? Lift one level into the outer list.
-      const grandDepth = parentDepth - 1;
-      let nestedList = false;
-      if (grandDepth >= 1) {
-        const parentNode = $pos.node(grandDepth);
-        nestedList =
-          parentNode.type.name === "listItem" ||
-          parentNode.type.name === "taskItem";
-      }
-      if (nestedList) {
-        const outerItemDepth = grandDepth;
-        const outerItemTo = $pos.after(outerItemDepth);
-        const onlyItem = listNode.childCount === 1;
-        const delFrom = onlyItem ? listFrom : item.from;
-        const delTo = onlyItem ? listTo : item.to;
-        tr.delete(delFrom, delTo);
-        const shiftedOuterTo = outerItemTo - (delTo - delFrom);
-        tr.insert(shiftedOuterTo, itemNode);
-        applied = true;
-        cursor = shiftedOuterTo + offsetInItem;
-        break;
-      }
-      // Top-level list item: lift its content out as sibling block(s).
-      const onlyItem = listNode.childCount === 1;
-      const delFrom = onlyItem ? listFrom : item.from;
-      const delTo = onlyItem ? listTo : item.to;
-      tr.delete(delFrom, delTo);
-      const shiftedListTo = listTo - (delTo - delFrom);
-      tr.insert(shiftedListTo, itemNode.content);
-      applied = true;
-      cursor = shiftedListTo + offsetInItem - 1;
-      break;
-    }
+    if (!item || seen.has(item.from)) continue;
+    seen.add(item.from);
+    items.push({ lineIndex: line.index, itemFrom: item.from });
   }
-  return { applied, cursor };
+  // Apply top-down (like repeated Tab/Shift+Tab). After each command the
+  // paragraph line order is unchanged, so re-locate the next target by its
+  // stable buffer line index instead of stale document coordinates.
+  items.sort((a, b) => a.itemFrom - b.itemFrom);
+  let applied = false;
+  for (const target of items) {
+    const current = buildVimBuffer(tr.doc, {
+      cursor: 0,
+      selection: { from: 0, to: 0, anchor: 0, head: 0, empty: true },
+      editable: true,
+      codeIndent: buffer.codeIndent,
+    });
+    const line = current.lines[target.lineIndex];
+    if (!line) continue;
+    const item = listItemAncestor(tr.doc, line.from);
+    if (!item) continue;
+    const selection = textSelectionAt(tr.doc, line.from);
+    const facade = {
+      doc: tr.doc,
+      selection,
+      schema: tr.doc.type.schema,
+      tr,
+    } as unknown as EditorState;
+    const itemType = item.node.type;
+    const command =
+      effect.op === ">" ? sinkListItem(itemType) : liftListItem(itemType);
+    let dispatched = false;
+    const handled = command(facade, (dispatchedTr) => {
+      if (dispatchedTr === tr) dispatched = true;
+    });
+    if (handled && dispatched) applied = true;
+  }
+  return { applied, cursor: effect.from };
+}
+
+function blockOpGroupMinFrom(
+  buffer: VimBuffer,
+  lineIndexes: number[],
+): number {
+  let min = Number.POSITIVE_INFINITY;
+  for (const index of lineIndexes) {
+    const line = buffer.lines[index];
+    if (line && line.from < min) min = line.from;
+  }
+  return Number.isFinite(min) ? min : 0;
 }
 
 function applyBlockOpToTransaction(
@@ -434,19 +501,69 @@ function applyBlockOpToTransaction(
   prefs: EditorPrefs,
   doc: ProseNode,
 ): { applied: boolean; cursor: number } {
-  const targetLines = effect.lineIndexes
-    .map((i) => buffer.lines[i])
-    .filter(Boolean);
-  if (targetLines.some((l) => l.table)) {
-    return { applied: false, cursor: effect.from };
+  // Partition the covered lines by block type (PRD §5.2/§5.3):
+  // code lines indent by codeBlockIndent; list items sink/lift; remaining
+  // quote/paragraph blocks toggle/remove blockquotes. Atoms/cells are skipped.
+  const codeIndexes: number[] = [];
+  const listIndexes: number[] = [];
+  const quoteIndexes: number[] = [];
+  for (const index of effect.lineIndexes) {
+    const line = buffer.lines[index];
+    if (!line || line.kind === "atom" || line.kind === "table_cell") continue;
+    if (line.kind === "code_line") codeIndexes.push(index);
+    else if (line.inListItem) listIndexes.push(index);
+    else quoteIndexes.push(index);
   }
-  if (effect.kindHint === "code") {
-    return applyCodeOp(tr, buffer, effect, prefs);
+  const groups: Array<{ minFrom: number; run: () => { applied: boolean; cursor: number } }> = [];
+  if (codeIndexes.length > 0) {
+    groups.push({
+      minFrom: blockOpGroupMinFrom(buffer, codeIndexes),
+      run: () =>
+        applyCodeOp(tr, buffer, { ...effect, lineIndexes: codeIndexes }, prefs),
+    });
   }
-  if (effect.kindHint === "list") {
-    return applyListOp(tr, buffer, effect, doc);
+  if (listIndexes.length > 0) {
+    groups.push({
+      minFrom: blockOpGroupMinFrom(buffer, listIndexes),
+      run: () => applyListOp(tr, buffer, { ...effect, lineIndexes: listIndexes }, doc),
+    });
   }
-  return applyQuoteOp(tr, buffer, effect, doc);
+  if (quoteIndexes.length > 0) {
+    groups.push({
+      minFrom: blockOpGroupMinFrom(buffer, quoteIndexes),
+      run: () => applyQuoteOp(tr, buffer, { ...effect, lineIndexes: quoteIndexes }, doc),
+    });
+  }
+  // Apply bottom-up by document position so the original coordinates of the
+  // remaining (earlier) groups stay valid in the shared transaction.
+  groups.sort((a, b) => b.minFrom - a.minFrom);
+  let applied = false;
+  for (const group of groups) {
+    const result = group.run();
+    if (result.applied) applied = true;
+  }
+  if (!applied) return { applied: false, cursor: effect.from };
+  // Unified §5.3 landing spot: first operable block in the coverage, at its
+  // first non-blank character.
+  const firstIndex = effect.lineIndexes.find((index) => {
+    const line = buffer.lines[index];
+    return Boolean(
+      line &&
+        line.kind !== "atom" &&
+        line.kind !== "table_cell" &&
+        !line.table,
+    );
+  });
+  if (firstIndex === undefined) return { applied: true, cursor: effect.from };
+  const rebuilt = buildVimBuffer(tr.doc, {
+    cursor: 0,
+    selection: { from: 0, to: 0, anchor: 0, head: 0, empty: true },
+    editable: true,
+    codeIndent: prefs.codeBlockIndent,
+  });
+  const firstLine = rebuilt.lines[firstIndex];
+  if (!firstLine) return { applied: true, cursor: effect.from };
+  return { applied: true, cursor: firstNonBlank(firstLine) };
 }
 
 interface DispatchResult {
@@ -866,7 +983,9 @@ function dispatchVimEffects(
         if (combined.length === 0) break;
         const lineIndex =
           buffer.lines.length > 0
-            ? lineIndexAtPosition(buffer.lines, effect.lineIndex >= 0 ? effect.lineIndex : buffer.cursor)
+            ? effect.lineIndex >= 0 && effect.lineIndex < buffer.lines.length
+              ? effect.lineIndex
+              : lineIndexAtPosition(buffer.lines, buffer.cursor)
             : -1;
         const line = lineIndex >= 0 ? buffer.lines[lineIndex] : undefined;
         if (!line || line.kind === "atom" || line.table) {
@@ -887,10 +1006,14 @@ function dispatchVimEffects(
           const parts = combined.split("\n");
           const at = clampDocPos(originalDoc, view.state.selection.head);
           tr.insertText(parts[0], at);
-          const insertAfter =
+          // The first-line insertion may sit before the original block end, so
+          // map the target position into the current document coordinates.
+          const insertAfter = tr.mapping.map(
             line.inBlockquote && !line.inListItem
               ? line.textblockTo
-              : line.blockTo;
+              : line.blockTo,
+            1,
+          );
           const nodes = parts.slice(1).map((segment) =>
             schema.nodes.paragraph.create(
               null,
@@ -900,10 +1023,23 @@ function dispatchVimEffects(
           if (nodes.length > 0) tr.insert(insertAfter, nodes);
           docChanged = true;
           const lastText = parts[parts.length - 1];
-          const cursor =
-            nodes.length > 0
-              ? clampDocPos(tr.doc, insertAfter + 1 + Math.max(0, lastText.length - 1))
-              : clampDocPos(tr.doc, at + parts[0].length - 1);
+          let cursor: number;
+          if (nodes.length > 0) {
+            // Last inserted paragraph starts after every earlier inserted
+            // paragraph; its content begins one position further.
+            const lastBlockStart =
+              insertAfter +
+              1 +
+              nodes
+                .slice(0, -1)
+                .reduce((sum, node) => sum + node.nodeSize, 0);
+            cursor = clampDocPos(
+              tr.doc,
+              lastBlockStart + (lastText.length > 0 ? lastText.length - 1 : 0),
+            );
+          } else {
+            cursor = clampDocPos(tr.doc, at + parts[0].length - 1);
+          }
           setSelection(textSelectionAt(tr.doc, cursor));
           finalCursor = cursor;
         }
@@ -982,7 +1118,11 @@ function dispatchVimEffects(
     );
     if (undoCount > 0) {
       for (let i = 0; i < undoCount; i += 1) {
-        const ok = pmUndo(view.state, (historyTr) => view.dispatch(historyTr));
+        const ok = pmUndo(view.state, (historyTr) =>
+          view.dispatch(
+            historyTr.setMeta(vimModePluginKey, { lastSearchQuery }),
+          ),
+        );
         if (!ok) {
           if (i === 0) showVimHint("没有可撤销的操作");
           break;
@@ -991,7 +1131,11 @@ function dispatchVimEffects(
     }
     if (redoCount > 0) {
       for (let i = 0; i < redoCount; i += 1) {
-        const ok = pmRedo(view.state, (historyTr) => view.dispatch(historyTr));
+        const ok = pmRedo(view.state, (historyTr) =>
+          view.dispatch(
+            historyTr.setMeta(vimModePluginKey, { lastSearchQuery }),
+          ),
+        );
         if (!ok) {
           if (i === 0) showVimHint("没有可重做的操作");
           break;
@@ -1091,7 +1235,7 @@ class VimModePluginView {
   private unsubscribePrefs: (() => void) | null = null;
   private lastEnabled: boolean;
   private scheduledReset = false;
-  private initialPublishPending = true;
+  private documentListenerRegistered = false;
   private readonly onFocusIn = () => {
     const query = this.options.findActions?.getQuery?.().trim() ?? "";
     const state = pluginStateOf(this.view);
@@ -1102,7 +1246,7 @@ class VimModePluginView {
         }),
       );
     }
-    this.syncDom(true);
+    this.syncDom();
   };
   private readonly onFocusOut = (event: FocusEvent) => {
     const related = event.relatedTarget as Node | null;
@@ -1145,21 +1289,26 @@ class VimModePluginView {
     view.dom.addEventListener("focusout", this.onFocusOut as EventListener);
     view.dom.addEventListener("mousedown", this.onMouseDown);
     view.dom.addEventListener("keydown", this.onKeyDownCapture, true);
-    document.addEventListener("keydown", this.onDocumentKeyDownCapture, true);
-    // Avoid publishing to the global status store while the host editor is
-    // still rendering; publish the initial Normal badge on the next macrotask.
-    this.syncDom(false);
-    setTimeout(() => {
-      this.initialPublishPending = false;
-      if (this.view.isDestroyed) return;
-      this.syncDom(true);
-    }, 0);
+    this.setDocumentListener(this.lastEnabled);
+    this.syncDom();
+  }
+
+  /** B-18: only register the document-level capture listener while enabled. */
+  private setDocumentListener(enabled: boolean): void {
+    if (enabled === this.documentListenerRegistered) return;
+    this.documentListenerRegistered = enabled;
+    if (enabled) {
+      document.addEventListener("keydown", this.onDocumentKeyDownCapture, true);
+    } else {
+      document.removeEventListener("keydown", this.onDocumentKeyDownCapture, true);
+    }
   }
 
   private onPrefsChanged(prefs: EditorPrefs): void {
     const enabled = prefs.vimMode;
     if (enabled === this.lastEnabled) return;
     this.lastEnabled = enabled;
+    this.setDocumentListener(enabled);
     const next = createInitialVimState("normal");
     const state = pluginStateOf(this.view);
     if (state) {
@@ -1174,7 +1323,7 @@ class VimModePluginView {
       delete this.view.dom.dataset.vimMode;
       clearVimModeStatus(this.editorId);
     } else {
-      this.syncDom(true);
+      this.syncDom();
     }
   }
 
@@ -1217,7 +1366,7 @@ class VimModePluginView {
     });
   }
 
-  syncDom(publish = false): void {
+  syncDom(): void {
     if (this.view.isDestroyed) return;
     const enabled = this.options.getPrefs().vimMode && this.view.editable;
     const state = pluginStateOf(this.view)?.vim;
@@ -1238,14 +1387,15 @@ class VimModePluginView {
       this.scheduleResetIfVisual();
       return;
     }
-    if (publish || (!this.initialPublishPending && this.view.hasFocus())) {
+    // B-17 / §6.3: only the focused pane publishes to the global badge.
+    if (this.view.hasFocus()) {
       setVimModeStatus(this.editorId, state.mode);
     }
   }
 
   update(view: EditorView): void {
     if (view !== this.view) return;
-    this.syncDom(false);
+    this.syncDom();
   }
 
   destroy(): void {
@@ -1255,7 +1405,7 @@ class VimModePluginView {
     this.view.dom.removeEventListener("focusout", this.onFocusOut as EventListener);
     this.view.dom.removeEventListener("mousedown", this.onMouseDown);
     this.view.dom.removeEventListener("keydown", this.onKeyDownCapture, true);
-    document.removeEventListener("keydown", this.onDocumentKeyDownCapture, true);
+    this.setDocumentListener(false);
     delete this.view.dom.dataset.vimMode;
     clearVimModeStatus(this.editorId);
   }
@@ -1278,6 +1428,7 @@ export const VimMode = Extension.create<VimModeOptions>({
         init: () => ({
           vim: createInitialVimState("normal"),
           lastSearchQuery: "",
+          autoInsertEnd: null,
         }),
         apply(tr, prev) {
           let next = prev;
@@ -1291,30 +1442,99 @@ export const VimMode = Extension.create<VimModeOptions>({
             if (options.getPrefs().vimMode) {
               const vim = next.vim;
               if (vim.mode === "insert") {
-                const { inserted, deleted } = transactionText(tr);
-                if (inserted || deleted > 0) {
-                  next = {
-                    ...next,
-                    vim: recordInsertText(vim, inserted, deleted),
-                  };
+                if (vim.insertSession) {
+                  const analysis = analyzeInsertTransaction(tr, vim.insertSession);
+                  if (
+                    analysis.inserted ||
+                    analysis.deleted > 0 ||
+                    analysis.crossesStart
+                  ) {
+                    next = {
+                      ...next,
+                      vim: recordInsertText(
+                        vim,
+                        analysis.inserted,
+                        analysis.deleted,
+                        {
+                          crossesStart: analysis.crossesStart,
+                          edits: analysis.edits,
+                        },
+                      ),
+                    };
+                  }
                 }
               } else {
-                const cleared = clearTransientState(vim);
-                const visual =
-                  cleared.mode === "visual" || cleared.mode === "visual-line";
-                next = {
-                  ...next,
-                  vim: {
-                    ...cleared,
-                    mode: visual ? "normal" : cleared.mode,
-                    visualAnchor: visual ? null : cleared.visualAnchor,
-                  },
-                };
+                const analysis = analyzeInsertTransaction(tr, {
+                  startPos: tr.selection.from,
+                  text: "",
+                });
+                const hasTextChange =
+                  analysis.inserted.length > 0 || analysis.deleted > 0;
+                // B-11: an accidental IME commit inserts/deletes text through a
+                // non-Vim transaction while Normal/Visual switches to Insert
+                // with the cursor after the committed text. Mark-only/toolbar
+                // transactions and programmatic content replacement stay on
+                // B-23 rule 2 (clear pending, Visual exits to Normal).
+                if (hasTextChange && !tr.getMeta("preventUpdate")) {
+                  const cleared = clearTransientState(vim);
+                  const commitEnd = clampDocPos(
+                    tr.doc,
+                    Math.max(tr.selection.from, analysis.insertEnd ?? 0),
+                  );
+                  next = {
+                    ...next,
+                    autoInsertEnd: commitEnd,
+                    vim: {
+                      ...cleared,
+                      mode: "insert",
+                      pending: null,
+                      prefix: null,
+                      count: "",
+                      visualAnchor: null,
+                      hint: null,
+                      insertSession: {
+                        text: "",
+                        count: 1,
+                        entry: vim.insertSession?.entry ?? "i",
+                        startPos: commitEnd,
+                      },
+                    },
+                  };
+                } else {
+                  const cleared = clearTransientState(vim);
+                  const visual =
+                    cleared.mode === "visual" ||
+                    cleared.mode === "visual-line";
+                  next = {
+                    ...next,
+                    vim: {
+                      ...cleared,
+                      mode: visual ? "normal" : cleared.mode,
+                      visualAnchor: visual ? null : cleared.visualAnchor,
+                    },
+                  };
+                }
               }
             }
           }
           return next;
         },
+      },
+      appendTransaction(_trs, _oldState, newState) {
+        // B-11: the auto-switch marks the position after the committed text;
+        // make sure the selection lands there even if the foreign transaction
+        // did not map its selection to the insertion end.
+        const state = vimModePluginKey.getState(newState);
+        const target = state?.autoInsertEnd;
+        if (target === null || target === undefined) return null;
+        const clamped = clampDocPos(newState.doc, target);
+        const clear = newState.tr.setMeta(vimModePluginKey, {
+          autoInsertEnd: null,
+        });
+        if (!newState.selection.empty || newState.selection.from !== clamped) {
+          return clear.setSelection(textSelectionAt(newState.doc, clamped));
+        }
+        return clear;
       },
       view(editorView) {
         return new VimModePluginView(editorView, options);

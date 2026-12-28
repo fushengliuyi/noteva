@@ -9,6 +9,12 @@ import {
   type EditorPrefs,
   type EditorPrefsSource,
 } from "../../core/editorPrefs";
+import { EditorPrefsStore } from "../../core/editorPrefsStore";
+import { tiptapJsonToMarkdown } from "../../core/markdownCodec";
+import {
+  getVimStatusSnapshot,
+  resetVimStatusStoreForTests,
+} from "../../core/vimStatusStore";
 import {
   buildEditorConfig,
   type EditorConfigContext,
@@ -581,5 +587,68 @@ describe("editorConfig Vim format and structural key routing (#49)", () => {
     editor.view.dispatch(editor.view.state.tr.insertText("/"));
     expect(editor.state.doc.textContent).toBe("/hello");
     expect(context.ctx.slash.openSlashFromTrigger).toHaveBeenCalled();
+  });
+
+  it("AC-12: toggling vimMode on and off keeps serialized Markdown bytes and dirty state unchanged", async () => {
+    resetVimStatusStoreForTests();
+    let persisted: EditorPrefs = { ...DEFAULT_EDITOR_PREFS, vimMode: false };
+    const store = new EditorPrefsStore({
+      initialPrefs: persisted,
+      io: {
+        getPrefs: async () => persisted,
+        setPrefs: async (prefs) => {
+          persisted = prefs;
+          return prefs;
+        },
+      },
+      onChange: () => {},
+    });
+    const context = makeContext({
+      body: "# Title\n\n- one\n- two\n\n> quote",
+      prefs: store,
+    });
+    context.ctx.editorId = "ac12-editor";
+    let dirty = false;
+    const emit = vi.fn(() => {
+      dirty = true;
+    });
+    context.ctx.emitRef.current = emit;
+    const editor = mountConfigEditor(context.ctx);
+    await Promise.resolve();
+    const before = tiptapJsonToMarkdown(editor.getJSON());
+    const dirtyBefore = dirty;
+    const emitBefore = emit.mock.calls.length;
+    expect(editor.view.dom.dataset.vimMode).toBeUndefined();
+    expect(getVimStatusSnapshot()).toEqual({ editorId: null, mode: null });
+
+    vi.spyOn(editor.view, "hasFocus").mockReturnValue(true);
+    editor.view.dom.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    await store.update({ vimMode: true });
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "ac12-editor",
+      mode: "normal",
+    });
+
+    // Moves and mode changes that do not modify the document.
+    editor.view.dispatch(
+      editor.view.state.tr.setSelection(
+        TextSelection.create(editor.view.state.doc, 1),
+      ),
+    );
+    press(editor, "l");
+    press(editor, "v");
+    press(editor, "l");
+    press(editor, "Escape");
+    expect(tiptapJsonToMarkdown(editor.getJSON())).toBe(before);
+    expect(dirty).toBe(dirtyBefore);
+    expect(emit.mock.calls.length).toBe(emitBefore);
+
+    await store.update({ vimMode: false });
+    expect(editor.view.dom.dataset.vimMode).toBeUndefined();
+    expect(getVimStatusSnapshot()).toEqual({ editorId: null, mode: null });
+    expect(tiptapJsonToMarkdown(editor.getJSON())).toBe(before);
+    expect(dirty).toBe(dirtyBefore);
+    expect(emit.mock.calls.length).toBe(emitBefore);
   });
 });

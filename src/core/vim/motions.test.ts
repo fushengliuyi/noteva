@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { computeMotion, charClassAt, isVimWordChar } from "./motions";
 import { buildVimBuffer, lineAt, lineIndexAtPosition } from "./buffer";

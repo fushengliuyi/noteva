@@ -42,6 +42,14 @@ function isFormFieldTarget(target: EventTarget | null): boolean {
   return tag === "input" || tag === "textarea" || tag === "select";
 }
 
+/**
+ * ProseMirror WYSIWYG editor roots are contenteditable, but `edit.toggleVim`
+ * is explicitly allowed there (PRD P-09=A); other inputs/editors stay excluded.
+ */
+function isProseMirrorEditorTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest(".ProseMirror") !== null;
+}
+
 function isAltOnly(e: KeyboardEvent | { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }): boolean {
   return Boolean(e.altKey) && !e.ctrlKey && !e.metaKey && !e.shiftKey;
 }
@@ -267,7 +275,13 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
       if (!hit || !("actionId" in hit)) return;
       const chord = chordFromEvent(e);
       if (!chord) return;
-      if (hit.actionId === "edit.toggleVim" && isFormFieldTarget(e.target)) return;
+      if (
+        hit.actionId === "edit.toggleVim" &&
+        isFormFieldTarget(e.target) &&
+        !isProseMirrorEditorTarget(e.target)
+      ) {
+        return;
+      }
       if (!chordHasModifier(chord) && isFormFieldTarget(e.target)) return;
       e.preventDefault();
       const def = getAction(hit.actionId);

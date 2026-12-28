@@ -719,7 +719,7 @@ describe("useGlobalShortcuts keybinding runtime", () => {
     expect(deps.toggleVimMode).toHaveBeenCalledTimes(1);
   });
 
-  it("ignores Mod+Alt+V while typing in form fields or contenteditable", async () => {
+  it("ignores Mod+Alt+V in form fields and non-editor contenteditable", async () => {
     const deps = await mountShortcuts();
     const input = document.createElement("input");
     const textarea = document.createElement("textarea");
@@ -728,8 +728,13 @@ describe("useGlobalShortcuts keybinding runtime", () => {
     editable.setAttribute("contenteditable", "true");
     const nested = document.createElement("span");
     editable.appendChild(nested);
-    document.body.append(input, textarea, select, editable);
-    for (const target of [input, textarea, select, nested]) {
+    const cmContent = document.createElement("div");
+    cmContent.className = "cm-content";
+    cmContent.setAttribute("contenteditable", "true");
+    const cmNested = document.createElement("span");
+    cmContent.appendChild(cmNested);
+    document.body.append(input, textarea, select, editable, cmContent);
+    for (const target of [input, textarea, select, nested, cmNested]) {
       clearMocks(deps);
       const event = press(
         { key: "v", code: "KeyV", ctrlKey: true, altKey: true },
@@ -739,6 +744,31 @@ describe("useGlobalShortcuts keybinding runtime", () => {
       expect(event.defaultPrevented, target.tagName).toBe(false);
       expect(deps.toggleVimMode).not.toHaveBeenCalled();
     }
+    editable.remove();
+    cmContent.remove();
+  });
+
+  it("toggles Vim mode on Mod+Alt+V inside a ProseMirror editor", async () => {
+    const deps = await mountShortcuts();
+    const root = document.createElement("div");
+    root.className = "ProseMirror";
+    root.setAttribute("contenteditable", "true");
+    const paragraph = document.createElement("p");
+    const nested = document.createElement("span");
+    paragraph.appendChild(nested);
+    root.appendChild(paragraph);
+    document.body.append(root);
+    for (const target of [root, paragraph, nested]) {
+      clearMocks(deps);
+      const event = press(
+        { key: "v", code: "KeyV", ctrlKey: true, altKey: true },
+        target,
+      );
+      await flushAsync();
+      expect(event.defaultPrevented, target.tagName).toBe(true);
+      expect(deps.toggleVimMode).toHaveBeenCalledTimes(1);
+    }
+    root.remove();
   });
 
   it("keeps other global shortcuts working inside form fields", async () => {

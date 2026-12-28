@@ -99,6 +99,30 @@ function insertText(editor: Editor, text: string): void {
   editor.view.dispatch(editor.state.tr.insertText(text));
 }
 
+function focusEditor(editor: Editor): void {
+  vi.spyOn(editor.view, "hasFocus").mockReturnValue(true);
+  editor.view.dom.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+}
+
+function lastTextPosition(editor: Editor, text: string): number {
+  let pos = -1;
+  editor.state.doc.descendants((node, p) => {
+    if (node.isText && node.text) {
+      const index = node.text.lastIndexOf(text);
+      if (index >= 0) pos = p + index;
+    }
+  });
+  return pos;
+}
+
+function paragraphTexts(editor: Editor): string[] {
+  const texts: string[] = [];
+  editor.state.doc.forEach((node) => {
+    texts.push(node.textContent);
+  });
+  return texts;
+}
+
 describe("VimMode extension basics", () => {
   it("is inert when vimMode pref is off", () => {
     const { editor } = makeEditor("<p>hello</p>", { vimMode: false });
@@ -109,10 +133,10 @@ describe("VimMode extension basics", () => {
     expect(editor.state.doc.textContent).toBe("hello");
   });
 
-  it("initializes in Normal and publishes the badge mode when focused", async () => {
+  it("initializes in Normal and publishes the badge mode when focused", () => {
     const { editor } = makeEditor("<p>hello</p>");
     expect(editor.view.dom.dataset.vimMode).toBe("normal");
-    await flushInitialStatus();
+    focusEditor(editor);
     expect(getVimStatusSnapshot()).toEqual({
       editorId: "test-editor",
       mode: "normal",
@@ -157,6 +181,88 @@ describe("VimMode extension basics", () => {
     editor.view.dom.dispatchEvent(code229);
     expect(code229.defaultPrevented).toBe(false);
     expect(editor.state.doc.textContent).toBe("hello");
+  });
+});
+
+describe("Non-Vim transactions (B-11/B-23)", () => {
+  it("auto-switches to Insert from Normal on a doc-changing transaction and places the cursor after the commit", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    const tr = editor.state.tr.insertText("你", 1);
+    tr.setSelection(TextSelection.create(tr.doc, 1));
+    editor.view.dispatch(tr);
+    expect(editor.state.doc.textContent).toBe("你hello");
+    expect(getVimState(editor.view)?.mode).toBe("insert");
+    expect(editor.state.selection.from).toBe(2);
+    expect(editor.view.dom.dataset.vimMode).toBe("insert");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "test-editor",
+      mode: "insert",
+    });
+    press(editor, "Escape");
+    expect(getVimState(editor.view)?.mode).toBe("normal");
+    expect(editor.state.selection.from).toBe(1);
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "test-editor",
+      mode: "normal",
+    });
+  });
+
+  it("auto-switches to Insert from Visual, clears transients, and places the cursor after the commit", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    typeKeys(editor, ["v", "l"]);
+    expect(getVimState(editor.view)?.mode).toBe("visual");
+    const tr = editor.state.tr.insertText("你");
+    tr.setSelection(TextSelection.create(tr.doc, 1));
+    editor.view.dispatch(tr);
+    expect(editor.state.doc.textContent).toBe("你llo");
+    const state = getVimState(editor.view);
+    expect(state?.mode).toBe("insert");
+    expect(state?.pending).toBeNull();
+    expect(state?.prefix).toBeNull();
+    expect(state?.count).toBe("");
+    expect(state?.visualAnchor).toBeNull();
+    expect(editor.state.selection.from).toBe(2);
+    expect(editor.view.dom.dataset.vimMode).toBe("insert");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "test-editor",
+      mode: "insert",
+    });
+    press(editor, "Escape");
+    expect(getVimState(editor.view)?.mode).toBe("normal");
+  });
+
+  it("does not switch mode for non-Vim transactions that do not change the document", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    editor.view.dispatch(
+      editor.state.tr.setSelection(TextSelection.create(editor.state.doc, 2)),
+    );
+    expect(getVimState(editor.view)?.mode).toBe("normal");
+    expect(editor.state.selection.from).toBe(2);
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "test-editor",
+      mode: "normal",
+    });
+
+    press(editor, "v");
+    editor.view.dispatch(
+      editor.state.tr.setSelection(TextSelection.create(editor.state.doc, 1, 3)),
+    );
+    expect(getVimState(editor.view)?.mode).toBe("visual");
+    expect(editor.state.selection.from).toBe(1);
+    expect(editor.state.selection.to).toBe(3);
+    expect(editor.view.dom.dataset.vimMode).toBe("visual");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "test-editor",
+      mode: "visual",
+    });
   });
 });
 
@@ -405,6 +511,217 @@ describe("Insert mode", () => {
   });
 });
 
+describe("Dot repeat of multi-line insert text (§3.6/F-5)", () => {
+  function recordInsertLines(editor: Editor, lines: string[]): void {
+    setCursor(editor, 1);
+    press(editor, "i");
+    lines.forEach((line, index) => {
+      if (line) insertText(editor, line);
+      if (index < lines.length - 1) press(editor, "Enter");
+    });
+    press(editor, "Escape");
+  }
+
+  function replayOnTarget(): Editor {
+    const { editor } = makeEditor("<p>src</p><p>target</p>");
+    return editor;
+  }
+
+  it("replays 2 lines and leaves the cursor on the last inserted character", () => {
+    const editor = replayOnTarget();
+    recordInsertLines(editor, ["a", "b"]);
+    expect(getVimState(editor.view)?.lastChange).toEqual({
+      kind: "insert",
+      text: "a\nb",
+      newlineSplit: true,
+    });
+    setCursor(editor, lastTextPosition(editor, "target"));
+    press(editor, ".");
+    expect(paragraphTexts(editor)).toEqual(["a", "bsrc", "atarget", "b"]);
+    expect(editor.state.selection.from).toBe(lastTextPosition(editor, "b"));
+  });
+
+  it("replays 3 lines and leaves the cursor on the last inserted character", () => {
+    const editor = replayOnTarget();
+    recordInsertLines(editor, ["a", "b", "c"]);
+    setCursor(editor, lastTextPosition(editor, "target"));
+    press(editor, ".");
+    expect(paragraphTexts(editor)).toEqual([
+      "a",
+      "b",
+      "csrc",
+      "atarget",
+      "b",
+      "c",
+    ]);
+    expect(editor.state.selection.from).toBe(lastTextPosition(editor, "c"));
+  });
+
+  it("replays 4 lines and leaves the cursor on the last inserted character", () => {
+    const editor = replayOnTarget();
+    recordInsertLines(editor, ["a", "b", "c", "d"]);
+    setCursor(editor, lastTextPosition(editor, "target"));
+    press(editor, ".");
+    expect(paragraphTexts(editor)).toEqual([
+      "a",
+      "b",
+      "c",
+      "dsrc",
+      "atarget",
+      "b",
+      "c",
+      "d",
+    ]);
+    expect(editor.state.selection.from).toBe(lastTextPosition(editor, "d"));
+  });
+
+  it("handles an empty trailing line with a safe cursor position", () => {
+    const editor = replayOnTarget();
+    recordInsertLines(editor, ["a", "b", ""]);
+    setCursor(editor, lastTextPosition(editor, "target"));
+    press(editor, ".");
+    expect(paragraphTexts(editor)).toEqual([
+      "a",
+      "b",
+      "src",
+      "atarget",
+      "b",
+      "",
+    ]);
+    expect(editor.state.doc.lastChild?.textContent).toBe("");
+    expect(editor.state.selection.from).toBe(editor.state.doc.content.size - 1);
+  });
+
+  it("counted 2. repeats the multi-line insert text twice with the cursor on the last line", () => {
+    const editor = replayOnTarget();
+    recordInsertLines(editor, ["a", "b", "c"]);
+    setCursor(editor, lastTextPosition(editor, "target"));
+    typeKeys(editor, ["2", "."]);
+    expect(paragraphTexts(editor)).toEqual([
+      "a",
+      "b",
+      "csrc",
+      "atarget",
+      "b",
+      "ca",
+      "b",
+      "c",
+    ]);
+    expect(editor.state.selection.from).toBe(lastTextPosition(editor, "c"));
+  });
+
+  it("counted 3. repeats a 2-line insert text three times", () => {
+    const editor = replayOnTarget();
+    recordInsertLines(editor, ["a", "b"]);
+    setCursor(editor, lastTextPosition(editor, "target"));
+    typeKeys(editor, ["3", "."]);
+    expect(paragraphTexts(editor)).toEqual([
+      "a",
+      "bsrc",
+      "atarget",
+      "ba",
+      "ba",
+      "b",
+    ]);
+    expect(editor.state.selection.from).toBe(lastTextPosition(editor, "b"));
+  });
+});
+
+describe("Insert session text tracking (§3.6/F-6)", () => {
+  const sessionText = (editor: Editor) =>
+    getVimState(editor.view)?.insertSession?.text;
+
+  it("keeps the session text when deleting an internal character and inserting at the cursor", () => {
+    const { editor } = makeEditor("<p>abc</p>");
+    setCursor(editor, 1);
+    press(editor, "i");
+    insertText(editor, "XYZ");
+    expect(editor.state.doc.textContent).toBe("XYZabc");
+    expect(sessionText(editor)).toBe("XYZ");
+    // Delete the middle character Y (start-internal, not a tail deletion).
+    editor.view.dispatch(editor.state.tr.delete(2, 3));
+    expect(sessionText(editor)).toBe("XZ");
+    insertText(editor, "Q");
+    expect(editor.state.doc.textContent).toBe("XZQabc");
+    expect(sessionText(editor)).toBe("XZQ");
+    press(editor, "Escape");
+    expect(getVimState(editor.view)?.lastChange).toEqual({
+      kind: "insert",
+      text: "XZQ",
+      newlineSplit: false,
+    });
+  });
+
+  it("trims the session text on a tail Backspace-style delete", () => {
+    const { editor } = makeEditor("<p>abc</p>");
+    setCursor(editor, 1);
+    press(editor, "i");
+    insertText(editor, "XY");
+    editor.view.dispatch(editor.state.tr.delete(2, 3));
+    expect(editor.state.doc.textContent).toBe("Xabc");
+    expect(sessionText(editor)).toBe("X");
+    press(editor, "Escape");
+    expect(getVimState(editor.view)?.lastChange).toEqual({
+      kind: "insert",
+      text: "X",
+      newlineSplit: false,
+    });
+  });
+
+  it("clears the session text when a Backspace-style delete crosses the session start", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    setCursor(editor, 3);
+    press(editor, "i");
+    insertText(editor, "XY");
+    // Delete the character before the session start (position 3).
+    editor.view.dispatch(editor.state.tr.delete(2, 3));
+    expect(sessionText(editor)).toBe("");
+    press(editor, "Escape");
+    expect(getVimState(editor.view)?.lastChange).toBeNull();
+  });
+
+  it("clears the session text when a selection delete crosses the session start", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    setCursor(editor, 3);
+    press(editor, "i");
+    insertText(editor, "XY");
+    // Selection starts before the session start and covers session text too.
+    editor.view.dispatch(editor.state.tr.delete(1, 4));
+    expect(editor.state.doc.textContent).toBe("Yllo");
+    expect(sessionText(editor)).toBe("");
+    press(editor, "Escape");
+    expect(getVimState(editor.view)?.lastChange).toBeNull();
+  });
+
+  it("ciw + typing + cross-start Backspace + Esc records an empty insertText so dot only deletes", () => {
+    const { editor } = makeEditor("<p>foo bar qux</p>");
+    setCursor(editor, 5);
+    typeKeys(editor, ["c", "i", "w"]);
+    expect(editor.state.doc.textContent).toBe("foo  qux");
+    insertText(editor, "baz");
+    expect(editor.state.doc.textContent).toBe("foo baz qux");
+    expect(sessionText(editor)).toBe("baz");
+    // Backspace over the space before baz crosses the session start (5).
+    editor.view.dispatch(editor.state.tr.delete(4, 5));
+    expect(editor.state.doc.textContent).toBe("foobaz qux");
+    expect(sessionText(editor)).toBe("");
+    press(editor, "Escape");
+    expect(getVimState(editor.view)?.lastChange).toMatchObject({
+      kind: "operator",
+      op: "c",
+      target: { type: "textObject", spec: "iw" },
+      insertText: "",
+    });
+    const quxPos = lastTextPosition(editor, "qux");
+    expect(quxPos).toBeGreaterThan(0);
+    setCursor(editor, quxPos);
+    press(editor, ".");
+    expect(editor.state.doc.textContent).toBe("foobaz ");
+    expect(getVimState(editor.view)?.mode).toBe("normal");
+    expect(editor.state.selection.from).toBe(8);
+  });
+});
+
 describe("Visual mode", () => {
   it("v selects characters and d deletes the selection", () => {
     const { editor } = makeEditor("<p>hello</p>");
@@ -484,12 +801,94 @@ describe("Block operations", () => {
     expect(editor.state.doc.firstChild?.type.name).toBe("bulletList");
   });
 
-  it("> < on a mixed selection is a no-op with hint", () => {
-    const { editor } = makeEditor("<p>hello</p>");
+  it("Vj> indents every covered list item in one transaction and Vj< lifts them back", () => {
+    const { editor } = makeEditor(
+      "<ul><li><p>one</p></li><li><p>two</p></li><li><p>three</p></li></ul>",
+    );
+    const initial = JSON.stringify(editor.state.doc.toJSON());
+    setCursor(editor, 10);
+    typeKeys(editor, ["V", "j", ">"]);
+    const list = editor.state.doc.firstChild!;
+    expect(list.type.name).toBe("bulletList");
+    expect(list.childCount).toBe(1);
+    const firstItem = list.child(0);
+    expect(firstItem.textContent).toBe("onetwothree");
+    const nested = firstItem.child(1);
+    expect(nested.type.name).toBe("bulletList");
+    expect(nested.childCount).toBe(2);
+    expect(nested.child(0).textContent).toBe("two");
+    expect(nested.child(1).textContent).toBe("three");
+    // First covered block (two), first non-blank character.
+    expect(editor.state.selection.from).toBe(10);
+    expect(getVimState(editor.view)?.mode).toBe("normal");
+
+    // One transaction -> one undo step restores the original list.
+    press(editor, "u");
+    expect(JSON.stringify(editor.state.doc.toJSON())).toBe(initial);
+    press(editor, "r", { metaKey: true, altKey: true });
+    expect(editor.state.doc.firstChild?.firstChild?.childCount).toBe(2);
+
+    setCursor(editor, lastTextPosition(editor, "two"));
+    typeKeys(editor, ["V", "j", "<"]);
+    expect(editor.state.doc.firstChild?.type.name).toBe("bulletList");
+    expect(editor.state.doc.firstChild?.childCount).toBe(3);
+    expect(initial).toBe(JSON.stringify(editor.state.doc.toJSON()));
+    expect(editor.state.selection.from).toBe(10);
+  });
+
+  it("Normal >j covers multiple list items", () => {
+    const { editor } = makeEditor(
+      "<ul><li><p>one</p></li><li><p>two</p></li><li><p>three</p></li></ul>",
+    );
+    setCursor(editor, 11);
+    typeKeys(editor, [">", "j"]);
+    const list = editor.state.doc.firstChild!;
+    expect(list.childCount).toBe(1);
+    expect(list.child(0).textContent).toBe("onetwothree");
+    expect(list.child(0).child(1).type.name).toBe("bulletList");
+    expect(list.child(0).child(1).childCount).toBe(2);
+    expect(editor.state.selection.from).toBe(10);
+  });
+
+  it("2>> and 2<< operate on multiple list lines in one transaction", () => {
+    const { editor } = makeEditor(
+      "<ul><li><p>one</p></li><li><p>two</p></li><li><p>three</p></li></ul>",
+    );
+    const initial = JSON.stringify(editor.state.doc.toJSON());
+    setCursor(editor, 11);
+    typeKeys(editor, ["2", ">", ">"]);
+    const list = editor.state.doc.firstChild!;
+    expect(list.childCount).toBe(1);
+    expect(list.child(0).child(1).type.name).toBe("bulletList");
+    expect(list.child(0).child(1).childCount).toBe(2);
+    expect(editor.state.selection.from).toBe(10);
+    typeKeys(editor, ["2", "<", "<"]);
+    expect(JSON.stringify(editor.state.doc.toJSON())).toBe(initial);
+    expect(editor.state.selection.from).toBe(10);
+  });
+
+  it("> on a mixed paragraph + list selection applies quote and list groups together", () => {
+    const { editor } = makeEditor(
+      "<p>q</p><ul><li><p>one</p></li><li><p>two</p></li><li><p>three</p></li></ul>",
+    );
+    const initial = JSON.stringify(editor.state.doc.toJSON());
     setCursor(editor, 1);
-    typeKeys(editor, ["<", "<"]);
-    expect(editor.state.doc.firstChild?.type.name).toBe("paragraph");
-    expect(editor.state.doc.textContent).toBe("hello");
+    typeKeys(editor, ["V", "j", "j", "j", ">"]);
+    expect(editor.state.doc.childCount).toBe(2);
+    const quote = editor.state.doc.child(0);
+    expect(quote.type.name).toBe("blockquote");
+    expect(quote.textContent).toBe("q");
+    const list = editor.state.doc.child(1);
+    expect(list.type.name).toBe("bulletList");
+    expect(list.childCount).toBe(1);
+    expect(list.child(0).textContent).toBe("onetwothree");
+    expect(list.child(0).child(1).type.name).toBe("bulletList");
+    expect(list.child(0).child(1).childCount).toBe(2);
+    // First covered block is the paragraph; first non-blank inside the quote.
+    expect(editor.state.selection.from).toBe(2);
+    expect(getVimState(editor.view)?.mode).toBe("normal");
+    press(editor, "u");
+    expect(JSON.stringify(editor.state.doc.toJSON())).toBe(initial);
   });
 
   it(">> and << operate on code lines using codeBlockIndent", () => {
@@ -702,14 +1101,189 @@ describe("Preferences and focus", () => {
     expect(getVimStatusSnapshot().mode).toBe("insert");
   });
 
-  it("unmounting clears the Vim status", async () => {
+  it("unmounting clears the Vim status", () => {
     const { editor } = makeEditor("<p>hello</p>");
-    await flushInitialStatus();
+    focusEditor(editor);
     expect(getVimStatusSnapshot().mode).toBe("normal");
     editor.destroy();
     editors.splice(editors.indexOf(editor), 1);
     (editor.options.element as HTMLElement).remove();
     expect(getVimStatusSnapshot()).toEqual({ editorId: null, mode: null });
+  });
+
+  it("does not publish the badge on an unfocused mount and publishes on focus", () => {
+    const { editor } = makeEditor(
+      "<p>hello</p>",
+      {},
+      { editorId: "unfocused" },
+    );
+    expect(getVimStatusSnapshot()).toEqual({ editorId: null, mode: null });
+    focusEditor(editor);
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "unfocused",
+      mode: "normal",
+    });
+  });
+
+  it("publishes only the focused pane across two editors", () => {
+    const a = makeEditor("<p>alpha</p>", {}, { editorId: "pane-a" });
+    const b = makeEditor("<p>beta</p>", {}, { editorId: "pane-b" });
+    const aFocus = vi.spyOn(a.editor.view, "hasFocus").mockReturnValue(true);
+    const bFocus = vi.spyOn(b.editor.view, "hasFocus").mockReturnValue(false);
+    a.editor.view.dom.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "pane-a",
+      mode: "normal",
+    });
+
+    aFocus.mockReturnValue(false);
+    bFocus.mockReturnValue(true);
+    a.editor.view.dom.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    expect(getVimStatusSnapshot()).toEqual({ editorId: null, mode: null });
+    b.editor.view.dom.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "pane-b",
+      mode: "normal",
+    });
+    setCursor(b.editor, 1);
+    press(b.editor, "i");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "pane-b",
+      mode: "insert",
+    });
+
+    b.editor.view.dom.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    expect(getVimStatusSnapshot()).toEqual({ editorId: null, mode: null });
+    aFocus.mockReturnValue(true);
+    a.editor.view.dom.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "pane-a",
+      mode: "normal",
+    });
+  });
+
+  it("does not publish an unfocused pane when vimMode toggles off then on", () => {
+    const subA: { notify: ((prefs: EditorPrefs) => void) | null } = {
+      notify: null,
+    };
+    const subB: { notify: ((prefs: EditorPrefs) => void) | null } = {
+      notify: null,
+    };
+    const a = makeEditor("<p>alpha</p>", {}, {
+      editorId: "pane-a",
+      subscribePrefs: (listener) => {
+        subA.notify = listener;
+        return () => {};
+      },
+    });
+    const b = makeEditor("<p>beta</p>", {}, {
+      editorId: "pane-b",
+      subscribePrefs: (listener) => {
+        subB.notify = listener;
+        return () => {};
+      },
+    });
+    vi.spyOn(a.editor.view, "hasFocus").mockReturnValue(true);
+    vi.spyOn(b.editor.view, "hasFocus").mockReturnValue(false);
+    a.editor.view.dom.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "pane-a",
+      mode: "normal",
+    });
+
+    a.prefs.vimMode = false;
+    b.prefs.vimMode = false;
+    subB.notify?.(b.prefs);
+    subA.notify?.(a.prefs);
+    expect(getVimStatusSnapshot()).toEqual({ editorId: null, mode: null });
+    expect(a.editor.view.dom.dataset.vimMode).toBeUndefined();
+    expect(b.editor.view.dom.dataset.vimMode).toBeUndefined();
+
+    a.prefs.vimMode = true;
+    b.prefs.vimMode = true;
+    // Unfocused B changes the pref first: it must not publish.
+    subB.notify?.(b.prefs);
+    expect(getVimStatusSnapshot()).toEqual({ editorId: null, mode: null });
+    expect(b.editor.view.dom.dataset.vimMode).toBe("normal");
+    subA.notify?.(a.prefs);
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "pane-a",
+      mode: "normal",
+    });
+  });
+
+  it("does not register the document keydown capture listener while Vim is off", () => {
+    const addSpy = vi.spyOn(document, "addEventListener");
+    const removeSpy = vi.spyOn(document, "removeEventListener");
+    try {
+      const { editor } = makeEditor(
+        "<p>hello</p>",
+        { vimMode: false },
+        { editorId: "listener-off" },
+      );
+      const captureAdds = () =>
+        addSpy.mock.calls.filter(
+          ([type, , capture]) => type === "keydown" && capture === true,
+        );
+      const captureRemoves = () =>
+        removeSpy.mock.calls.filter(
+          ([type, , capture]) => type === "keydown" && capture === true,
+        );
+      expect(captureAdds()).toHaveLength(0);
+      editor.destroy();
+      editors.splice(editors.indexOf(editor), 1);
+      (editor.options.element as HTMLElement).remove();
+      expect(captureRemoves()).toHaveLength(0);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
+  });
+
+  it("adds the document listener on enable, removes it on disable, and removes it on destroy", () => {
+    const addSpy = vi.spyOn(document, "addEventListener");
+    const removeSpy = vi.spyOn(document, "removeEventListener");
+    try {
+      const subscription: {
+        notify: ((prefs: EditorPrefs) => void) | null;
+      } = { notify: null };
+      const { editor, prefs } = makeEditor("<p>hello</p>", {}, {
+        editorId: "listener-lifecycle",
+        subscribePrefs: (listener) => {
+          subscription.notify = listener;
+          return () => {};
+        },
+      });
+      const captureAdds = () =>
+        addSpy.mock.calls.filter(
+          ([type, , capture]) => type === "keydown" && capture === true,
+        );
+      const captureRemoves = () =>
+        removeSpy.mock.calls.filter(
+          ([type, , capture]) => type === "keydown" && capture === true,
+        );
+      expect(captureAdds()).toHaveLength(1);
+      const firstListener = captureAdds()[0][1];
+
+      prefs.vimMode = false;
+      subscription.notify?.(prefs);
+      expect(captureRemoves()).toHaveLength(1);
+      expect(captureRemoves()[0][1]).toBe(firstListener);
+
+      prefs.vimMode = true;
+      subscription.notify?.(prefs);
+      expect(captureAdds()).toHaveLength(2);
+      const secondListener = captureAdds()[1][1];
+
+      editor.destroy();
+      editors.splice(editors.indexOf(editor), 1);
+      (editor.options.element as HTMLElement).remove();
+      expect(captureRemoves()).toHaveLength(2);
+      expect(captureRemoves()[1][1]).toBe(secondListener);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
   });
 
   it("find query is remembered from findActions on focusin", () => {

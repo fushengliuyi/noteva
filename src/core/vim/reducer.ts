@@ -483,10 +483,14 @@ function reduceVisual(
       hintEffect(state, VIM_HINTS.unsupportedBlock, effects);
     return effects;
     }
-    const lo = lineIndexAtPosition(buffer.lines, range.from);
-    const hi = lineIndexAtPosition(buffer.lines, range.to);
     const lineIndexes: number[] = [];
-    for (let i = lo; i <= hi && i < buffer.lines.length; i += 1) lineIndexes.push(i);
+    if (range.lineIndexes && range.lineIndexes.length > 0) {
+      lineIndexes.push(...range.lineIndexes);
+    } else {
+      const lo = lineIndexAtPosition(buffer.lines, range.from);
+      const hi = lineIndexAtPosition(buffer.lines, range.to);
+      for (let i = lo; i <= hi && i < buffer.lines.length; i += 1) lineIndexes.push(i);
+    }
     const target: OperatorTarget = {
       from: range.from,
       to: range.to,
@@ -1275,14 +1279,49 @@ export function reduceVimKey(
   return { state: next, effects };
 }
 
+/** One replace step expressed relative to the start of the Insert session text. */
+export interface InsertSessionEdit {
+  /** Offset inside the recorded session text where the edit begins. */
+  offset: number;
+  /** Number of session-text characters removed at `offset`. */
+  remove: number;
+  /** Text inserted at `offset` in place of the removed characters. */
+  insert: string;
+}
+
+export interface RecordInsertOptions {
+  /**
+   * Set when any deletion in the transaction reaches before the session start.
+   * §3.6 then clears `insertText` so `.` replays only the deletion part.
+   */
+  crossesStart?: boolean;
+  /** Positional edits relative to the session text (preferred when present). */
+  edits?: InsertSessionEdit[];
+}
+
 /** Update the Insert session text from a real ProseMirror transaction. */
-export function recordInsertText(state: VimState, inserted: string, deleted = 0): VimState {
+export function recordInsertText(
+  state: VimState,
+  inserted: string,
+  deleted = 0,
+  options: RecordInsertOptions = {},
+): VimState {
   if (state.mode !== "insert" || !state.insertSession) return state;
   let text = state.insertSession.text;
-  if (deleted > 0) {
-    text = text.slice(0, Math.max(0, text.length - deleted));
+  if (options.crossesStart) {
+    text = "";
+  } else if (options.edits) {
+    for (const edit of options.edits) {
+      const offset = Math.max(0, Math.min(text.length, edit.offset));
+      const remove = Math.min(edit.remove, Math.max(0, text.length - offset));
+      text = text.slice(0, offset) + edit.insert + text.slice(offset + remove);
+    }
+  } else {
+    if (deleted > 0) {
+      text = text.slice(0, Math.max(0, text.length - deleted));
+    }
+    if (inserted) text += inserted;
   }
-  if (inserted) text += inserted;
   return {
     ...state,
     insertSession: { ...state.insertSession, text },
