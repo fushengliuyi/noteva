@@ -1039,6 +1039,9 @@
   background: transparent;
   padding: 12px 16px;
   overflow-x: auto;
+  /* Override TipTap's injected pre white-space rule. */
+  white-space: pre;
+  overflow-wrap: normal;
 }
 
 .noteva-prose .noteva-codeblock pre code {
@@ -1083,7 +1086,9 @@
 
 .noteva-codeblock-ln {
   display: block;
-  height: 1.65em;
+  /* Match the code line box: <pre> inherits `.noteva-prose`'s 16px × 1.82
+     line box, which is taller than the 1.65 code glyph line-height. */
+  height: calc(16px * var(--editor-font-scale, 1) * 1.82);
   line-height: 1.65;
   text-align: right;
   white-space: nowrap;

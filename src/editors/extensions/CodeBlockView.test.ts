@@ -417,6 +417,90 @@ describe("NotevaCodeBlock line numbers, wrap and language labels (#35)", () => {
     );
   });
 
+  it("tracks full line-box height per wrapped row and clears inline heights when wrap turns off", () => {
+    const original = Object.getOwnPropertyDescriptor(
+      Range.prototype,
+      "getClientRects",
+    );
+    const lineHeight = 29.12;
+    const rect = (top: number, bottom: number) =>
+      ({
+        x: 0,
+        y: top,
+        top,
+        bottom,
+        left: 0,
+        right: 10,
+        width: 10,
+        height: bottom - top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const single = [rect(0, 15.5)];
+    const wrapped = Array.from({ length: 5 }, (_, index) =>
+      rect(index * lineHeight, index * lineHeight + 15.5),
+    );
+    Object.defineProperty(Range.prototype, "getClientRects", {
+      configurable: true,
+      writable: true,
+      value(this: Range) {
+        const text = this.toString();
+        return text.length > 20 ? wrapped : single;
+      },
+    });
+    try {
+      const prefs = makePrefsSource({
+        codeBlockLineNumbers: true,
+        codeBlockWrap: true,
+      });
+      const editor = makeCodeEditor(
+        codeBlock(`short\n${"x".repeat(400)}\nend`),
+        prefs.source,
+      );
+      const pre = editor.view.dom.querySelector<HTMLPreElement>(
+        ".noteva-codeblock pre",
+      )!;
+      pre.style.lineHeight = `${lineHeight}px`;
+      pre.getClientRects = () =>
+        [rect(0, 200)] as unknown as DOMRectList;
+      // Re-measure after giving the pre a layout box and computed line height.
+      prefs.emit({ codeBlockWrap: true });
+
+      const spans = gutterSpans(editor);
+      expect(spans.map((span) => span.style.height)).toEqual([
+        "29.12px",
+        "145.6px",
+        "29.12px",
+      ]);
+
+      prefs.emit({ codeBlockWrap: false });
+      expect(
+        editor.view.dom
+          .querySelector<HTMLElement>(".noteva-codeblock")!
+          .classList.contains("is-wrap"),
+      ).toBe(false);
+      expect(gutterSpans(editor).map((span) => span.style.height)).toEqual([
+        "",
+        "",
+        "",
+      ]);
+
+      prefs.emit({ codeBlockWrap: true });
+      expect(spans.map((span) => span.style.height)).toEqual([
+        "29.12px",
+        "145.6px",
+        "29.12px",
+      ]);
+      destroyEditor(editor);
+    } finally {
+      if (original) {
+        Object.defineProperty(Range.prototype, "getClientRects", original);
+      } else {
+        delete (Range.prototype as unknown as { getClientRects?: unknown })
+          .getClientRects;
+      }
+    }
+  });
+
   it("observes the pre element with ResizeObserver when available", () => {
     let observedTarget: Element | null = null;
     let disconnected = false;
@@ -460,12 +544,29 @@ describe("quiet writing stylesheets (#35)", () => {
     expect(editorCss).toMatch(
       /\.noteva-codeblock-ln::before\s*\{[^}]*content:\s*attr\(data-lineno\)/,
     );
+    const lineNumber = editorCss.match(/\.noteva-codeblock-ln\s*\{([^}]*)\}/);
+    expect(lineNumber).not.toBeNull();
+    expect(lineNumber![1]).toMatch(
+      /height:\s*calc\(16px\s*\*\s*var\(--editor-font-scale,\s*1\)\s*\*\s*1\.82\)/,
+    );
   });
 
   it("wraps long lines only when is-wrap is set", () => {
-    expect(editorCss).toMatch(
-      /\.noteva-codeblock\.is-wrap\s+pre\s*\{[^}]*white-space:\s*pre-wrap/,
+    const base = editorCss.match(
+      /\.noteva-prose\s+\.noteva-codeblock\s+pre\s*\{([^}]*)\}/,
     );
+    expect(base).not.toBeNull();
+    expect(base![1]).toMatch(/white-space:\s*pre\s*;/);
+    expect(base![1]).toMatch(/overflow-wrap:\s*normal\s*;/);
+    expect(base![1]).toMatch(/overflow-x:\s*auto\s*;/);
+
+    const wrap = editorCss.match(
+      /\.noteva-prose\s+\.noteva-codeblock\.is-wrap\s+pre\s*\{([^}]*)\}/,
+    );
+    expect(wrap).not.toBeNull();
+    expect(wrap![1]).toMatch(/white-space:\s*pre-wrap\s*;/);
+    expect(wrap![1]).toMatch(/overflow-wrap:\s*anywhere\s*;/);
+    expect(wrap![1]).toMatch(/overflow-x:\s*hidden\s*;/);
     expect(printCss).toMatch(/\.noteva-codeblock-gutter/);
   });
 });

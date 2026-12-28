@@ -354,11 +354,17 @@ function createCodeBlockNodeView(
   };
 
   const measureGutter = (text: string) => {
-    if (!prefs.codeBlockWrap || !prefs.codeBlockLineNumbers) return;
+    if (!prefs.codeBlockLineNumbers) return;
     const spans = Array.from(
       parts.gutter.querySelectorAll<HTMLElement>(".noteva-codeblock-ln"),
     );
     if (spans.length === 0) return;
+    if (!prefs.codeBlockWrap) {
+      // Without wrapping every logical line is one gutter row; drop inline
+      // heights measured during an earlier wrapped session.
+      for (const span of spans) span.style.removeProperty("height");
+      return;
+    }
     if (parts.pre.hidden) return;
     // Hidden tabs/zero-layout blocks keep the equal-height default.
     if (parts.pre.getClientRects().length === 0) return;
@@ -414,21 +420,39 @@ function createCodeBlockNodeView(
             if (rects.length > 0) {
               let top = Infinity;
               let bottom = -Infinity;
+              const tops: number[] = [];
               for (const rect of rects) {
                 if (rect.top < top) top = rect.top;
                 if (rect.bottom > bottom) bottom = rect.bottom;
+                tops.push(rect.top);
               }
-              height = bottom - top;
+              tops.sort((a, b) => a - b);
+              // Inline rects only cover the glyph box, not the leading above
+              // and below. Count distinct visual rows and charge each by the
+              // full line box so wrapped rows match the pre's line height.
+              const rowThreshold = Math.max(1, fallbackHeight * 0.5);
+              let rows = 1;
+              let rowTop = tops[0];
+              for (let i = 1; i < tops.length; i += 1) {
+                if (tops[i] - rowTop >= rowThreshold) {
+                  rows += 1;
+                  rowTop = tops[i];
+                }
+              }
+              height = Math.max(
+                rows * fallbackHeight,
+                bottom - top,
+              );
             }
           } catch {
             height = 0;
           }
         }
       }
-      spans[line].style.height = `${Math.max(
-        fallbackHeight,
-        Math.ceil(height || fallbackHeight),
-      )}px`;
+      const measured =
+        Math.round(Math.max(fallbackHeight, height || fallbackHeight) * 100) /
+        100;
+      spans[line].style.height = `${measured}px`;
       if (newlineAt < 0) break;
       lineStart = newlineAt + 1;
     }
