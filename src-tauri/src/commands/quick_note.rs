@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -117,9 +117,14 @@ pub fn default_quick_note_settings() -> QuickNoteSettings {
 }
 
 fn unsupported_chord_token(chord: &str) -> bool {
-    chord
-        .split('+')
-        .any(|token| matches!(token, "Super" | "Win" | "Meta" | "*"))
+    chord.split('+').any(|token| {
+        let token = token.trim();
+        token == "*"
+            || matches!(
+                token.to_ascii_lowercase().as_str(),
+                "super" | "win" | "meta" | "cmd" | "command" | "os"
+            )
+    })
 }
 
 fn is_function_key(key: &str) -> bool {
@@ -293,8 +298,9 @@ fn key_code(token: &str) -> Option<Code> {
 }
 
 /// Map a Noteva canonical chord to the plugin's typed shortcut. Unsupported
-/// keys (`*`, `Super`, `Win`, `Meta`) are reported separately so the UI can
-/// explain that the combination cannot be registered globally.
+/// keys (`*`, `Super`/`Win`/`Meta`/`Cmd`/`Command`/`OS`, case-insensitive) are
+/// reported separately so the UI can explain that the combination cannot be
+/// registered globally.
 pub fn chord_to_shortcut(chord: &str) -> Result<Shortcut, AppError> {
     if unsupported_chord_token(chord) {
         return Err(AppError::QuickNoteShortcutUnsupported);
@@ -683,11 +689,40 @@ pub fn on_global_shortcut(app: &AppHandle, _shortcut: &Shortcut, event: Shortcut
     });
 }
 
+fn has_parent_dir_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn is_root_or_parent_path(path: &Path) -> bool {
+    is_drive_root(path) || has_parent_dir_component(path)
+}
+
+fn canonicalizes_to_drive_root(path: &Path) -> bool {
+    fs::canonicalize(path)
+        .map(|canon| is_drive_root(&canon))
+        .unwrap_or(false)
+}
+
 fn quick_note_dir_is_real(path: &Path) -> bool {
     path.is_absolute()
-        && !is_drive_root(path)
+        && !is_root_or_parent_path(path)
         && path.is_dir()
         && !is_symlink_path(path)
+}
+
+/// Resolve a directory that may be re-granted at startup. Parent-dir escapes,
+/// raw drive roots and paths whose canonical target is a drive root are all
+/// rejected.
+fn resolve_authorizable_dir(path: &Path) -> Option<PathBuf> {
+    if !quick_note_dir_is_real(path) {
+        return None;
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    if !canon.is_dir() || is_drive_root(&canon) {
+        return None;
+    }
+    Some(canon)
 }
 
 fn is_symlink_path(path: &Path) -> bool {
@@ -738,18 +773,18 @@ pub fn startup_load(app: &AppHandle) {
 
     if let Some(dir) = settings.target_dir.as_deref() {
         let path = Path::new(dir);
-        if quick_note_dir_is_real(path) {
-            match fs::canonicalize(path) {
-                Ok(canon) if canon.is_dir() => {
-                    if let Ok(mut allowed) = state.allowed.lock() {
-                        if let Err(err) = allowed.grant(&canon) {
-                            eprintln!("[noteva-quick-note] re-grant target folder failed: {err}");
-                        }
+        match resolve_authorizable_dir(path) {
+            Some(canon) => {
+                if let Ok(mut allowed) = state.allowed.lock() {
+                    if let Err(err) = allowed.grant(&canon) {
+                        eprintln!("[noteva-quick-note] re-grant target folder failed: {err}");
                     }
                 }
-                Ok(_) => eprintln!("[noteva-quick-note] target folder is no longer a directory"),
-                Err(err) => eprintln!("[noteva-quick-note] canonicalize target failed: {err}"),
             }
+            None => eprintln!(
+                "[noteva-quick-note] target folder rejected or unavailable: {}",
+                path.display()
+            ),
         }
     }
 
@@ -771,7 +806,7 @@ fn validate_settings_target_dir(
     target_dir: &str,
 ) -> Result<PathBuf, AppError> {
     let path = Path::new(target_dir);
-    if is_drive_root(path) {
+    if is_root_or_parent_path(path) || canonicalizes_to_drive_root(path) {
         return Err(AppError::QuickNoteTargetInvalid(
             TARGET_DRIVE_ROOT_MESSAGE.to_string(),
         ));
@@ -780,6 +815,11 @@ fn validate_settings_target_dir(
         AppError::PathOutsideWorkspace(detail) => AppError::PathOutsideWorkspace(detail),
         _ => AppError::QuickNoteTargetInvalid(TARGET_UNAVAILABLE_MESSAGE.to_string()),
     })?;
+    if is_drive_root(&canon) {
+        return Err(AppError::QuickNoteTargetInvalid(
+            TARGET_DRIVE_ROOT_MESSAGE.to_string(),
+        ));
+    }
     if is_symlink_path(path) || !path.is_dir() || !canon.is_dir() {
         return Err(AppError::QuickNoteTargetInvalid(
             TARGET_UNAVAILABLE_MESSAGE.to_string(),
@@ -793,7 +833,7 @@ fn resolve_save_target_dir(
     target_dir: &str,
 ) -> Result<PathBuf, AppError> {
     let path = Path::new(target_dir);
-    if is_drive_root(path) {
+    if is_root_or_parent_path(path) || canonicalizes_to_drive_root(path) {
         return Err(AppError::QuickNoteTargetInvalid(
             TARGET_DRIVE_ROOT_MESSAGE.to_string(),
         ));
@@ -803,6 +843,11 @@ fn resolve_save_target_dir(
         AppError::Io(io_err) => map_quick_note_io_error(io_err),
         other => other,
     })?;
+    if is_drive_root(&canon) {
+        return Err(AppError::QuickNoteTargetInvalid(
+            TARGET_DRIVE_ROOT_MESSAGE.to_string(),
+        ));
+    }
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
             return Err(AppError::QuickNoteTargetMissing);
@@ -1590,7 +1635,7 @@ pub async fn pick_quick_note_folder(
     let Some(path) = chosen else {
         return Ok(None);
     };
-    if is_drive_root(&path) {
+    if is_root_or_parent_path(&path) || canonicalizes_to_drive_root(&path) {
         return Err(AppError::QuickNoteTargetInvalid(
             TARGET_DRIVE_ROOT_MESSAGE.to_string(),
         ));
@@ -1609,7 +1654,17 @@ fn prepare_quick_notes_subfolder(
 ) -> Result<AuthorizedPath, AppError> {
     let invalid = || AppError::QuickNoteTargetInvalid(TARGET_INVALID_MESSAGE.to_string());
     let folder = Path::new(folder_path);
+    if is_root_or_parent_path(folder) || canonicalizes_to_drive_root(folder) {
+        return Err(AppError::QuickNoteTargetInvalid(
+            TARGET_DRIVE_ROOT_MESSAGE.to_string(),
+        ));
+    }
     let folder_canon = allowed.ensure(folder).map_err(|_| invalid())?;
+    if is_drive_root(&folder_canon) {
+        return Err(AppError::QuickNoteTargetInvalid(
+            TARGET_DRIVE_ROOT_MESSAGE.to_string(),
+        ));
+    }
     if is_symlink_path(folder) || !folder_canon.is_dir() {
         return Err(invalid());
     }
@@ -2055,13 +2110,71 @@ mod tests {
 
         let star = chord_to_shortcut("Mod+Alt+*").unwrap_err();
         assert_eq!(error_code(&star), "QUICK_NOTE_SHORTCUT_UNSUPPORTED");
-        for unsupported in ["Super+N", "Win+N", "Meta+N"] {
+        for unsupported in [
+            "Super+N",
+            "Win+N",
+            "Meta+N",
+            "Cmd+N",
+            "Command+N",
+            "OS+N",
+            "cmd+n",
+            "super+n",
+            "win+n",
+            "meta+N",
+            " SUPER+N ",
+            "Cmd+*",
+        ] {
             let err = chord_to_shortcut(unsupported).unwrap_err();
-            assert_eq!(error_code(&err), "QUICK_NOTE_SHORTCUT_UNSUPPORTED");
+            assert_eq!(
+                error_code(&err),
+                "QUICK_NOTE_SHORTCUT_UNSUPPORTED",
+                "chord: {unsupported}"
+            );
+            assert_eq!(
+                error_message(&err),
+                "该快捷键无法注册为全局快捷键，请换一个组合键",
+                "chord: {unsupported}"
+            );
+
+            let normalized_err = normalize_quick_note_settings_input(settings(
+                true,
+                Some(unsupported),
+                None,
+                QuickNoteSaveMode::NewFile,
+            ))
+            .unwrap_err();
+            assert_eq!(
+                error_code(&normalized_err),
+                "QUICK_NOTE_SHORTCUT_UNSUPPORTED",
+                "normalize chord: {unsupported}"
+            );
+
+            let raw = serde_json::to_string(&settings(
+                true,
+                Some(unsupported),
+                None,
+                QuickNoteSaveMode::NewFile,
+            ))
+            .unwrap();
+            assert!(
+                parse_quick_note_settings(&raw).is_none(),
+                "parse chord: {unsupported}"
+            );
         }
-        for invalid in ["N", "Mod+Alt+Unknown", "Mod+Alt+F13", "shift+F9"] {
+        for invalid in [
+            "N",
+            "Mod+Alt+Unknown",
+            "Mod+Alt+F13",
+            "shift+F9",
+            "Ctrl+N",
+            "Mod+N+Shift",
+        ] {
             let err = chord_to_shortcut(invalid).unwrap_err();
-            assert_eq!(error_code(&err), "QUICK_NOTE_INVALID_SETTINGS");
+            assert_eq!(
+                error_code(&err),
+                "QUICK_NOTE_INVALID_SETTINGS",
+                "chord: {invalid}"
+            );
         }
     }
 
@@ -3120,5 +3233,47 @@ mod tests {
         let drive_root_err = validate_settings_target_dir(&allowed, "C:\\").unwrap_err();
         assert_eq!(error_code(&drive_root_err), "QUICK_NOTE_TARGET_INVALID");
         assert_eq!(error_message(&drive_root_err), TARGET_DRIVE_ROOT_MESSAGE);
+    }
+
+    #[test]
+    fn parent_dir_and_canonical_drive_root_targets_are_rejected() {
+        let dir = TestDir::new("parent-escape");
+        let mut allowed = dir.allowed();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let escape = sub.join("..");
+        assert_eq!(
+            resolve_authorizable_dir(dir.path()),
+            Some(allowed.ensure(dir.path()).unwrap())
+        );
+
+        let err = validate_settings_target_dir(&allowed, &path_str(&escape)).unwrap_err();
+        assert_eq!(error_code(&err), "QUICK_NOTE_TARGET_INVALID");
+        assert_eq!(error_message(&err), TARGET_DRIVE_ROOT_MESSAGE);
+
+        let err = resolve_save_target_dir(&allowed, &path_str(&escape)).unwrap_err();
+        assert_eq!(error_code(&err), "QUICK_NOTE_TARGET_INVALID");
+        assert_eq!(error_message(&err), TARGET_DRIVE_ROOT_MESSAGE);
+
+        let err = prepare_quick_notes_subfolder(&mut allowed, &path_str(&escape)).unwrap_err();
+        assert_eq!(error_code(&err), "QUICK_NOTE_TARGET_INVALID");
+        assert_eq!(error_message(&err), TARGET_DRIVE_ROOT_MESSAGE);
+
+        #[cfg(windows)]
+        {
+            let drive_escape = Path::new("C:\\Users\\..\\..");
+            assert!(!quick_note_dir_is_real(drive_escape));
+            assert!(resolve_authorizable_dir(drive_escape).is_none());
+            assert!(resolve_authorizable_dir(&escape).is_none());
+            assert!(!quick_note_dir_is_real(Path::new("relative\\dir")));
+
+            let err = validate_settings_target_dir(&allowed, "C:\\Users\\..\\..").unwrap_err();
+            assert_eq!(error_code(&err), "QUICK_NOTE_TARGET_INVALID");
+            assert_eq!(error_message(&err), TARGET_DRIVE_ROOT_MESSAGE);
+
+            let err = resolve_save_target_dir(&allowed, "C:\\Users\\..\\..").unwrap_err();
+            assert_eq!(error_code(&err), "QUICK_NOTE_TARGET_INVALID");
+            assert_eq!(error_message(&err), TARGET_DRIVE_ROOT_MESSAGE);
+        }
     }
 }
