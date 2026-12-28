@@ -185,15 +185,21 @@ describe("VimMode extension basics", () => {
 });
 
 describe("Non-Vim transactions (B-11/B-23)", () => {
-  it("auto-switches to Insert from Normal on a doc-changing transaction and places the cursor after the commit", () => {
+  const sessionText = (editor: Editor) =>
+    getVimState(editor.view)?.insertSession?.text;
+
+  it("auto-switches to Insert from Normal on a composition commit and places the cursor after the commit", () => {
     const { editor } = makeEditor("<p>hello</p>");
     focusEditor(editor);
     setCursor(editor, 1);
     const tr = editor.state.tr.insertText("你", 1);
     tr.setSelection(TextSelection.create(tr.doc, 1));
+    tr.setMeta("composition", 1);
     editor.view.dispatch(tr);
     expect(editor.state.doc.textContent).toBe("你hello");
-    expect(getVimState(editor.view)?.mode).toBe("insert");
+    const state = getVimState(editor.view);
+    expect(state?.mode).toBe("insert");
+    expect(state?.insertSession).toMatchObject({ text: "", startPos: 2 });
     expect(editor.state.selection.from).toBe(2);
     expect(editor.view.dom.dataset.vimMode).toBe("insert");
     expect(getVimStatusSnapshot()).toEqual({
@@ -210,7 +216,31 @@ describe("Non-Vim transactions (B-11/B-23)", () => {
     });
   });
 
-  it("auto-switches to Insert from Visual, clears transients, and places the cursor after the commit", () => {
+  it("puts the composition commit into the document but not into insertSession.text", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    const tr = editor.state.tr.insertText("你", 1);
+    tr.setSelection(TextSelection.create(tr.doc, 1));
+    tr.setMeta("composition", 1);
+    editor.view.dispatch(tr);
+    expect(getVimState(editor.view)?.mode).toBe("insert");
+    expect(getVimState(editor.view)?.insertSession).toMatchObject({
+      text: "",
+      startPos: 2,
+    });
+    insertText(editor, "a");
+    expect(editor.state.doc.textContent).toBe("你ahello");
+    expect(sessionText(editor)).toBe("a");
+    press(editor, "Escape");
+    expect(getVimState(editor.view)?.lastChange).toEqual({
+      kind: "insert",
+      text: "a",
+      newlineSplit: false,
+    });
+  });
+
+  it("auto-switches to Insert from Visual on a composition commit, clears transients, and places the cursor after the commit", () => {
     const { editor } = makeEditor("<p>hello</p>");
     focusEditor(editor);
     setCursor(editor, 1);
@@ -218,6 +248,7 @@ describe("Non-Vim transactions (B-11/B-23)", () => {
     expect(getVimState(editor.view)?.mode).toBe("visual");
     const tr = editor.state.tr.insertText("你");
     tr.setSelection(TextSelection.create(tr.doc, 1));
+    tr.setMeta("composition", 1);
     editor.view.dispatch(tr);
     expect(editor.state.doc.textContent).toBe("你llo");
     const state = getVimState(editor.view);
@@ -226,6 +257,7 @@ describe("Non-Vim transactions (B-11/B-23)", () => {
     expect(state?.prefix).toBeNull();
     expect(state?.count).toBe("");
     expect(state?.visualAnchor).toBeNull();
+    expect(state?.insertSession).toMatchObject({ text: "", startPos: 2 });
     expect(editor.state.selection.from).toBe(2);
     expect(editor.view.dom.dataset.vimMode).toBe("insert");
     expect(getVimStatusSnapshot()).toEqual({
@@ -234,6 +266,169 @@ describe("Non-Vim transactions (B-11/B-23)", () => {
     });
     press(editor, "Escape");
     expect(getVimState(editor.view)?.mode).toBe("normal");
+  });
+
+  it("keeps Normal for a paste transaction (no composition meta) and clears pending without creating a session", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    press(editor, "x");
+    expect(editor.state.doc.textContent).toBe("ello");
+    const lastChangeBefore = getVimState(editor.view)?.lastChange;
+    expect(lastChangeBefore).not.toBeNull();
+    press(editor, "d");
+    expect(getVimState(editor.view)?.pending).not.toBeNull();
+    const tr = editor.state.tr
+      .insertText("PA", 1)
+      .setMeta("paste", true)
+      .setMeta("uiEvent", "paste");
+    tr.setSelection(TextSelection.create(tr.doc, 2));
+    editor.view.dispatch(tr);
+    expect(editor.state.doc.textContent).toBe("PAello");
+    const state = getVimState(editor.view);
+    expect(state?.mode).toBe("normal");
+    expect(state?.pending).toBeNull();
+    expect(state?.prefix).toBeNull();
+    expect(state?.count).toBe("");
+    expect(state?.hint).toBeNull();
+    expect(state?.insertSession).toBeNull();
+    expect(state?.lastChange).toEqual(lastChangeBefore);
+    expect(editor.state.selection.from).toBe(2);
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "test-editor",
+      mode: "normal",
+    });
+  });
+
+  it("keeps Normal for a drop transaction (no composition meta) without creating a session", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    press(editor, "d");
+    expect(getVimState(editor.view)?.pending).not.toBeNull();
+    const tr = editor.state.tr.insertText("D", 1).setMeta("uiEvent", "drop");
+    tr.setSelection(TextSelection.create(tr.doc, 2));
+    editor.view.dispatch(tr);
+    expect(editor.state.doc.textContent).toBe("Dhello");
+    const state = getVimState(editor.view);
+    expect(state?.mode).toBe("normal");
+    expect(state?.pending).toBeNull();
+    expect(state?.insertSession).toBeNull();
+    expect(state?.lastChange).toBeNull();
+    expect(editor.state.selection.from).toBe(2);
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "test-editor",
+      mode: "normal",
+    });
+  });
+
+  it("keeps Normal for native undo/redo transactions without creating a session", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    const insert = editor.state.tr
+      .insertText("A", 1)
+      .setMeta("paste", true)
+      .setMeta("uiEvent", "paste");
+    insert.setSelection(TextSelection.create(insert.doc, 1));
+    editor.view.dispatch(insert);
+    expect(editor.state.doc.textContent).toBe("Ahello");
+    expect(getVimState(editor.view)?.mode).toBe("normal");
+    const before = getVimState(editor.view)?.lastChange;
+    press(editor, "d");
+    expect(getVimState(editor.view)?.pending).not.toBeNull();
+    const viewWithScroll = editor.view as unknown as {
+      scrollToSelection: () => void;
+    };
+    const scrollSpy = vi
+      .spyOn(viewWithScroll, "scrollToSelection")
+      .mockImplementation(() => {});
+    expect(editor.commands.undo()).toBe(true);
+    expect(editor.state.doc.textContent).toBe("hello");
+    let state = getVimState(editor.view);
+    expect(state?.mode).toBe("normal");
+    expect(state?.pending).toBeNull();
+    expect(state?.insertSession).toBeNull();
+    expect(state?.lastChange).toEqual(before);
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "test-editor",
+      mode: "normal",
+    });
+    expect(editor.commands.redo()).toBe(true);
+    expect(editor.state.doc.textContent).toBe("Ahello");
+    state = getVimState(editor.view);
+    expect(state?.mode).toBe("normal");
+    expect(state?.insertSession).toBeNull();
+    expect(state?.lastChange).toEqual(before);
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
+    scrollSpy.mockRestore();
+  });
+
+  it("exits Visual to Normal for a non-composition text transaction and keeps its selection", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    typeKeys(editor, ["v", "l"]);
+    expect(getVimState(editor.view)?.mode).toBe("visual");
+    const tr = editor.state.tr
+      .insertText("你")
+      .setMeta("paste", true)
+      .setMeta("uiEvent", "paste");
+    tr.setSelection(TextSelection.create(tr.doc, 1));
+    editor.view.dispatch(tr);
+    expect(editor.state.doc.textContent).toBe("你llo");
+    const state = getVimState(editor.view);
+    expect(state?.mode).toBe("normal");
+    expect(state?.pending).toBeNull();
+    expect(state?.prefix).toBeNull();
+    expect(state?.count).toBe("");
+    expect(state?.visualAnchor).toBeNull();
+    expect(state?.insertSession).toBeNull();
+    expect(state?.lastChange).toBeNull();
+    expect(editor.state.selection.from).toBe(1);
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
+    expect(getVimStatusSnapshot()).toEqual({
+      editorId: "test-editor",
+      mode: "normal",
+    });
+  });
+
+  it("keeps Normal for a preventUpdate programmatic replacement", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    setCursor(editor, 1);
+    const tr = editor.state.tr.insertText("Z", 1).setMeta("preventUpdate", true);
+    tr.setSelection(TextSelection.create(tr.doc, 1));
+    editor.view.dispatch(tr);
+    expect(editor.state.doc.textContent).toBe("Zhello");
+    const state = getVimState(editor.view);
+    expect(state?.mode).toBe("normal");
+    expect(state?.insertSession).toBeNull();
+    expect(state?.lastChange).toBeNull();
+    expect(editor.state.selection.from).toBe(1);
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
+  });
+
+  it("keeps Normal and preserves the selection for a mark-only transaction", () => {
+    const { editor } = makeEditor("<p>hello</p>");
+    focusEditor(editor);
+    const tr = editor.state.tr.addMark(
+      1,
+      6,
+      editor.schema.marks.bold.create(),
+    );
+    tr.setSelection(TextSelection.create(tr.doc, 2, 5));
+    editor.view.dispatch(tr);
+    expect(editor.state.doc.textContent).toBe("hello");
+    const state = getVimState(editor.view);
+    expect(state?.mode).toBe("normal");
+    expect(state?.insertSession).toBeNull();
+    expect(editor.state.selection.from).toBe(2);
+    expect(editor.state.selection.to).toBe(5);
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
   });
 
   it("does not switch mode for non-Vim transactions that do not change the document", () => {

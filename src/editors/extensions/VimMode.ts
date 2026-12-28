@@ -1470,12 +1470,15 @@ export const VimMode = Extension.create<VimModeOptions>({
                 });
                 const hasTextChange =
                   analysis.inserted.length > 0 || analysis.deleted > 0;
-                // B-11: an accidental IME commit inserts/deletes text through a
-                // non-Vim transaction while Normal/Visual switches to Insert
-                // with the cursor after the committed text. Mark-only/toolbar
-                // transactions and programmatic content replacement stay on
-                // B-23 rule 2 (clear pending, Visual exits to Normal).
-                if (hasTextChange && !tr.getMeta("preventUpdate")) {
+                // B-11: only a real IME composition commit (ProseMirror's
+                // composition transaction meta) while Normal/Visual switches
+                // to Insert with the cursor after the committed text.
+                // Paste/drop/cut, native undo/redo, toolbar commands and
+                // preventUpdate replacements have no composition meta and
+                // stay on B-23 rule 2 (clear pending, Visual exits to Normal,
+                // keep the operation's selection).
+                const isCompositionCommit = Boolean(tr.getMeta("composition"));
+                if (hasTextChange && isCompositionCommit) {
                   const cleared = clearTransientState(vim);
                   const commitEnd = clampDocPos(
                     tr.doc,
