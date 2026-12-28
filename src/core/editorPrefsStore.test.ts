@@ -238,4 +238,28 @@ describe("EditorPrefsStore", () => {
     void store.refresh();
     expect(listener).not.toHaveBeenCalled();
   });
+
+  it("persists vimMode toggles and resetDefaults clears it", async () => {
+    const { store, writes, io } = createHarness();
+    expect(store.getSnapshot().vimMode).toBe(false);
+    const enable = store.update({ vimMode: true });
+    expect(store.getSnapshot().vimMode).toBe(true);
+    await flush();
+    writes[0].resolve(
+      normalizeEditorPrefs({ ...DEFAULT_EDITOR_PREFS, vimMode: true }),
+    );
+    await enable;
+    expect(io.setPrefs).toHaveBeenLastCalledWith(
+      normalizeEditorPrefs({ ...DEFAULT_EDITOR_PREFS, vimMode: true }),
+    );
+
+    const reset = store.resetDefaults();
+    expect(store.getSnapshot()).toEqual(DEFAULT_EDITOR_PREFS);
+    expect(store.getSnapshot().vimMode).toBe(false);
+    await flush();
+    writes[1].resolve(normalizeEditorPrefs({}));
+    await reset;
+    expect(io.setPrefs).toHaveBeenLastCalledWith(DEFAULT_EDITOR_PREFS);
+    expect(store.getSnapshot().vimMode).toBe(false);
+  });
 });

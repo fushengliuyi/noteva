@@ -133,6 +133,7 @@ export class EditorPrefsStore implements EditorPrefsSource {
       codeBlockLineNumbers: DEFAULT_EDITOR_PREFS.codeBlockLineNumbers,
       codeBlockWrap: DEFAULT_EDITOR_PREFS.codeBlockWrap,
       codeBlockIndent: DEFAULT_EDITOR_PREFS.codeBlockIndent,
+      vimMode: DEFAULT_EDITOR_PREFS.vimMode,
       autoPair: DEFAULT_EDITOR_PREFS.autoPair,
       smoothCaret: DEFAULT_EDITOR_PREFS.smoothCaret,
       inlineEval: DEFAULT_EDITOR_PREFS.inlineEval,

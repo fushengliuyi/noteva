@@ -292,7 +292,7 @@ export const ACTIONS: readonly KeybindingAction[] = Object.freeze([
     extraChords: ["Mod+]"],
     stage: "capture",
   }),
-  // ---- edit (2) ----
+  // ---- edit (3) ----
   action({
     id: "edit.find",
     group: "edit",
@@ -302,6 +302,15 @@ export const ACTIONS: readonly KeybindingAction[] = Object.freeze([
     scope: "global",
     defaultChord: "Mod+F",
     stage: "capture",
+  }),
+  action({
+    id: "edit.toggleVim",
+    group: "edit",
+    label: "切换 Vim 模式",
+    description: "开启/关闭正文的 Vim 按键（Normal / Insert / Visual）",
+    keywords: ["vim", "vim mode", "qiehuan vim", "Vim 模式"],
+    scope: "global",
+    defaultChord: "Mod+Alt+V",
   }),
   action({
     id: "edit.replace",

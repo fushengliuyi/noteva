@@ -1,10 +1,16 @@
 import { isKeyRecording } from "../core/keyRecording";
 import {
+  getVimStatusSnapshot,
+  subscribeVimModeStatus,
+} from "../core/vimStatusStore";
+import type { VimMode } from "../core/vim/types";
+import {
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type RefObject,
 } from "react";
 import {
@@ -80,6 +86,8 @@ interface StatusBarProps {
   pageWidth: PageWidthMode;
   editorZoom: number;
   readingMode: boolean;
+  vimMode?: boolean;
+  onDisableVimMode?: () => void;
   /** Comments panel uses the "open on demand" preference. */
   commentsOnDemand: boolean;
   /** Reason document comments cannot be created right now, if any. */
@@ -149,6 +157,28 @@ interface StatusBarProps {
   menuButtonRef?: RefObject<HTMLButtonElement>;
 }
 
+const VIM_MODE_LABELS: Record<VimMode, string> = {
+  normal: "Normal",
+  insert: "Insert",
+  visual: "Visual",
+  "visual-line": "Visual-Line",
+};
+
+const VIM_MODE_TEXTS: Record<VimMode, string> = {
+  normal: "NORMAL",
+  insert: "INSERT",
+  visual: "VISUAL",
+  "visual-line": "V-LINE",
+};
+
+function vimBadgeText(mode: VimMode): string {
+  return VIM_MODE_TEXTS[mode];
+}
+
+function vimBadgeLabel(mode: VimMode): string {
+  return `Vim 模式：${VIM_MODE_LABELS[mode]}（点击关闭 Vim 模式）`;
+}
+
 const PAGE_WIDTH_LABELS: Record<PageWidthMode, string> = {
   standard: "标准",
   wide: "宽幅",
@@ -206,6 +236,8 @@ export function StatusBar({
   pageWidth,
   editorZoom,
   readingMode,
+  vimMode = false,
+  onDisableVimMode,
   commentsOnDemand,
   commentCreateDisabledReason,
   onCommentDocument,
@@ -385,6 +417,16 @@ export function StatusBar({
         )
       : 0;
 
+  const vimStatus = useSyncExternalStore(
+    subscribeVimModeStatus,
+    getVimStatusSnapshot,
+    getVimStatusSnapshot,
+  );
+  const effectiveVimMode =
+    vimMode && vimStatus.mode !== null && vimStatus.editorId !== null
+      ? vimStatus.mode
+      : null;
+
   return (
     <footer className="status-bar">
       <div className="status-group">
@@ -448,6 +490,21 @@ export function StatusBar({
                 : FOLDER_ZIP_COPY.progress.cancel}
             </button>
           </div>
+        )}
+        {effectiveVimMode && (
+          <button
+            type="button"
+            className="status-vim-badge"
+            data-vim-mode={effectiveVimMode}
+            aria-label={vimBadgeLabel(effectiveVimMode)}
+            title={vimBadgeLabel(effectiveVimMode)}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              if (onDisableVimMode) onDisableVimMode();
+            }}
+          >
+            {vimBadgeText(effectiveVimMode)}
+          </button>
         )}
         <button
           type="button"

@@ -207,7 +207,9 @@ export function App() {
     overviewRevision,
     handleSetFolderOverviewViewMode,
     handleToggleFolderOverviewSort,
+    editorPrefs,
     editorPrefsStore,
+    toggleVimMode,
     openFolderOverview,
     handleNavigateOverview,
     sidebarSortPrefs,
@@ -1149,6 +1151,21 @@ export function App() {
       run: openAppearance,
     },
     {
+      id: "palette.vim-mode",
+      title: "切换 Vim 模式",
+      keywords: [
+        "vim",
+        "vim mode",
+        "Vim 模式",
+        "qiehuan vim",
+        "normal",
+        "insert",
+        "visual",
+      ],
+      state: editorPrefs.vimMode ? "当前：已开启" : "当前：已关闭",
+      run: toggleVimMode,
+    },
+    {
       id: "palette.editor-prefs",
       title: "编辑偏好…",
       keywords: [
@@ -1830,6 +1847,10 @@ export function App() {
           pageWidth={pageWidth}
           editorZoom={editorZoom}
           readingMode={readingMode}
+          vimMode={editorPrefs.vimMode}
+          onDisableVimMode={() => {
+            void editorPrefsStore?.update({ vimMode: false });
+          }}
           commentsOnDemand={commentsOpenMode === "on-demand"}
           commentCreateDisabledReason={commentCreateDisabledReason}
           onCommentDocument={() => {

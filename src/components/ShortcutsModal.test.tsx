@@ -284,7 +284,7 @@ async function startRecording(actionId: string) {
 }
 
 describe("ShortcutsModal rendering, portal and accessibility", () => {
-  it("portals to document.body and renders 58 grouped rows with fixed rows and markers", async () => {
+  it("portals to document.body and renders 59 grouped rows with fixed rows and markers", async () => {
     const trigger = document.createElement("button");
     trigger.textContent = "trigger";
     document.body.appendChild(trigger);
@@ -315,11 +315,11 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
       "写作",
       "固定键位",
     ]);
-    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(58);
+    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(59);
     expect(document.querySelectorAll(".shortcut-row.is-fixed")).toHaveLength(17);
     expect(
       document.querySelectorAll(".shortcut-row:not(.is-fixed)"),
-    ).toHaveLength(41);
+    ).toHaveLength(42);
     expect(dialog.querySelector(".shortcuts-footnote")?.textContent).toContain(
       "全局速记快捷键在「状态栏 ⋯ → 速记设置…」中单独配置。",
     );
@@ -371,7 +371,7 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
     setQuery("保存");
     expect(row("file.save")).toBeTruthy();
     expect(row("file.saveAs")).toBeTruthy();
-    expect(document.querySelectorAll(".shortcut-row").length).toBeLessThan(58);
+    expect(document.querySelectorAll(".shortcut-row").length).toBeLessThan(59);
 
     setQuery("ctrl+shift");
     expect(row("file.saveAs")).toBeTruthy();
@@ -401,7 +401,7 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
     );
 
     setQuery("");
-    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(58);
+    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(59);
   });
 
   it("traps Tab, handles IME and layered Escape, and yields to confirm dialogs", async () => {
@@ -433,7 +433,7 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
     await press({ key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
     expect(searchInput().value).toBe("");
-    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(58);
+    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(59);
     expect(document.activeElement).toBe(searchInput());
 
     const confirm = document.createElement("div");

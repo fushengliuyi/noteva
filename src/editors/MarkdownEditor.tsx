@@ -745,6 +745,7 @@ export function MarkdownEditor({
       flushPendingEmit,
       emitRef,
       find,
+      editorId: docKey,
       bubble,
       image,
       slash,

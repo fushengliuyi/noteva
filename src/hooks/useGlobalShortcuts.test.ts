@@ -125,6 +125,7 @@ function makeDeps(keymap = DEFAULT_KEYMAP) {
     setMarkdownSourceMode: vi.fn(),
     readingMode: false,
     setReadingMode: vi.fn(),
+    toggleVimMode: vi.fn(),
   };
   return deps;
 }
@@ -709,4 +710,44 @@ describe("useGlobalShortcuts keybinding runtime", () => {
     expect(deps.showToast).toHaveBeenCalledTimes(1);
     expect(deps.showToast).toHaveBeenCalledWith("退出失败：backend busy");
   });
+
+  it("toggles Vim mode on Mod+Alt+V", async () => {
+    const deps = await mountShortcuts();
+    const event = press({ key: "v", code: "KeyV", ctrlKey: true, altKey: true });
+    await flushAsync();
+    expect(event.defaultPrevented).toBe(true);
+    expect(deps.toggleVimMode).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores Mod+Alt+V while typing in form fields or contenteditable", async () => {
+    const deps = await mountShortcuts();
+    const input = document.createElement("input");
+    const textarea = document.createElement("textarea");
+    const select = document.createElement("select");
+    const editable = document.createElement("div");
+    editable.setAttribute("contenteditable", "true");
+    const nested = document.createElement("span");
+    editable.appendChild(nested);
+    document.body.append(input, textarea, select, editable);
+    for (const target of [input, textarea, select, nested]) {
+      clearMocks(deps);
+      const event = press(
+        { key: "v", code: "KeyV", ctrlKey: true, altKey: true },
+        target,
+      );
+      await flushAsync();
+      expect(event.defaultPrevented, target.tagName).toBe(false);
+      expect(deps.toggleVimMode).not.toHaveBeenCalled();
+    }
+  });
+
+  it("keeps other global shortcuts working inside form fields", async () => {
+    const deps = await mountShortcuts();
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    press({ key: "s", code: "KeyS", ctrlKey: true }, input);
+    await flushAsync();
+    expect(deps.flushActiveSave).toHaveBeenCalledTimes(1);
+  });
+
 });

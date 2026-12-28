@@ -2138,6 +2138,7 @@ describe("browser preview editor preferences", () => {
     autoPair: false,
     smoothCaret: false,
     inlineEval: false,
+    vimMode: false,
   };
 
   it("returns defaults when nothing is stored", async () => {
@@ -2163,6 +2164,7 @@ describe("browser preview editor preferences", () => {
       spellcheck: true,
       codeBlockIndent: "tab",
       smoothCaret: true,
+      vimMode: true,
     } as Parameters<typeof ipc.setEditorPrefs>[0]);
     const stored = JSON.parse(localStorage.getItem(key) ?? "null") as unknown;
     expect(stored).toEqual({
@@ -2170,6 +2172,7 @@ describe("browser preview editor preferences", () => {
       spellcheck: true,
       codeBlockIndent: "tab",
       smoothCaret: true,
+      vimMode: true,
     });
     expect(saved).toEqual(stored);
     expect(await ipc.getEditorPrefs()).toEqual(stored);
@@ -2198,6 +2201,29 @@ describe("browser preview editor preferences", () => {
     localStorage.removeItem(key);
   });
 
+  it("fills vimMode with false for older stored payloads", async () => {
+    localStorage.removeItem(key);
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        version: 1,
+        spellcheck: true,
+        codeBlockLineNumbers: false,
+        codeBlockWrap: false,
+        codeBlockIndent: "2",
+        autoPair: true,
+        smoothCaret: false,
+        inlineEval: false,
+      }),
+    );
+    expect(await ipc.getEditorPrefs()).toEqual({
+      ...defaults,
+      spellcheck: true,
+      autoPair: true,
+    });
+    localStorage.removeItem(key);
+  });
+
   it("stays silent and returns the normalized value when storage writes throw", async () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new Error("quota exceeded");
@@ -2223,6 +2249,7 @@ describe("desktop editor preferences IPC client", () => {
       autoPair: false,
       smoothCaret: false,
       inlineEval: false,
+      vimMode: false,
     });
     window.__TAURI_INTERNALS__ = {};
     vi.resetModules();
@@ -2240,6 +2267,7 @@ describe("desktop editor preferences IPC client", () => {
         autoPair: false,
         smoothCaret: false,
         inlineEval: false,
+        vimMode: false,
       };
       await desktop.setEditorPrefs(prefs);
       expect(tauriMocks.invoke).toHaveBeenLastCalledWith("set_editor_prefs", {

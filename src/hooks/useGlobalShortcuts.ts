@@ -37,6 +37,8 @@ function overlayOpen(): boolean {
 function isFormFieldTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName.toLowerCase();
+  if (target.isContentEditable) return true;
+  if (target.closest('[contenteditable="true"], [contenteditable=""]')) return true;
   return tag === "input" || tag === "textarea" || tag === "select";
 }
 
@@ -77,6 +79,7 @@ interface GlobalShortcutDeps {
   setMarkdownSourceMode: React.Dispatch<React.SetStateAction<boolean>>;
   readingMode: boolean;
   setReadingMode: React.Dispatch<React.SetStateAction<boolean>>;
+  toggleVimMode: () => void;
 }
 
 export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
@@ -109,6 +112,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
     setMarkdownSourceMode,
     readingMode,
     setReadingMode,
+    toggleVimMode,
   } = deps;
 
   // Global keyboard shortcuts (bubble phase): global actions and fixed keys.
@@ -217,6 +221,9 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
         case "view.resetZoom":
           resetEditorZoom();
           break;
+        case "edit.toggleVim":
+          toggleVimMode();
+          break;
         default:
           break;
       }
@@ -260,6 +267,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
       if (!hit || !("actionId" in hit)) return;
       const chord = chordFromEvent(e);
       if (!chord) return;
+      if (hit.actionId === "edit.toggleVim" && isFormFieldTarget(e.target)) return;
       if (!chordHasModifier(chord) && isFormFieldTarget(e.target)) return;
       e.preventDefault();
       const def = getAction(hit.actionId);
@@ -287,6 +295,7 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
     keymap,
     paneLayoutRef,
     readingMode,
+    toggleVimMode,
     reopenClosedTab,
     resetEditorZoom,
     saveAsSession,

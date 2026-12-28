@@ -8,6 +8,7 @@ export interface EditorPrefs {
   codeBlockLineNumbers: boolean;
   codeBlockWrap: boolean;
   codeBlockIndent: CodeBlockIndent;
+  vimMode: boolean;
   autoPair: boolean;
   smoothCaret: boolean;
   inlineEval: boolean;
@@ -19,6 +20,7 @@ export const DEFAULT_EDITOR_PREFS: Readonly<EditorPrefs> = Object.freeze({
   codeBlockLineNumbers: false,
   codeBlockWrap: false,
   codeBlockIndent: "2",
+  vimMode: false,
   autoPair: false,
   smoothCaret: false,
   inlineEval: false,
@@ -61,6 +63,7 @@ export function normalizeEditorPrefs(raw: unknown): EditorPrefs {
     ),
     codeBlockWrap: readBoolean(raw.codeBlockWrap, DEFAULT_EDITOR_PREFS.codeBlockWrap),
     codeBlockIndent: readIndent(raw.codeBlockIndent),
+    vimMode: readBoolean(raw.vimMode, DEFAULT_EDITOR_PREFS.vimMode),
     autoPair: readBoolean(raw.autoPair, DEFAULT_EDITOR_PREFS.autoPair),
     smoothCaret: readBoolean(raw.smoothCaret, DEFAULT_EDITOR_PREFS.smoothCaret),
     inlineEval: readBoolean(raw.inlineEval, DEFAULT_EDITOR_PREFS.inlineEval),
@@ -73,6 +76,7 @@ export function isDefaultEditorPrefs(prefs: EditorPrefs): boolean {
     prefs.codeBlockLineNumbers === DEFAULT_EDITOR_PREFS.codeBlockLineNumbers &&
     prefs.codeBlockWrap === DEFAULT_EDITOR_PREFS.codeBlockWrap &&
     prefs.codeBlockIndent === DEFAULT_EDITOR_PREFS.codeBlockIndent &&
+    prefs.vimMode === DEFAULT_EDITOR_PREFS.vimMode &&
     prefs.autoPair === DEFAULT_EDITOR_PREFS.autoPair &&
     prefs.smoothCaret === DEFAULT_EDITOR_PREFS.smoothCaret &&
     prefs.inlineEval === DEFAULT_EDITOR_PREFS.inlineEval

@@ -18,6 +18,7 @@ describe("editorPrefs", () => {
       autoPair: false,
       smoothCaret: false,
       inlineEval: false,
+      vimMode: false,
     });
     expect(Object.isFrozen(DEFAULT_EDITOR_PREFS)).toBe(true);
   });
@@ -55,6 +56,7 @@ describe("editorPrefs", () => {
       autoPair: false,
       smoothCaret: true,
       inlineEval: false,
+      vimMode: false,
     });
   });
 
@@ -85,6 +87,7 @@ describe("editorPrefs", () => {
         "smoothCaret",
         "spellcheck",
         "version",
+        "vimMode",
       ].sort(),
     );
   });
@@ -99,6 +102,7 @@ describe("editorPrefs", () => {
       { autoPair: true },
       { smoothCaret: true },
       { inlineEval: true },
+      { vimMode: true },
     ]) {
       expect(isDefaultEditorPrefs({ ...DEFAULT_EDITOR_PREFS, ...patch })).toBe(false);
     }

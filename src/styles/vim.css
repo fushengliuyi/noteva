@@ -1,0 +1,28 @@
+/* Vim mode status badge and light visual-line affordance. */
+.status-vim-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: ui-monospace, "Cascadia Code", "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.status-vim-badge:hover {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.ProseMirror[data-vim-mode="visual-line"] .ProseMirror-selectednode,
+.ProseMirror[data-vim-mode="visual-line"] .selectedCell {
+  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--accent) 45%, transparent);
+}

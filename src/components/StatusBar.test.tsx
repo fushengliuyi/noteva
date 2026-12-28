@@ -3,6 +3,10 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StatusBar } from "./StatusBar";
+import {
+  resetVimStatusStoreForTests,
+  setVimModeStatus,
+} from "../core/vimStatusStore";
 import { quickNoteStatusSummary } from "../core/quickNote";
 import type { FolderZipJobState } from "../core/folderZipExport";
 import type { OpenPresentation, TraySettingsView } from "../ipc/commands";
@@ -18,6 +22,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetVimStatusStoreForTests();
   if (root) {
     const current = root;
     act(() => current.unmount());
@@ -46,6 +51,8 @@ interface StatusBarOverrides {
   traySettings?: TraySettingsView;
   isDesktopRuntime?: boolean;
   onOpenEditorPrefs?: () => void;
+  vimMode?: boolean;
+  onDisableVimMode?: () => void;
 }
 
 function renderStatusBar(
@@ -66,6 +73,7 @@ function renderStatusBar(
   const onOpenEditorPrefs = overrides.onOpenEditorPrefs ?? vi.fn();
   const onSetOpenPresentation = vi.fn();
   const onSetTraySettings = vi.fn();
+  const onDisableVimMode = overrides.onDisableVimMode ?? vi.fn();
   act(() => {
     root!.render(
       createElement(StatusBar, {
@@ -83,6 +91,8 @@ function renderStatusBar(
         pageWidth: "standard",
         editorZoom: 100,
         readingMode: false,
+        vimMode: overrides.vimMode ?? false,
+        onDisableVimMode,
         commentsOnDemand: false,
         commentCreateDisabledReason: null,
         onCommentDocument: noop,
@@ -139,6 +149,8 @@ function renderStatusBar(
       }),
     );
   });
+  const vim = document.querySelector<HTMLButtonElement>(".status-vim-badge");
+  void vim;
   return {
     onOpenTemplates,
     onOpenImportWizard,
@@ -150,6 +162,7 @@ function renderStatusBar(
     onOpenEditorPrefs,
     onSetOpenPresentation,
     onSetTraySettings,
+    onDisableVimMode,
   };
 }
 
@@ -805,4 +818,73 @@ describe("StatusBar tray entry", () => {
     expect(onSetTraySettings).toHaveBeenCalledWith({ enabled: false });
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
   });
+
+  it("does not render the Vim badge when vimMode preference is off", () => {
+    setVimModeStatus("doc-1", "normal");
+    renderStatusBar(undefined, { vimMode: false });
+    expect(document.querySelector(".status-vim-badge")).toBeNull();
+  });
+
+  it("does not render the Vim badge when no editor owns the status", () => {
+    renderStatusBar(undefined, { vimMode: true });
+    expect(document.querySelector(".status-vim-badge")).toBeNull();
+  });
+
+  it("renders the four Vim mode labels, data attribute, aria label and title", () => {
+    const cases = [
+      ["normal", "NORMAL", "Vim 模式：Normal（点击关闭 Vim 模式）"],
+      ["insert", "INSERT", "Vim 模式：Insert（点击关闭 Vim 模式）"],
+      ["visual", "VISUAL", "Vim 模式：Visual（点击关闭 Vim 模式）"],
+      ["visual-line", "V-LINE", "Vim 模式：Visual-Line（点击关闭 Vim 模式）"],
+    ] as const;
+    for (const [mode, text, label] of cases) {
+      resetVimStatusStoreForTests();
+      if (root) {
+        act(() => root!.unmount());
+        root = null;
+      }
+      if (container) {
+        container.remove();
+        container = null;
+      }
+      document.body.innerHTML = "";
+      setVimModeStatus("doc-1", mode);
+      renderStatusBar(undefined, { vimMode: true });
+      const badge = document.querySelector<HTMLButtonElement>(".status-vim-badge");
+      expect(badge).not.toBeNull();
+      expect(badge?.textContent).toBe(text);
+      expect(badge?.dataset.vimMode).toBe(mode);
+      expect(badge?.getAttribute("aria-label")).toBe(label);
+      expect(badge?.getAttribute("title")).toBe(label);
+    }
+  });
+
+  it("places the badge before the appearance button and disables Vim on click without stealing focus", () => {
+    setVimModeStatus("doc-1", "visual");
+    const { onDisableVimMode } = renderStatusBar(undefined, { vimMode: true });
+    const badge = document.querySelector<HTMLButtonElement>(".status-vim-badge")!;
+    const appearance = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="外观设置"]',
+    )!;
+    expect(badge.compareDocumentPosition(appearance) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    badge.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+    act(() => {
+      badge.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onDisableVimMode).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates the badge when the focused editor mode changes", () => {
+    setVimModeStatus("doc-1", "normal");
+    renderStatusBar(undefined, { vimMode: true });
+    expect(document.querySelector(".status-vim-badge")?.textContent).toBe("NORMAL");
+    act(() => {
+      setVimModeStatus("doc-1", "insert");
+    });
+    expect(document.querySelector(".status-vim-badge")?.textContent).toBe("INSERT");
+    expect(document.querySelector<HTMLElement>(".status-vim-badge")?.dataset.vimMode).toBe("insert");
+  });
+
 });

@@ -1,0 +1,1337 @@
+import { Extension } from "@tiptap/core";
+import type { Node as ProseNode } from "@tiptap/pm/model";
+import {
+  Plugin,
+  PluginKey,
+  TextSelection,
+  type Transaction,
+} from "@tiptap/pm/state";
+import type { EditorView } from "@tiptap/pm/view";
+import { closeHistory, redo as pmRedo, undo as pmUndo } from "@tiptap/pm/history";
+import { isKeyRecording } from "../../core/keyRecording";
+import type { EditorPrefs } from "../../core/editorPrefs";
+import { DEFAULT_EDITOR_PREFS } from "../../core/editorPrefs";
+import { pushToast } from "../../core/toastStore";
+import { indentText, outdentWidth } from "../../core/codeIndent";
+import {
+  clearVimModeStatus,
+  setVimModeStatus,
+} from "../../core/vimStatusStore";
+import {
+  buildVimBuffer,
+  clampNormalPosition,
+  firstNonBlank,
+  lineAt,
+  lineIndexAtPosition,
+} from "../../core/vim/buffer";
+import type {
+  VimBuffer,
+  VimEffect,
+  VimLine,
+  VimState,
+} from "../../core/vim/types";
+import { normalizeVimKey } from "../../core/vim/keymap";
+import { recordInsertText, reduceVimKey } from "../../core/vim/reducer";
+import { createInitialVimState } from "../../core/vim/types";
+import { isVimRedoChord } from "../../core/vim/keymap";
+import type { BlockSelectionApi } from "../markdown/useBlockSelection";
+
+export interface VimFindActions {
+  openFind: () => void;
+  stepFind: (delta: 1 | -1) => void;
+  getQuery?: () => string;
+  setQuery?: (query: string) => void;
+}
+
+export interface VimModeOptions {
+  getPrefs: () => EditorPrefs;
+  subscribePrefs?: (listener: (prefs: EditorPrefs) => void) => () => void;
+  findActions?: VimFindActions;
+  editorId?: string;
+  getBlockSelection?: () => BlockSelectionApi | null;
+}
+
+interface VimPluginState {
+  vim: VimState;
+  lastSearchQuery: string;
+}
+
+export const vimModePluginKey = new PluginKey<VimPluginState>("notevaVimMode");
+
+let fallbackEditorSequence = 0;
+let lastHint: { message: string; at: number } | null = null;
+
+export function resetVimHintDedupeForTests(): void {
+  lastHint = null;
+}
+
+function showVimHint(message: string): void {
+  const now = Date.now();
+  if (lastHint && lastHint.message === message && now - lastHint.at < 300) {
+    return;
+  }
+  lastHint = { message, at: now };
+  pushToast({ message, type: "info", duration: 1500 });
+}
+
+function clampDocPos(doc: ProseNode, pos: number): number {
+  return Math.max(0, Math.min(pos, doc.content.size));
+}
+
+function isInlineDocPos(doc: ProseNode, pos: number): boolean {
+  const clamped = clampDocPos(doc, pos);
+  return doc.resolve(clamped).parent.inlineContent;
+}
+
+function textSelectionAt(doc: ProseNode, pos: number): TextSelection {
+  const clamped = clampDocPos(doc, pos);
+  if (!isInlineDocPos(doc, clamped)) {
+    return TextSelection.near(doc.resolve(clamped), 1) as TextSelection;
+  }
+  try {
+    return TextSelection.create(doc, clamped);
+  } catch {
+    return TextSelection.near(doc.resolve(clamped), 1) as TextSelection;
+  }
+}
+
+function textSelectionBetween(
+  doc: ProseNode,
+  anchor: number,
+  head: number,
+): TextSelection {
+  const a = clampDocPos(doc, anchor);
+  const b = clampDocPos(doc, head);
+  if (!isInlineDocPos(doc, a) || !isInlineDocPos(doc, b)) {
+    return TextSelection.between(doc.resolve(a), doc.resolve(b), 1) as TextSelection;
+  }
+  try {
+    return TextSelection.create(doc, a, b);
+  } catch {
+    return TextSelection.between(doc.resolve(a), doc.resolve(b), 1) as TextSelection;
+  }
+}
+
+function currentBuffer(view: EditorView, state: VimState, prefs: EditorPrefs): VimBuffer {
+  const sel = view.state.selection;
+  let cursor: number;
+  if (state.mode === "normal") {
+    cursor = sel.empty ? sel.head : Math.min(sel.from, sel.head);
+  } else if (state.mode === "insert") {
+    cursor = sel.head;
+  } else {
+    // Visual selections include their head character; ProseMirror exposes
+    // the forward head as an exclusive boundary, so step back one char.
+    const forward = !sel.empty && sel.head > sel.anchor;
+    cursor = forward ? Math.max(0, sel.head - 1) : sel.head;
+  }
+  return buildVimBuffer(view.state.doc, {
+    cursor,
+    selection: {
+      from: sel.from,
+      to: sel.to,
+      anchor: sel.anchor,
+      head: sel.head,
+      empty: sel.empty,
+    },
+    editable: view.editable,
+    codeIndent: prefs.codeBlockIndent,
+  });
+}
+
+function transactionText(tr: Transaction): { inserted: string; deleted: number } {
+  let inserted = "";
+  let deleted = 0;
+  for (const step of tr.steps) {
+    const candidate = step as unknown as {
+      from?: number;
+      to?: number;
+      slice?: { content: { size: number; textBetween: (from: number, to: number, blockSep: string, leafText: string) => string } };
+    };
+    if (
+      typeof candidate.from === "number" &&
+      typeof candidate.to === "number" &&
+      candidate.slice
+    ) {
+      const content = candidate.slice.content;
+      inserted += content.textBetween(0, content.size, "\n", "\uFFFC");
+      deleted += candidate.to - candidate.from;
+    }
+  }
+  return { inserted, deleted };
+}
+
+function clearTransientState(state: VimState): VimState {
+  if (
+    !state.pending &&
+    !state.prefix &&
+    state.count === "" &&
+    state.hint === null
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    pending: null,
+    prefix: null,
+    count: "",
+    hint: null,
+  };
+}
+
+function listItemAncestor(
+  doc: ProseNode,
+  pos: number,
+): { depth: number; from: number; to: number; node: ProseNode } | null {
+  const $pos = doc.resolve(clampDocPos(doc, pos));
+  for (let d = $pos.depth; d >= 1; d -= 1) {
+    const node = $pos.node(d);
+    if (node.type.name === "listItem" || node.type.name === "taskItem") {
+      return {
+        depth: d,
+        from: $pos.before(d),
+        to: $pos.after(d),
+        node,
+      };
+    }
+  }
+  return null;
+}
+
+function blockquoteAncestor(
+  doc: ProseNode,
+  pos: number,
+): { depth: number; from: number; to: number; node: ProseNode } | null {
+  const $pos = doc.resolve(clampDocPos(doc, pos));
+  for (let d = 1; d <= $pos.depth; d += 1) {
+    const node = $pos.node(d);
+    if (node.type.name === "blockquote") {
+      return {
+        depth: d,
+        from: $pos.before(d),
+        to: $pos.after(d),
+        node,
+      };
+    }
+  }
+  return null;
+}
+
+function selectionPosAfterDelete(
+  tr: Transaction,
+  cursor: number,
+  from: number,
+): number {
+  if (cursor <= from) return cursor;
+  return tr.mapping.map(cursor, -1);
+}
+
+function applyQuoteOp(
+  tr: Transaction,
+  buffer: VimBuffer,
+  effect: Extract<VimEffect, { kind: "blockOp" }>,
+  doc: ProseNode,
+): { applied: boolean; cursor: number } {
+  const lines = effect.lineIndexes
+    .map((i) => buffer.lines[i])
+    .filter((l): l is VimLine => Boolean(l))
+    .filter((l) => l.kind !== "atom" && l.kind !== "table_cell" && !l.inListItem);
+  if (lines.length === 0) return { applied: false, cursor: effect.from };
+  const allQuoted = lines.every((l) => l.inBlockquote);
+  if (allQuoted) {
+    // Unwrap distinct blockquote ancestors bottom-up.
+    const quotes = new Map<number, { from: number; to: number; content: ProseNode["content"] }>();
+    for (const line of lines) {
+      const quote = blockquoteAncestor(doc, line.from);
+      if (quote && !quotes.has(quote.from)) {
+        quotes.set(quote.from, {
+          from: quote.from,
+          to: quote.to,
+          content: quote.node.content,
+        });
+      }
+    }
+    const ordered = [...quotes.values()].sort((a, b) => b.from - a.from);
+    if (ordered.length === 0) return { applied: false, cursor: effect.from };
+    for (const quote of ordered) {
+      tr.replaceWith(quote.from, quote.to, quote.content);
+    }
+    const first = tr.mapping.map(lines[0].from, -1);
+    return { applied: true, cursor: first };
+  }
+  if (effect.op === ">") {
+    const unquoted = lines.filter((l) => !l.inBlockquote);
+    const ranges = new Map<number, { from: number; to: number }>();
+    for (const line of unquoted) {
+      ranges.set(line.blockFrom, { from: line.blockFrom, to: line.blockTo });
+    }
+    const ordered = [...ranges.values()].sort((a, b) => b.from - a.from);
+    let any = false;
+    for (const range of ordered) {
+      if (
+        range.from < 0 ||
+        range.to > doc.content.size ||
+        range.to <= range.from
+      ) {
+        continue;
+      }
+      const $from = tr.doc.resolve(range.from);
+      const $to = tr.doc.resolve(range.to);
+      const blockRange = $from.blockRange($to);
+      if (blockRange) {
+        try {
+          tr.wrap(blockRange, [
+            { type: tr.doc.type.schema.nodes.blockquote },
+          ]);
+          any = true;
+        } catch {
+          // Skip blocks that cannot be wrapped (e.g. wrappers).
+        }
+      }
+    }
+    return {
+      applied: any,
+      cursor: any ? tr.mapping.map(lines[0].from, -1) : lines[0].from,
+    };
+  }
+  // `<`: remove quote from quoted lines only.
+  const quoted = lines.filter((l) => l.inBlockquote);
+  const quotes = new Map<number, { from: number; to: number; content: ProseNode["content"] }>();
+  for (const line of quoted) {
+    const quote = blockquoteAncestor(doc, line.from);
+    if (quote && !quotes.has(quote.from)) {
+      quotes.set(quote.from, {
+        from: quote.from,
+        to: quote.to,
+        content: quote.node.content,
+      });
+    }
+  }
+  const ordered = [...quotes.values()].sort((a, b) => b.from - a.from);
+  if (ordered.length === 0) return { applied: false, cursor: effect.from };
+  for (const quote of ordered) {
+    tr.replaceWith(quote.from, quote.to, quote.content);
+  }
+  const first = tr.mapping.map(lines[0].from, -1);
+  return { applied: true, cursor: first };
+}
+
+function applyCodeOp(
+  tr: Transaction,
+  buffer: VimBuffer,
+  effect: Extract<VimEffect, { kind: "blockOp" }>,
+  prefs: EditorPrefs,
+): { applied: boolean; cursor: number } {
+  const lines = effect.lineIndexes
+    .map((i) => buffer.lines[i])
+    .filter((l) => l && l.kind === "code_line");
+  if (lines.length === 0) return { applied: false, cursor: effect.from };
+  const unit = indentText(prefs.codeBlockIndent);
+  let applied = false;
+  const ordered = [...lines].sort((a, b) => b.from - a.from);
+  for (const line of ordered) {
+    if (effect.op === ">") {
+      tr.insertText(unit, line.from);
+      applied = true;
+    } else {
+      const remove = outdentWidth(line.text, 0, prefs.codeBlockIndent);
+      if (remove > 0) {
+        tr.delete(line.from, line.from + remove);
+        applied = true;
+      }
+    }
+  }
+  const first = lines[0];
+  const mapped = tr.mapping.map(firstNonBlank(first), effect.op === ">" ? 1 : -1);
+  return { applied, cursor: mapped };
+}
+
+function applyListOp(
+  tr: Transaction,
+  buffer: VimBuffer,
+  effect: Extract<VimEffect, { kind: "blockOp" }>,
+  doc: ProseNode,
+): { applied: boolean; cursor: number } {
+  const lines = effect.lineIndexes
+    .map((i) => buffer.lines[i])
+    .filter((l): l is VimLine => Boolean(l) && Boolean(l.inListItem));
+  if (lines.length === 0) return { applied: false, cursor: effect.from };
+  let applied = false;
+  let cursor = effect.from;
+  // Operate on the first (usually only) target line per transaction to keep
+  // transforms simple and within one closeHistory group.
+  for (const line of [...lines].sort((a, b) => b.from - a.from)) {
+    const item = listItemAncestor(doc, line.from);
+    if (!item) continue;
+    const $pos = doc.resolve(clampDocPos(doc, line.from));
+    const parentDepth = item.depth - 1;
+    if (parentDepth < 1) continue;
+    const listNode = $pos.node(parentDepth);
+    const listFrom = $pos.before(parentDepth);
+    const listTo = $pos.after(parentDepth);
+    const itemIndex = $pos.index(parentDepth);
+
+    if (effect.op === ">") {
+      if (itemIndex <= 0) continue;
+      const itemNode = doc.nodeAt(item.from);
+      if (!itemNode) continue;
+      const prevNode = listNode.child(itemIndex - 1);
+      const prevFrom = item.from - prevNode.nodeSize;
+      void prevFrom;
+      const offsetInItem = line.from - item.from;
+      const newList = listNode.type.create(listNode.attrs, itemNode);
+      const prevEnd = item.from;
+      tr.delete(item.from, item.to);
+      tr.insert(prevEnd - 1, newList);
+      applied = true;
+      cursor = prevEnd - 1 + 1 + offsetInItem;
+      break;
+    } else {
+      const itemNode = doc.nodeAt(item.from);
+      if (!itemNode) continue;
+      const offsetInItem = line.from - item.from;
+      // Nested list? Lift one level into the outer list.
+      const grandDepth = parentDepth - 1;
+      let nestedList = false;
+      if (grandDepth >= 1) {
+        const parentNode = $pos.node(grandDepth);
+        nestedList =
+          parentNode.type.name === "listItem" ||
+          parentNode.type.name === "taskItem";
+      }
+      if (nestedList) {
+        const outerItemDepth = grandDepth;
+        const outerItemTo = $pos.after(outerItemDepth);
+        const onlyItem = listNode.childCount === 1;
+        const delFrom = onlyItem ? listFrom : item.from;
+        const delTo = onlyItem ? listTo : item.to;
+        tr.delete(delFrom, delTo);
+        const shiftedOuterTo = outerItemTo - (delTo - delFrom);
+        tr.insert(shiftedOuterTo, itemNode);
+        applied = true;
+        cursor = shiftedOuterTo + offsetInItem;
+        break;
+      }
+      // Top-level list item: lift its content out as sibling block(s).
+      const onlyItem = listNode.childCount === 1;
+      const delFrom = onlyItem ? listFrom : item.from;
+      const delTo = onlyItem ? listTo : item.to;
+      tr.delete(delFrom, delTo);
+      const shiftedListTo = listTo - (delTo - delFrom);
+      tr.insert(shiftedListTo, itemNode.content);
+      applied = true;
+      cursor = shiftedListTo + offsetInItem - 1;
+      break;
+    }
+  }
+  return { applied, cursor };
+}
+
+function applyBlockOpToTransaction(
+  tr: Transaction,
+  buffer: VimBuffer,
+  effect: Extract<VimEffect, { kind: "blockOp" }>,
+  prefs: EditorPrefs,
+  doc: ProseNode,
+): { applied: boolean; cursor: number } {
+  const targetLines = effect.lineIndexes
+    .map((i) => buffer.lines[i])
+    .filter(Boolean);
+  if (targetLines.some((l) => l.table)) {
+    return { applied: false, cursor: effect.from };
+  }
+  if (effect.kindHint === "code") {
+    return applyCodeOp(tr, buffer, effect, prefs);
+  }
+  if (effect.kindHint === "list") {
+    return applyListOp(tr, buffer, effect, doc);
+  }
+  return applyQuoteOp(tr, buffer, effect, doc);
+}
+
+interface DispatchResult {
+  lastSearchQuery?: string;
+  hint?: string;
+  undoCount?: number;
+  redoCount?: number;
+}
+
+function dispatchVimEffects(
+  view: EditorView,
+  nextState: VimState,
+  effects: VimEffect[],
+  prefs: EditorPrefs,
+  options: VimModeOptions,
+  prevSearchQuery: string,
+): DispatchResult {
+  const tr = view.state.tr;
+  const originalDoc = view.state.doc;
+  const buffer = buildVimBuffer(view.state.doc, {
+    cursor: view.state.selection.head,
+    selection: {
+      from: view.state.selection.from,
+      to: view.state.selection.to,
+      anchor: view.state.selection.anchor,
+      head: view.state.selection.head,
+      empty: view.state.selection.empty,
+    },
+    editable: view.editable,
+    codeIndent: prefs.codeBlockIndent,
+  });
+  const schema = view.state.schema;
+  let docChanged = false;
+  let selectionApplied = false;
+  let lastSearchQuery = prevSearchQuery;
+  let hint: string | undefined;
+  let undoCount = 0;
+  let redoCount = 0;
+  let finalCursor: number | null = null;
+  let stateOverride: VimState = nextState;
+
+  const setSelection = (sel: TextSelection) => {
+    tr.setSelection(sel);
+    selectionApplied = true;
+  };
+
+  for (const effect of effects) {
+    switch (effect.kind) {
+      case "moveTo": {
+        setSelection(textSelectionAt(tr.doc, effect.pos));
+        finalCursor = effect.pos;
+        break;
+      }
+      case "exitVisual": {
+        setSelection(textSelectionAt(tr.doc, effect.pos));
+        finalCursor = effect.pos;
+        break;
+      }
+      case "visualSelect":
+      case "enterVisual": {
+        if (effect.kind === "enterVisual") {
+          options.getBlockSelection?.()?.clear();
+        }
+        const linewise =
+          effect.kind === "enterVisual"
+            ? effect.linewise
+            : effect.linewise;
+        const anchor = effect.kind === "enterVisual" ? effect.anchor : effect.anchor;
+        const head = effect.kind === "enterVisual" ? effect.head : effect.head;
+        if (linewise) {
+          const aIdx = lineIndexAtPosition(buffer.lines, anchor);
+          const hIdx = lineIndexAtPosition(buffer.lines, head);
+          const lo = Math.max(0, Math.min(aIdx, hIdx));
+          const hi = Math.max(lo, Math.max(aIdx, hIdx));
+          const first = buffer.lines[lo];
+          const last = buffer.lines[hi] ?? first;
+          if (first && last) {
+            setSelection(
+              textSelectionBetween(tr.doc, first.from, Math.max(first.from, last.to)),
+            );
+          }
+        } else {
+          const lo = Math.min(anchor, head);
+          const hi = Math.max(anchor, head);
+          const line = lineAt(buffer.lines, hi);
+          if (line.kind === "atom") {
+            setSelection(textSelectionAt(tr.doc, line.from));
+          } else {
+            const end =
+              hi >= line.to
+                ? line.to
+                : Math.min(line.to, hi + 1);
+            if (anchor <= head) {
+              setSelection(textSelectionBetween(tr.doc, lo, Math.max(lo, end)));
+            } else {
+              setSelection(textSelectionBetween(tr.doc, Math.max(lo, end), lo));
+            }
+          }
+        }
+        break;
+      }
+      case "enterInsert": {
+        setSelection(textSelectionAt(tr.doc, effect.pos));
+        finalCursor = effect.pos;
+        break;
+      }
+      case "deleteRange": {
+        if (effect.to <= effect.from) {
+          setSelection(textSelectionAt(tr.doc, effect.cursor));
+          finalCursor = effect.cursor;
+          break;
+        }
+        const covered = buffer.lines.filter(
+          (l) =>
+            l.kind !== "atom" &&
+            l.textblockFrom >= effect.from - 1 &&
+            l.textblockTo <= effect.to + 1,
+        );
+        const wholeDoc =
+          effect.linewise &&
+          effect.from <= (buffer.lines[0]?.blockFrom ?? 0) &&
+          effect.to >= originalDoc.content.size;
+        if (wholeDoc) {
+          const paragraph = schema.nodes.paragraph.create();
+          tr.replaceWith(0, tr.doc.content.size, paragraph);
+          docChanged = true;
+          setSelection(textSelectionAt(tr.doc, 1));
+          finalCursor = 1;
+          break;
+        }
+        const isC = effect.enterInsert && effect.linewise;
+        if (isC) {
+          // cv/cc clears text inside the block(s) without deleting the first
+          // paragraph node; extra blocks are removed.
+          if (covered.length > 1) {
+            const first = covered[0];
+            const last = covered[covered.length - 1];
+            tr.delete(first.from, last.textblockTo);
+          } else {
+            const line = covered[0] ?? lineAt(buffer.lines, effect.from);
+            tr.delete(line.from, line.to);
+          }
+          docChanged = true;
+          const target = covered[0]?.from ?? effect.cursor;
+          const mapped = clampDocPos(tr.doc, target);
+          setSelection(textSelectionAt(tr.doc, mapped));
+          finalCursor = mapped;
+          break;
+        }
+        tr.delete(effect.from, effect.to);
+        docChanged = true;
+        let mapped = selectionPosAfterDelete(tr, effect.cursor, effect.from);
+        mapped = clampDocPos(tr.doc, mapped);
+        setSelection(textSelectionAt(tr.doc, mapped));
+        finalCursor = mapped;
+        break;
+      }
+      case "replaceRange": {
+        if (effect.linewise) {
+          const firstIdx = lineIndexAtPosition(buffer.lines, effect.from);
+          const lastIdx = lineIndexAtPosition(
+            buffer.lines,
+            Math.max(effect.from, effect.to - 1),
+          );
+          const first = buffer.lines[firstIdx];
+          const last = buffer.lines[lastIdx] ?? first;
+          if (first && last) {
+            if (firstIdx === lastIdx) {
+              tr.insertText(effect.text, first.from, Math.min(effect.to, first.to));
+            } else {
+              tr.delete(first.from, last.textblockTo);
+              if (effect.text.length > 0) {
+                const paragraph = schema.nodes.paragraph.create(
+                  null,
+                  schema.text(effect.text),
+                );
+                tr.insert(first.textblockFrom, paragraph);
+              }
+            }
+            docChanged = true;
+          }
+        } else if (effect.to > effect.from) {
+          tr.insertText(effect.text, effect.from, effect.to);
+          docChanged = true;
+        } else if (effect.text.length > 0) {
+          tr.insertText(effect.text, effect.from);
+          docChanged = true;
+        }
+        const mapped = clampDocPos(tr.doc, effect.cursor);
+        setSelection(textSelectionAt(tr.doc, mapped));
+        finalCursor = mapped;
+        break;
+      }
+      case "blockOp": {
+        const result = applyBlockOpToTransaction(
+          tr,
+          buffer,
+          effect,
+          prefs,
+          originalDoc,
+        );
+        if (result.applied) {
+          docChanged = true;
+          const mapped = clampDocPos(tr.doc, result.cursor);
+          setSelection(textSelectionAt(tr.doc, mapped));
+          finalCursor = mapped;
+        } else if (!hint) {
+          hint = "当前块不支持该命令";
+        }
+        break;
+      }
+      case "joinLines": {
+        const start = effect.lineIndex;
+        const count = Math.min(effect.count, buffer.lines.length - start);
+        if (count > 1) {
+          for (let i = start + count - 2; i >= start; i -= 1) {
+            const cur = buffer.lines[i];
+            const next = buffer.lines[i + 1];
+            if (!cur || !next || next.kind === "atom" || next.table) continue;
+            tr.delete(cur.to, next.from);
+            docChanged = true;
+            if (
+              effect.separator &&
+              cur.text.length > 0 &&
+              next.text.length > 0
+            ) {
+              tr.insertText(effect.separator, cur.to);
+            }
+          }
+          const first = buffer.lines[start];
+          if (first) {
+            const mapped = clampDocPos(tr.doc, tr.mapping.map(first.from, -1));
+            setSelection(textSelectionAt(tr.doc, mapped));
+            finalCursor = mapped;
+          }
+        }
+        break;
+      }
+      case "openLine": {
+        const line = buffer.lines[effect.lineIndex];
+        if (!line) break;
+        let cursor = line.from;
+        if (line.kind === "atom") {
+          const paragraph = schema.nodes.paragraph.create();
+          const insertPos =
+            effect.direction === "below" ? line.blockTo : line.blockFrom;
+          tr.insert(insertPos, paragraph);
+          cursor = insertPos + 1;
+          docChanged = true;
+        } else if (line.kind === "code_line") {
+          if (effect.direction === "below") {
+            const insertion = "\n".repeat(Math.max(1, effect.count));
+            tr.insertText(insertion, line.to);
+            cursor = line.to + insertion.length;
+          } else {
+            const insertion = "\n".repeat(Math.max(1, effect.count));
+            tr.insertText(insertion, line.from);
+            cursor = line.from + Math.max(0, insertion.length - 1);
+          }
+          docChanged = true;
+        } else if (line.inListItem) {
+          const item = listItemAncestor(originalDoc, line.from);
+          if (item) {
+            const $pos = originalDoc.resolve(clampDocPos(originalDoc, line.from));
+            const parentDepth = item.depth - 1;
+            const listNode = $pos.node(parentDepth);
+            const itemNode = originalDoc.nodeAt(item.from);
+            const itemType = itemNode?.type ?? schema.nodes.listItem;
+            const nodes = [];
+            const repeats = Math.max(1, effect.count);
+            for (let i = 0; i < repeats; i += 1) {
+              nodes.push(
+                itemType.create(
+                  itemNode?.attrs ?? null,
+                  schema.nodes.paragraph.create(),
+                ),
+              );
+            }
+            const insertPos =
+              effect.direction === "below" ? item.to : item.from;
+            tr.insert(insertPos, nodes);
+            docChanged = true;
+            cursor = insertPos + 1 + 1;
+            void listNode;
+          }
+        } else {
+          const insertPos =
+            effect.direction === "below"
+              ? line.inBlockquote && !line.inListItem
+                ? line.textblockTo
+                : line.blockTo
+              : line.inBlockquote && !line.inListItem
+                ? line.textblockFrom
+                : line.blockFrom;
+          const nodes = [];
+          const repeats = Math.max(1, effect.count);
+          for (let i = 0; i < repeats; i += 1) {
+            nodes.push(schema.nodes.paragraph.create());
+          }
+          const before = tr.doc.childCount;
+          const parentNode = originalDoc.resolve(insertPos);
+          void parentNode;
+          tr.insert(insertPos, nodes);
+          docChanged = tr.doc.childCount !== before || true;
+          cursor = insertPos + 1;
+        }
+        selectionApplied = true;
+        finalCursor = cursor;
+        stateOverride = {
+          ...nextState,
+          insertSession: nextState.insertSession
+            ? { ...nextState.insertSession, startPos: cursor }
+            : nextState.insertSession,
+        };
+        setSelection(textSelectionAt(tr.doc, cursor));
+        break;
+      }
+      case "insertLines": {
+        const line = buffer.lines[effect.lineIndex];
+        if (!line) break;
+        const text = effect.lines.join("\n");
+        for (let i = 0; i < Math.max(1, effect.count); i += 1) {
+          if (line.kind === "code_line") {
+            if (effect.direction === "below") {
+              tr.insertText(`\n${text}`, line.to);
+            } else {
+              tr.insertText(`${text}\n`, line.from);
+            }
+          } else {
+            const insertPos =
+              effect.direction === "below" ? line.blockTo : line.blockFrom;
+            const nodes = effect.lines.map((segment) =>
+              schema.nodes.paragraph.create(
+                null,
+                segment ? schema.text(segment) : null,
+              ),
+            );
+            tr.insert(insertPos, nodes);
+            setSelection(textSelectionAt(tr.doc, insertPos + 1));
+            finalCursor = insertPos + 1;
+          }
+          docChanged = true;
+        }
+        break;
+      }
+      case "paste": {
+        const line = buffer.lines[effect.lineIndex];
+        if (!line) break;
+        if (line.table || line.kind === "atom") {
+          hint = "当前块不支持该命令";
+          break;
+        }
+        const repeated = Array.from({ length: Math.max(1, effect.count) }, () => effect.text).join(effect.linewise ? "\n" : "");
+        if (effect.linewise) {
+          const segments = repeated.split("\n");
+          if (line.kind === "code_line") {
+            const text = segments.join("\n");
+            if (effect.before) {
+              const insertion = `${text}\n`;
+              tr.insertText(insertion, line.from);
+              setSelection(textSelectionAt(tr.doc, line.from));
+              finalCursor = line.from;
+            } else {
+              const insertion = `\n${text}`;
+              tr.insertText(insertion, line.to);
+              setSelection(textSelectionAt(tr.doc, line.to + 1));
+              finalCursor = line.to + 1;
+            }
+            docChanged = true;
+          } else {
+            const insertPos =
+              effect.before
+                ? line.inBlockquote && !line.inListItem
+                  ? line.textblockFrom
+                  : line.blockFrom
+                : line.inBlockquote && !line.inListItem
+                  ? line.textblockTo
+                  : line.blockTo;
+            const nodes = segments.map((segment) =>
+              schema.nodes.paragraph.create(
+                null,
+                segment ? schema.text(segment) : null,
+              ),
+            );
+            tr.insert(insertPos, nodes);
+            docChanged = true;
+            const cursor = insertPos + 1;
+            setSelection(textSelectionAt(tr.doc, cursor));
+            finalCursor = cursor;
+          }
+        } else {
+          const text = effect.text.repeat(Math.max(1, effect.count));
+          const insertPos = effect.before
+            ? effect.cursor
+            : line.to <= line.from
+              ? line.from
+              : Math.min(line.to, effect.cursor + 1);
+          tr.insertText(text, insertPos);
+          docChanged = true;
+          const cursor = effect.before
+            ? insertPos
+            : clampNormalPosition(
+                lineAt(buffer.lines, insertPos),
+                insertPos + Math.max(0, text.length - 1),
+              );
+          const mapped = clampDocPos(tr.doc, tr.mapping.map(cursor, 1));
+          setSelection(textSelectionAt(tr.doc, mapped));
+          finalCursor = mapped;
+        }
+        break;
+      }
+      case "repeatInsertText": {
+        const combined = Array.from(
+          { length: Math.max(1, effect.count) },
+          () => effect.text,
+        ).join("");
+        if (combined.length === 0) break;
+        const lineIndex =
+          buffer.lines.length > 0
+            ? lineIndexAtPosition(buffer.lines, effect.lineIndex >= 0 ? effect.lineIndex : buffer.cursor)
+            : -1;
+        const line = lineIndex >= 0 ? buffer.lines[lineIndex] : undefined;
+        if (!line || line.kind === "atom" || line.table) {
+          hint = "当前块不支持该命令";
+          break;
+        }
+        if (!combined.includes("\n")) {
+          const pos = clampNormalPosition(line, line.from === line.to ? line.from : effect.lineIndex >= 0 ? line.from : buffer.cursor);
+          // Replay at the current cursor position, not the line start.
+          const at = clampDocPos(originalDoc, view.state.selection.head);
+          tr.insertText(combined, at);
+          docChanged = true;
+          const cursor = clampDocPos(tr.doc, at + combined.length - 1);
+          setSelection(textSelectionAt(tr.doc, cursor));
+          finalCursor = cursor;
+          void pos;
+        } else {
+          const parts = combined.split("\n");
+          const at = clampDocPos(originalDoc, view.state.selection.head);
+          tr.insertText(parts[0], at);
+          const insertAfter =
+            line.inBlockquote && !line.inListItem
+              ? line.textblockTo
+              : line.blockTo;
+          const nodes = parts.slice(1).map((segment) =>
+            schema.nodes.paragraph.create(
+              null,
+              segment ? schema.text(segment) : null,
+            ),
+          );
+          if (nodes.length > 0) tr.insert(insertAfter, nodes);
+          docChanged = true;
+          const lastText = parts[parts.length - 1];
+          const cursor =
+            nodes.length > 0
+              ? clampDocPos(tr.doc, insertAfter + 1 + Math.max(0, lastText.length - 1))
+              : clampDocPos(tr.doc, at + parts[0].length - 1);
+          setSelection(textSelectionAt(tr.doc, cursor));
+          finalCursor = cursor;
+        }
+        break;
+      }
+      case "undo":
+        undoCount += Math.max(1, effect.count);
+        break;
+      case "redo":
+        redoCount += Math.max(1, effect.count);
+        break;
+      case "hint":
+        hint = effect.message;
+        break;
+      case "inlineHint":
+        hint = effect.message;
+        break;
+      case "openFind":
+        options.findActions?.openFind();
+        break;
+      case "searchStep": {
+        const current = options.findActions?.getQuery?.().trim() ?? "";
+        if (current) lastSearchQuery = current;
+        if (!current && lastSearchQuery) {
+          options.findActions?.setQuery?.(lastSearchQuery);
+        }
+        if (current || lastSearchQuery) {
+          options.findActions?.stepFind(effect.delta);
+        } else if (!lastSearchQuery) {
+          hint = "没有查找内容";
+        }
+        break;
+      }
+      case "yank":
+      case "findChar":
+      case "findRepeat":
+      case "clearPending":
+      case "passThrough":
+      case "noop":
+      case "repeat":
+      case "insertText":
+      case "backspace":
+      case "deleteForward":
+        break;
+    }
+  }
+
+  if (hint) showVimHint(hint);
+  if (docChanged) closeHistory(tr);
+  if (effects.some((e) => e.kind === "undo")) {
+    // Undo is handled by the history command below.
+  }
+  const hasMetaUpdate = effects.length > 0 || undoCount > 0 || redoCount > 0;
+  if (docChanged || selectionApplied) {
+    if (tr.selection instanceof TextSelection && finalCursor === null && selectionApplied) {
+      // selection already set
+    }
+    view.dispatch(tr.setMeta(vimModePluginKey, {
+      vim: stateOverride,
+      lastSearchQuery,
+    }));
+  } else if (hasMetaUpdate && undoCount === 0 && redoCount === 0) {
+    view.dispatch(
+      view.state.tr.setMeta(vimModePluginKey, {
+        vim: stateOverride,
+        lastSearchQuery,
+      }),
+    );
+  } else if (undoCount > 0 || redoCount > 0) {
+    // Persist Normal mode before the history command dispatches its own tr.
+    view.dispatch(
+      view.state.tr.setMeta(vimModePluginKey, {
+        vim: stateOverride,
+        lastSearchQuery,
+      }),
+    );
+    if (undoCount > 0) {
+      for (let i = 0; i < undoCount; i += 1) {
+        const ok = pmUndo(view.state, (historyTr) => view.dispatch(historyTr));
+        if (!ok) {
+          if (i === 0) showVimHint("没有可撤销的操作");
+          break;
+        }
+      }
+    }
+    if (redoCount > 0) {
+      for (let i = 0; i < redoCount; i += 1) {
+        const ok = pmRedo(view.state, (historyTr) => view.dispatch(historyTr));
+        if (!ok) {
+          if (i === 0) showVimHint("没有可重做的操作");
+          break;
+        }
+      }
+    }
+  } else if (hasMetaUpdate) {
+    view.dispatch(
+      view.state.tr.setMeta(vimModePluginKey, {
+        vim: stateOverride,
+        lastSearchQuery,
+      }),
+    );
+  }
+  return { lastSearchQuery, hint, undoCount, redoCount };
+}
+
+export interface VimKeyHandlerContext {
+  options: VimModeOptions;
+  getPluginState: (view: EditorView) => VimPluginState | undefined;
+}
+
+/**
+ * Shared keydown entry. Returns true when Vim consumed the key. Modifier
+ * shortcuts, IME composition, read-only views and a disabled preference all
+ * return false so the host editor handles them unchanged.
+ */
+export function handleVimKeyDown(
+  view: EditorView,
+  event: KeyboardEvent,
+  ctx: VimKeyHandlerContext,
+): boolean {
+  const prefs = ctx.options.getPrefs();
+  if (!prefs.vimMode) return false;
+  if (!view.editable) return false;
+  if (event.isComposing || event.keyCode === 229) return false;
+  if (isKeyRecording()) return false;
+
+  const state = ctx.getPluginState(view);
+  if (!state) return false;
+  const current = state.vim;
+
+  if (event.defaultPrevented) {
+    const cleared = clearTransientState(current);
+    if (cleared !== current) {
+      view.dispatch(
+        view.state.tr.setMeta(vimModePluginKey, {
+          vim: cleared,
+        }),
+      );
+    }
+    return false;
+  }
+
+  if (current.mode === "insert" && event.key !== "Escape") {
+    return false;
+  }
+
+  const key = normalizeVimKey(event);
+  if (
+    current.mode !== "insert" &&
+    (key.ctrl || key.meta) &&
+    !isVimRedoChord(key)
+  ) {
+    return false;
+  }
+  if (current.mode !== "insert" && key.alt && !isVimRedoChord(key)) {
+    return false;
+  }
+
+  const buffer = currentBuffer(view, current, prefs);
+  const reduced = reduceVimKey(current, key, buffer);
+  const significant = reduced.effects.some(
+    (effect) => effect.kind !== "passThrough",
+  );
+  if (!significant) return false;
+
+  // If the input was consumed by Vim, block the host default.
+  event.preventDefault();
+  dispatchVimEffects(
+    view,
+    reduced.state,
+    reduced.effects,
+    prefs,
+    ctx.options,
+    state.lastSearchQuery,
+  );
+  return true;
+}
+
+function pluginStateOf(view: EditorView): VimPluginState | undefined {
+  return vimModePluginKey.getState(view.state);
+}
+
+class VimModePluginView {
+  private readonly editorId: string;
+  private unsubscribePrefs: (() => void) | null = null;
+  private lastEnabled: boolean;
+  private scheduledReset = false;
+  private initialPublishPending = true;
+  private readonly onFocusIn = () => {
+    const query = this.options.findActions?.getQuery?.().trim() ?? "";
+    const state = pluginStateOf(this.view);
+    if (query && state && state.lastSearchQuery !== query) {
+      this.view.dispatch(
+        this.view.state.tr.setMeta(vimModePluginKey, {
+          lastSearchQuery: query,
+        }),
+      );
+    }
+    this.syncDom(true);
+  };
+  private readonly onFocusOut = (event: FocusEvent) => {
+    const related = event.relatedTarget as Node | null;
+    if (related && this.view.dom.contains(related)) return;
+    clearVimModeStatus(this.editorId);
+    this.clearTransient();
+  };
+  private readonly onMouseDown = () => {
+    this.clearTransient();
+  };
+  private readonly onKeyDownCapture = (event: KeyboardEvent) => {
+    if (!event.defaultPrevented) return;
+    if (!this.options.getPrefs().vimMode) return;
+    this.clearTransient();
+  };
+  private readonly onDocumentKeyDownCapture = (event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
+    if (!this.options.getPrefs().vimMode) return;
+    const query = this.options.findActions?.getQuery?.().trim() ?? "";
+    if (!query) return;
+    const state = pluginStateOf(this.view);
+    if (!state || state.lastSearchQuery === query) return;
+    this.view.dispatch(
+      this.view.state.tr.setMeta(vimModePluginKey, {
+        lastSearchQuery: query,
+      }),
+    );
+  };
+
+  constructor(
+    private readonly view: EditorView,
+    private readonly options: VimModeOptions,
+  ) {
+    this.editorId =
+      options.editorId ?? `vim-editor-${++fallbackEditorSequence}`;
+    this.lastEnabled = options.getPrefs().vimMode;
+    this.unsubscribePrefs =
+      options.subscribePrefs?.((prefs) => this.onPrefsChanged(prefs)) ?? null;
+    view.dom.addEventListener("focusin", this.onFocusIn);
+    view.dom.addEventListener("focusout", this.onFocusOut as EventListener);
+    view.dom.addEventListener("mousedown", this.onMouseDown);
+    view.dom.addEventListener("keydown", this.onKeyDownCapture, true);
+    document.addEventListener("keydown", this.onDocumentKeyDownCapture, true);
+    // Avoid publishing to the global status store while the host editor is
+    // still rendering; publish the initial Normal badge on the next macrotask.
+    this.syncDom(false);
+    setTimeout(() => {
+      this.initialPublishPending = false;
+      if (this.view.isDestroyed) return;
+      this.syncDom(true);
+    }, 0);
+  }
+
+  private onPrefsChanged(prefs: EditorPrefs): void {
+    const enabled = prefs.vimMode;
+    if (enabled === this.lastEnabled) return;
+    this.lastEnabled = enabled;
+    const next = createInitialVimState("normal");
+    const state = pluginStateOf(this.view);
+    if (state) {
+      this.view.dispatch(
+        this.view.state.tr.setMeta(vimModePluginKey, {
+          vim: next,
+          lastSearchQuery: enabled ? state.lastSearchQuery : "",
+        }),
+      );
+    }
+    if (!enabled) {
+      delete this.view.dom.dataset.vimMode;
+      clearVimModeStatus(this.editorId);
+    } else {
+      this.syncDom(true);
+    }
+  }
+
+  private clearTransient(): void {
+    const state = pluginStateOf(this.view);
+    if (!state) return;
+    if (!this.options.getPrefs().vimMode) return;
+    const cleared = clearTransientState(state.vim);
+    if (cleared === state.vim) return;
+    this.view.dispatch(
+      this.view.state.tr.setMeta(vimModePluginKey, { vim: cleared }),
+    );
+  }
+
+  private scheduleResetIfVisual(): void {
+    if (this.scheduledReset) return;
+    this.scheduledReset = true;
+    queueMicrotask(() => {
+      this.scheduledReset = false;
+      if (this.view.isDestroyed) return;
+      const state = pluginStateOf(this.view);
+      if (!state) return;
+      if (
+        state.vim.mode === "visual" ||
+        state.vim.mode === "visual-line"
+      ) {
+        this.view.dispatch(
+          this.view.state.tr.setMeta(vimModePluginKey, {
+            vim: {
+              ...state.vim,
+              mode: "normal",
+              visualAnchor: null,
+              pending: null,
+              prefix: null,
+              count: "",
+            },
+          }),
+        );
+      }
+    });
+  }
+
+  syncDom(publish = false): void {
+    if (this.view.isDestroyed) return;
+    const enabled = this.options.getPrefs().vimMode && this.view.editable;
+    const state = pluginStateOf(this.view)?.vim;
+    if (!enabled || !state) {
+      delete this.view.dom.dataset.vimMode;
+      clearVimModeStatus(this.editorId);
+      if (!enabled && this.view.editable) {
+        const blockSel = this.options.getBlockSelection?.();
+        if (blockSel?.activeRef.current) return;
+      }
+      return;
+    }
+    if (this.view.dom.dataset.vimMode !== state.mode) {
+      this.view.dom.dataset.vimMode = state.mode;
+    }
+    const blockSel = this.options.getBlockSelection?.();
+    if (blockSel?.activeRef.current && state.mode !== "normal") {
+      this.scheduleResetIfVisual();
+      return;
+    }
+    if (publish || (!this.initialPublishPending && this.view.hasFocus())) {
+      setVimModeStatus(this.editorId, state.mode);
+    }
+  }
+
+  update(view: EditorView): void {
+    if (view !== this.view) return;
+    this.syncDom(false);
+  }
+
+  destroy(): void {
+    this.unsubscribePrefs?.();
+    this.unsubscribePrefs = null;
+    this.view.dom.removeEventListener("focusin", this.onFocusIn);
+    this.view.dom.removeEventListener("focusout", this.onFocusOut as EventListener);
+    this.view.dom.removeEventListener("mousedown", this.onMouseDown);
+    this.view.dom.removeEventListener("keydown", this.onKeyDownCapture, true);
+    document.removeEventListener("keydown", this.onDocumentKeyDownCapture, true);
+    delete this.view.dom.dataset.vimMode;
+    clearVimModeStatus(this.editorId);
+  }
+}
+
+export const VimMode = Extension.create<VimModeOptions>({
+  name: "notevaVimMode",
+
+  addOptions() {
+    return {
+      getPrefs: () => DEFAULT_EDITOR_PREFS as EditorPrefs,
+    };
+  },
+
+  addProseMirrorPlugins() {
+    const options = this.options;
+    const plugin = new Plugin<VimPluginState>({
+      key: vimModePluginKey,
+      state: {
+        init: () => ({
+          vim: createInitialVimState("normal"),
+          lastSearchQuery: "",
+        }),
+        apply(tr, prev) {
+          let next = prev;
+          const meta = tr.getMeta(vimModePluginKey) as
+            | Partial<VimPluginState>
+            | undefined;
+          if (meta) {
+            next = { ...prev, ...meta };
+          }
+          if (tr.docChanged && !meta) {
+            if (options.getPrefs().vimMode) {
+              const vim = next.vim;
+              if (vim.mode === "insert") {
+                const { inserted, deleted } = transactionText(tr);
+                if (inserted || deleted > 0) {
+                  next = {
+                    ...next,
+                    vim: recordInsertText(vim, inserted, deleted),
+                  };
+                }
+              } else {
+                const cleared = clearTransientState(vim);
+                const visual =
+                  cleared.mode === "visual" || cleared.mode === "visual-line";
+                next = {
+                  ...next,
+                  vim: {
+                    ...cleared,
+                    mode: visual ? "normal" : cleared.mode,
+                    visualAnchor: visual ? null : cleared.visualAnchor,
+                  },
+                };
+              }
+            }
+          }
+          return next;
+        },
+      },
+      view(editorView) {
+        return new VimModePluginView(editorView, options);
+      },
+      props: {
+        handleKeyDown(view, event) {
+          return handleVimKeyDown(view, event, {
+            options,
+            getPluginState: pluginStateOf,
+          });
+        },
+      },
+    });
+    return [plugin];
+  },
+});
+
+export function getVimState(view: EditorView): VimState | null {
+  return vimModePluginKey.getState(view.state)?.vim ?? null;
+}

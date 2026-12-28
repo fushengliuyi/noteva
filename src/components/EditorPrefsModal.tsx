@@ -37,6 +37,7 @@ type ToggleField =
   | "autoPair"
   | "codeBlockLineNumbers"
   | "codeBlockWrap"
+  | "vimMode"
   | "smoothCaret";
 
 interface ToggleItem {
@@ -61,6 +62,15 @@ const BODY_ITEMS: ToggleItem[] = [
     field: "autoPair",
     label: "自动配对括号与引号",
     description: "输入 ( [ { \" ' 自动补全右半边；有选中文字时包裹选区",
+  },
+];
+
+const KEYBOARD_ITEMS: ToggleItem[] = [
+  {
+    field: "vimMode",
+    label: "Vim 模式",
+    description:
+      "正文编辑使用 Vim 按键：Normal / Insert / Visual，移动、操作符、文本对象、计数与 . 重复；默认关闭，关闭时键位与现状一致",
   },
 ];
 
@@ -245,6 +255,14 @@ export function EditorPrefsModal({
           >
             <h4 className="editor-prefs-section-title">正文</h4>
             {BODY_ITEMS.map(renderSwitch)}
+          </section>
+
+          <section
+            className="editor-prefs-section"
+            aria-label="键盘"
+          >
+            <h4 className="editor-prefs-section-title">键盘</h4>
+            {KEYBOARD_ITEMS.map(renderSwitch)}
           </section>
 
           <section

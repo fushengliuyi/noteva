@@ -93,7 +93,7 @@ async function flush() {
 }
 
 describe("EditorPrefsModal", () => {
-  it("renders all seven preferences with exact labels and scope note", () => {
+  it("renders all eight preferences with exact labels and scope note", () => {
     const { store } = makeStore();
     mount({ store });
 
@@ -113,6 +113,7 @@ describe("EditorPrefsModal", () => {
       "拼写检查",
       "行内算式求值",
       "自动配对括号与引号",
+      "Vim 模式",
       "显示行号",
       "自动换行",
       "平滑光标",
@@ -129,6 +130,9 @@ describe("EditorPrefsModal", () => {
     );
     expect(document.body.textContent).toContain(
       "输入 ( [ { \" ' 自动补全右半边；有选中文字时包裹选区",
+    );
+    expect(document.body.textContent).toContain(
+      "正文编辑使用 Vim 按键：Normal / Insert / Visual，移动、操作符、文本对象、计数与 . 重复；默认关闭，关闭时键位与现状一致",
     );
     expect(document.body.textContent).toContain(
       "方向键、点击与输入时光标平滑移动；系统开启「减弱动态效果」时自动停用",
@@ -182,6 +186,41 @@ describe("EditorPrefsModal", () => {
     );
   });
 
+  it("places the keyboard group between prose and code block with the Vim switch", () => {
+    const { store } = makeStore();
+    mount({ store });
+    const titles = Array.from(
+      document.querySelectorAll(".editor-prefs-section-title"),
+    ).map((el) => el.textContent);
+    expect(titles).toEqual(["正文", "键盘", "代码块", "光标"]);
+    const keyboard = document.querySelector(
+      '.editor-prefs-section[aria-label="键盘"]',
+    );
+    expect(keyboard?.textContent).toContain("Vim 模式");
+    expect(keyboard?.querySelector('[role="switch"][aria-label="Vim 模式"]')).not.toBeNull();
+  });
+
+  it("toggles vimMode optimistically through the store", async () => {
+    const { store, setPrefs } = makeStore({ vimMode: true });
+    mount({ store });
+    const vim = switchFor("Vim 模式");
+    expect(vim.getAttribute("aria-checked")).toBe("true");
+    await act(async () => {
+      vim.click();
+      await flush();
+    });
+    expect(vim.getAttribute("aria-checked")).toBe("false");
+    expect(store.getSnapshot().vimMode).toBe(false);
+    expect(setPrefs).toHaveBeenLastCalledWith(
+      expect.objectContaining({ vimMode: false }),
+    );
+    await act(async () => {
+      vim.click();
+      await flush();
+    });
+    expect(store.getSnapshot().vimMode).toBe(true);
+  });
+
   it("updates code block toggles and the indent radio group", async () => {
     const { store, setPrefs } = makeStore();
     mount({ store });
@@ -227,6 +266,7 @@ describe("EditorPrefsModal", () => {
       spellcheck: true,
       codeBlockIndent: "4",
       smoothCaret: true,
+      vimMode: true,
     });
     mount({ store });
     const reset = Array.from(
@@ -241,6 +281,7 @@ describe("EditorPrefsModal", () => {
     expect(store.getSnapshot()).toEqual(DEFAULT_EDITOR_PREFS);
     expect(switchFor("拼写检查").getAttribute("aria-checked")).toBe("false");
     expect(switchFor("平滑光标").getAttribute("aria-checked")).toBe("false");
+    expect(switchFor("Vim 模式").getAttribute("aria-checked")).toBe("false");
     expect(segmentFor("2 空格").getAttribute("aria-checked")).toBe("true");
     expect(reset.disabled).toBe(true);
     expect(setPrefs).toHaveBeenLastCalledWith(DEFAULT_EDITOR_PREFS);

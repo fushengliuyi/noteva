@@ -35,10 +35,10 @@ function keyed(partial: KeyboardEventLike): KeyboardEventLike {
 }
 
 describe("registry invariants (AC-01, AC-02)", () => {
-  it("has all 41 actions with unique ids and required fields", () => {
-    expect(ACTIONS).toHaveLength(41);
+  it("has all 42 actions with unique ids and required fields", () => {
+    expect(ACTIONS).toHaveLength(42);
     const ids = ACTIONS.map((a) => a.id);
-    expect(new Set(ids).size).toBe(41);
+    expect(new Set(ids).size).toBe(42);
     for (const action of ACTIONS) {
       expect(action.id).toMatch(/^[a-z][a-z0-9]*(\.[a-zA-Z0-9]+)+$/);
       expect(action.group).toBeTruthy();
@@ -50,7 +50,7 @@ describe("registry invariants (AC-01, AC-02)", () => {
     }
   });
 
-  it("group counts are 6 / 3 / 10 / 2 / 2 / 18", () => {
+  it("group counts are 6 / 3 / 10 / 2 / 3 / 18", () => {
     const counts: Record<string, number> = {};
     for (const action of ACTIONS) {
       counts[action.group] = (counts[action.group] ?? 0) + 1;
@@ -60,7 +60,7 @@ describe("registry invariants (AC-01, AC-02)", () => {
       tabs: 3,
       view: 10,
       navigation: 2,
-      edit: 2,
+      edit: 3,
       writing: 18,
     });
     expect(ACTION_GROUPS.map((g) => g.id)).toEqual([
@@ -71,6 +71,24 @@ describe("registry invariants (AC-01, AC-02)", () => {
       "edit",
       "writing",
     ]);
+  });
+
+  it("registers edit.toggleVim on Mod+Alt+V without conflicts", () => {
+    const action = getAction("edit.toggleVim");
+    expect(action).toMatchObject({
+      id: "edit.toggleVim",
+      group: "edit",
+      scope: "global",
+      defaultChord: "Mod+Alt+V",
+    });
+    expect(findConflict(DEFAULT_KEYMAP, "edit.toggleVim", "Mod+Alt+V")).toBeNull();
+    expect(isReservedSystemChord("Mod+Alt+V")).toBe(false);
+    expect(
+      matchesChord(
+        "Mod+Alt+V",
+        keyed({ key: "v", code: "KeyV", ctrlKey: true, altKey: true }),
+      ),
+    ).toBe(true);
   });
 
   it("has 17 fixed rows with no editable flag", () => {

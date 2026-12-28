@@ -13,6 +13,11 @@ import {
   buildEditorConfig,
   type EditorConfigContext,
 } from "./editorConfig";
+import {
+  beginKeyRecording,
+  endKeyRecording,
+  resetKeyRecordingForTests,
+} from "../../core/keyRecording";
 import type { EditorInstance } from "./helpers";
 
 const schema = getSchema([
@@ -126,6 +131,7 @@ function mountConfigEditor(ctx: EditorConfigContext, content?: string): Editor {
     extensions: config.extensions,
     editable: config.editable,
     editorProps: config.editorProps,
+    onUpdate: config.onUpdate,
     content: content ?? config.content,
   });
   mounted.push({ editor, element });
@@ -334,5 +340,246 @@ describe("editorConfig preference pipeline (#35)", () => {
     expect(shiftedHandler(shiftedView.view, tabEvent(true))).toBe(true);
     expect(shiftedView.dispatch.mock.calls[0][0].doc.textContent).toBe("x");
     shiftedView.dom.remove();
+  });
+});
+
+describe("editorConfig Vim mode integration (#49)", () => {
+  function press(
+    editor: Editor,
+    key: string,
+    init: KeyboardEventInit = {},
+  ): KeyboardEvent {
+    const event = new KeyboardEvent("keydown", {
+      key,
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    editor.view.dom.dispatchEvent(event);
+    return event;
+  }
+
+  function setCursor(editor: Editor, pos: number): void {
+    editor.view.dispatch(
+      editor.view.state.tr.setSelection(TextSelection.create(editor.view.state.doc, pos)),
+    );
+  }
+
+  it("does not intercept keys or publish a badge when the pref is off", () => {
+    const prefs = makePrefsSource({ vimMode: false });
+    const context = makeContext({ body: "hello", prefs: prefs.source });
+    const editor = mountConfigEditor(context.ctx);
+    setCursor(editor, 1);
+    const x = press(editor, "x");
+    expect(x.defaultPrevented).toBe(false);
+    expect(editor.state.doc.textContent).toBe("hello");
+    expect(editor.view.dom.dataset.vimMode).toBeUndefined();
+    press(editor, "/");
+    expect(context.ctx.find.openFind).not.toHaveBeenCalled();
+  });
+
+  it("handles Normal keys, passes modifier chords, and publishes the badge when on", () => {
+    const prefs = makePrefsSource({ vimMode: true });
+    const context = makeContext({ body: "hello", prefs: prefs.source });
+    const editor = mountConfigEditor(context.ctx);
+    expect(editor.view.dom.dataset.vimMode).toBe("normal");
+    setCursor(editor, 1);
+    const chord = press(editor, "k", { key: "k", code: "KeyK", ctrlKey: true, altKey: true });
+    expect(chord.defaultPrevented).toBe(false);
+    expect(editor.state.doc.textContent).toBe("hello");
+    const x = press(editor, "x");
+    expect(x.defaultPrevented).toBe(true);
+    expect(editor.state.doc.textContent).toBe("ello");
+  });
+
+  it("keeps IME and shortcut recording ahead of Vim handling", () => {
+    const prefs = makePrefsSource({ vimMode: true });
+    const context = makeContext({ body: "hello", prefs: prefs.source });
+    const editor = mountConfigEditor(context.ctx);
+    setCursor(editor, 1);
+    const ime = press(editor, "x", { isComposing: true });
+    expect(ime.defaultPrevented).toBe(false);
+    expect(editor.state.doc.textContent).toBe("hello");
+    beginKeyRecording();
+    try {
+      const recording = press(editor, "x");
+      expect(recording.defaultPrevented).toBe(false);
+      expect(editor.state.doc.textContent).toBe("hello");
+    } finally {
+      endKeyRecording();
+      resetKeyRecordingForTests();
+    }
+  });
+
+  it("lets block selection consume a key before Vim", () => {
+    const prefs = makePrefsSource({ vimMode: true });
+    const context = makeContext({ body: "hello", prefs: prefs.source });
+    const handleKeyDown = vi.fn(() => true);
+    context.ctx.blockSelectionRef.current = {
+      activeRef: { current: false },
+      handleKeyDown,
+    } as unknown as NonNullable<EditorConfigContext["blockSelectionRef"]["current"]>;
+    const editor = mountConfigEditor(context.ctx);
+    setCursor(editor, 1);
+    const x = press(editor, "x");
+    expect(x.defaultPrevented).toBe(true);
+    expect(handleKeyDown).toHaveBeenCalledTimes(1);
+    expect(editor.state.doc.textContent).toBe("hello");
+  });
+
+  it("wires / to the find bar and n/N to stepFind with the current query", () => {
+    const prefs = makePrefsSource({ vimMode: true });
+    const context = makeContext({ body: "hello", prefs: prefs.source });
+    const stepFind = vi.fn();
+    Object.assign(context.ctx.find, { stepFind });
+    const editor = mountConfigEditor(context.ctx);
+    setCursor(editor, 1);
+    press(editor, "/");
+    expect(context.ctx.find.openFind).toHaveBeenCalledWith(false);
+
+    context.ctx.find.findUiRef.current.query = "hello";
+    press(editor, "n");
+    press(editor, "N");
+    expect(stepFind.mock.calls).toEqual([[1], [-1]]);
+  });
+
+  it("steps find without a visible query when no query was ever captured", () => {
+    const prefs = makePrefsSource({ vimMode: true });
+    const context = makeContext({ body: "hello", prefs: prefs.source });
+    const stepFind = vi.fn();
+    Object.assign(context.ctx.find, { stepFind });
+    const editor = mountConfigEditor(context.ctx);
+    setCursor(editor, 1);
+    press(editor, "n");
+    expect(stepFind).not.toHaveBeenCalled();
+    expect(editor.state.doc.textContent).toBe("hello");
+  });
+});
+
+describe("editorConfig Vim format and structural key routing (#49)", () => {
+  function press(
+    editor: Editor,
+    key: string,
+    init: KeyboardEventInit = {},
+  ): KeyboardEvent {
+    const event = new KeyboardEvent("keydown", {
+      key,
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    editor.view.dom.dispatchEvent(event);
+    return event;
+  }
+
+  function setSelection(editor: Editor, from: number, to: number): void {
+    editor.view.dispatch(
+      editor.view.state.tr.setSelection(TextSelection.create(editor.view.state.doc, from, to)),
+    );
+  }
+
+  it("passes Mod+B, Mod+I and Mod+K to the host in Normal mode", () => {
+    const prefs = makePrefsSource({ vimMode: true });
+    const context = makeContext({ body: "hello", prefs: prefs.source });
+    const editor = mountConfigEditor(context.ctx);
+    setSelection(editor, 1, 6);
+    press(editor, "b", { code: "KeyB", ctrlKey: true });
+    expect(editor.getHTML()).toContain("<strong>hello</strong>");
+    press(editor, "b", { code: "KeyB", ctrlKey: true });
+    expect(editor.getHTML()).not.toContain("<strong>");
+
+    press(editor, "i", { code: "KeyI", ctrlKey: true });
+    expect(editor.getHTML()).toContain("<em>hello</em>");
+    press(editor, "i", { code: "KeyI", ctrlKey: true });
+    expect(editor.getHTML()).not.toContain("<em>");
+
+    press(editor, "k", { code: "KeyK", ctrlKey: true });
+    expect(context.ctx.bubble.openLinkPopover).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes Mod+B, Mod+I and Mod+K to the host in Visual mode", () => {
+    const prefs = makePrefsSource({ vimMode: true });
+    const context = makeContext({ body: "hello", prefs: prefs.source });
+    const editor = mountConfigEditor(context.ctx);
+    setSelection(editor, 1, 6);
+    press(editor, "v");
+    expect(editor.view.dom.dataset.vimMode).toBe("visual");
+    for (let i = 0; i < 4; i += 1) press(editor, "l");
+    press(editor, "b", { code: "KeyB", ctrlKey: true });
+    expect(editor.getHTML()).toContain("<strong>hello</strong>");
+    press(editor, "b", { code: "KeyB", ctrlKey: true });
+    press(editor, "i", { code: "KeyI", ctrlKey: true });
+    expect(editor.getHTML()).toContain("<em>hello</em>");
+    press(editor, "i", { code: "KeyI", ctrlKey: true });
+    press(editor, "k", { code: "KeyK", ctrlKey: true });
+    expect(context.ctx.bubble.openLinkPopover).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Normal Enter/Tab away from code block exit and indent while Insert preserves them", () => {
+    const trailingCodeBlock = {
+      type: "doc",
+      content: [
+        {
+          type: "codeBlock",
+          content: [{ type: "text", text: "x\n" }],
+        },
+      ],
+    };
+    const prefs = makePrefsSource({ vimMode: true });
+    const context = makeContext({ prefs: prefs.source });
+    const editor = mountConfigEditor(context.ctx);
+    editor.commands.setContent(trailingCodeBlock);
+    const end = editor.state.doc.firstChild!.nodeSize - 1;
+    setSelection(editor, end, end);
+    const normalEnter = press(editor, "Enter");
+    expect(normalEnter.defaultPrevented).toBe(true);
+    expect(editor.state.doc.childCount).toBe(1);
+    expect(editor.state.doc.firstChild?.type.name).toBe("codeBlock");
+
+    const normalTab = press(editor, "Tab");
+    expect(normalTab.defaultPrevented).toBe(true);
+    expect(editor.state.doc.firstChild?.textContent).toBe("x\n");
+
+    press(editor, "i");
+    expect(editor.view.dom.dataset.vimMode).toBe("insert");
+    const insertEnter = press(editor, "Enter");
+    expect(insertEnter.defaultPrevented).toBe(true);
+    expect(editor.state.doc.childCount).toBe(2);
+    expect(editor.state.doc.child(1).type.name).toBe("paragraph");
+
+    editor.commands.setContent({
+      type: "doc",
+      content: [
+        {
+          type: "codeBlock",
+          content: [{ type: "text", text: "x" }],
+        },
+      ],
+    });
+    setSelection(editor, 2, 2);
+    press(editor, "i");
+    const insertTab = press(editor, "Tab");
+    expect(insertTab.defaultPrevented).toBe(true);
+    expect(editor.state.doc.firstChild?.textContent).toBe("x  ");
+  });
+
+  it("routes / to Vim find in Normal and leaves slash to the host in Insert", () => {
+    const prefs = makePrefsSource({ vimMode: true });
+    const context = makeContext({ body: "hello", prefs: prefs.source });
+    const editor = mountConfigEditor(context.ctx);
+    setSelection(editor, 1, 1);
+    const normalSlash = press(editor, "/");
+    expect(normalSlash.defaultPrevented).toBe(true);
+    expect(context.ctx.find.openFind).toHaveBeenCalledWith(false);
+    expect(context.ctx.slash.openSlashFromTrigger).not.toHaveBeenCalled();
+    expect(editor.state.doc.textContent).toBe("hello");
+
+    press(editor, "i");
+    expect(editor.view.dom.dataset.vimMode).toBe("insert");
+    const insertSlash = press(editor, "/");
+    expect(insertSlash.defaultPrevented).toBe(false);
+    editor.view.dispatch(editor.view.state.tr.insertText("/"));
+    expect(editor.state.doc.textContent).toBe("/hello");
+    expect(context.ctx.slash.openSlashFromTrigger).toHaveBeenCalled();
   });
 });

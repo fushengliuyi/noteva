@@ -55,7 +55,13 @@ import { AutoPair } from "../extensions/AutoPair";
 import { InlineEval } from "../extensions/InlineEval";
 import { SmoothCaret } from "../extensions/SmoothCaret";
 import {
+  VimMode,
+  handleVimKeyDown,
+  vimModePluginKey,
+} from "../extensions/VimMode";
+import {
   DEFAULT_EDITOR_PREFS_SOURCE,
+  type EditorPrefs,
   type EditorPrefsSource,
 } from "../../core/editorPrefs";
 import { mdLowlight } from "../extensions/lowlight";
@@ -155,7 +161,11 @@ export interface EditorConfigContext {
   focusDocEnd: () => void;
   flushPendingEmit: () => void;
   emitRef: MutableRefObject<(instance: EditorInstance) => void>;
-  find: Pick<FindReplaceApi, "findUiRef" | "openFind" | "refreshFind">;
+  find: Pick<
+    FindReplaceApi,
+    "findUiRef" | "openFind" | "refreshFind"
+  > & { stepFind?: FindReplaceApi["stepFind"] };
+  editorId?: string;
   bubble: Pick<
     SelectionBubbleApi,
     | "linkInputOpenRef"
@@ -238,6 +248,7 @@ export function buildEditorConfig(
     flushPendingEmit,
     emitRef,
     find,
+    editorId,
     bubble,
     image,
     slash,
@@ -247,6 +258,23 @@ export function buildEditorConfig(
     editorPrefs = DEFAULT_EDITOR_PREFS_SOURCE,
   } = ctx;
   const getPrefs = () => editorPrefs.getSnapshot();
+  const vimOptions = {
+    getPrefs,
+    subscribePrefs: (listener: (prefs: EditorPrefs) => void) =>
+      editorPrefs.subscribe(listener),
+    findActions: {
+      openFind: () => find.openFind(false),
+      stepFind: (delta: 1 | -1) => {
+        find.stepFind?.(delta);
+      },
+      getQuery: () => find.findUiRef.current.query,
+      setQuery: (query: string) => {
+        find.findUiRef.current.query = query;
+      },
+    },
+    editorId,
+    getBlockSelection: () => blockSelectionRef.current,
+  };
 
   /**
    * Resolve the relative `.md` link or `[[wiki-link]]` under the pointer and
@@ -650,6 +678,7 @@ export function buildEditorConfig(
       }),
       AutoPair.configure({ getPrefs, isComposingRef }),
       InlineEval.configure({ getPrefs, isComposingRef }),
+      VimMode.configure(vimOptions),
       SmoothCaret.configure({
         getPrefs,
         getLayer: () => ctx.smoothCaretLayerRef?.current ?? null,
@@ -909,6 +938,15 @@ export function buildEditorConfig(
 
         const blockSelection = blockSelectionRef.current;
         if (blockSelection?.handleKeyDown(view, event)) return true;
+        if (
+          handleVimKeyDown(view, event, {
+            options: vimOptions,
+            getPluginState: (target) =>
+              vimModePluginKey.getState(target.state),
+          })
+        ) {
+          return true;
+        }
         const tableKeyDown = handleTableKeyDownRef.current;
         if (tableKeyDown?.(view, event)) return true;
 

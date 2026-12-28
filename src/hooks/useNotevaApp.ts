@@ -1215,6 +1215,15 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     await editorPrefsStoreRef.current?.refresh();
   }, []);
 
+  const toggleVimMode = useCallback(() => {
+    const next = !editorPrefsRef.current.vimMode;
+    void editorPrefsStoreRef.current?.update({ vimMode: next });
+    showToast(next ? "Vim 模式已开启" : "Vim 模式已关闭", null, {
+      type: "info",
+      duration: 1500,
+    });
+  }, [showToast]);
+
   const handleSetFolderOverviewViewMode = useCallback(
     async (mode: FolderOverviewPrefs["viewMode"]) => {
       await folderOverviewStoreRef.current?.setViewMode(mode);
@@ -4079,6 +4088,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     setMarkdownSourceMode: setMarkdownSourceModeWithFlush,
     readingMode,
     setReadingMode,
+    toggleVimMode,
   });
 
 
@@ -5196,6 +5206,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     handleUpdateEditorPrefs,
     handleResetEditorPrefs,
     refreshEditorPrefs,
+    toggleVimMode,
     unusedScan,
     setUnusedScan,
     trashRetentionDays,
