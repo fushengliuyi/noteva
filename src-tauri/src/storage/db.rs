@@ -36,6 +36,7 @@ pub const KEYBINDINGS_KEY: &str = "keybindings.overrides";
 pub const QUICK_NOTE_SETTINGS_KEY: &str = "quickNote.settings";
 pub const QUICK_NOTE_DRAFT_KEY: &str = "quickNote.draft";
 pub const OPEN_PRESENTATION_KEY: &str = "window.openPresentation";
+pub const TRAY_SETTINGS_KEY: &str = "tray.settings";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrashEntryRecord {
@@ -694,6 +695,15 @@ impl AppDb {
 
     pub fn set_open_presentation(&self, json: &str) -> Result<(), AppError> {
         self.set_app_setting_raw(OPEN_PRESENTATION_KEY, json)
+    }
+
+    /// Raw JSON value for tray preferences.
+    pub fn get_tray_settings(&self) -> Result<Option<String>, AppError> {
+        self.get_app_setting_raw(TRAY_SETTINGS_KEY)
+    }
+
+    pub fn set_tray_settings(&self, json: &str) -> Result<(), AppError> {
+        self.set_app_setting_raw(TRAY_SETTINGS_KEY, json)
     }
 
     fn get_app_setting_raw(&self, key: &str) -> Result<Option<String>, AppError> {
@@ -2771,6 +2781,66 @@ mod tests {
                 "invalid={invalid:?}"
             );
         }
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rt21_tray_settings_round_trips_and_survives_reopen() {
+        let (dir, db) = temp_db();
+        let initial = r#"{"v":1,"enabled":true,"firstHintShown":false}"#;
+        db.set_tray_settings(initial).unwrap();
+        assert_eq!(db.get_tray_settings().unwrap().as_deref(), Some(initial));
+        {
+            let conn = db.lock().unwrap();
+            let (value, updated_at): (String, i64) = conn
+                .query_row(
+                    "SELECT value, updated_at FROM app_settings WHERE key = ?1",
+                    params![TRAY_SETTINGS_KEY],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(value, initial);
+            assert!(updated_at > 0);
+        }
+
+        // Overwriting updates the same row (no duplicate keys).
+        let updated = r#"{"v":1,"enabled":false,"firstHintShown":true}"#;
+        db.set_tray_settings(updated).unwrap();
+        assert_eq!(db.get_tray_settings().unwrap().as_deref(), Some(updated));
+        {
+            let conn = db.lock().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM app_settings WHERE key = ?1",
+                    params![TRAY_SETTINGS_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        drop(db);
+        let reopened = AppDb::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_tray_settings().unwrap().as_deref(),
+            Some(updated)
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rt22_tray_settings_bad_raw_value_is_preserved_and_falls_back() {
+        use crate::tray::{parse_tray_settings, TraySettings};
+
+        let (dir, db) = temp_db();
+        assert_eq!(db.get_tray_settings().unwrap(), None);
+        db.set_tray_settings("{bad").unwrap();
+        let read_back = db.get_tray_settings().unwrap();
+        assert_eq!(read_back.as_deref(), Some("{bad"));
+        assert_eq!(parse_tray_settings(read_back.as_deref()), TraySettings::default());
 
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();

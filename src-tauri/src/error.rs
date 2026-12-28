@@ -76,6 +76,8 @@ pub enum AppError {
     KeybindingInvalidSettings,
     #[error("速记设置无效")]
     QuickNoteInvalidSettings,
+    #[error("托盘设置无效")]
+    TrayInvalidSettings,
     #[error("快捷键已被其他应用占用，请换一个组合键")]
     QuickNoteShortcutTaken,
     #[error("该快捷键无法注册为全局快捷键，请换一个组合键")]
@@ -161,6 +163,7 @@ impl Serialize for AppError {
             AppError::ThemeInvalidSetting => ("THEME_INVALID_SETTING", None),
             AppError::KeybindingInvalidSettings => ("KEYBINDING_INVALID_SETTINGS", None),
             AppError::QuickNoteInvalidSettings => ("QUICK_NOTE_INVALID_SETTINGS", None),
+            AppError::TrayInvalidSettings => ("TRAY_INVALID_SETTINGS", None),
             AppError::QuickNoteShortcutTaken => ("QUICK_NOTE_SHORTCUT_TAKEN", None),
             AppError::QuickNoteShortcutUnsupported => {
                 ("QUICK_NOTE_SHORTCUT_UNSUPPORTED", None)

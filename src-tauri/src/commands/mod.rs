@@ -9,6 +9,7 @@ pub mod session;
 pub mod templates;
 pub mod themes;
 pub mod trash;
+pub mod tray;
 pub mod window;
 
 use crate::error::AppError;

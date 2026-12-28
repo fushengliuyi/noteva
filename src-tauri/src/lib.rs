@@ -4,12 +4,13 @@ mod error;
 mod fs;
 mod security;
 mod storage;
+mod tray;
 mod window_show;
 mod window_state;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager, WindowEvent};
@@ -38,6 +39,21 @@ pub struct AppState {
     /// Lock-free mirror of the persisted openPresentation setting (0/1/2).
     /// Read by the single-instance callback without touching SQLite.
     pub open_presentation: AtomicU8,
+    /// Lock-free mirror of the persisted tray `enabled` preference.
+    pub tray_enabled: AtomicBool,
+    /// Lock-free mirror of whether the first close-to-tray hint was shown.
+    pub tray_first_hint_shown: AtomicBool,
+    /// Whether tray icons can be created on this platform/build.
+    pub tray_available: AtomicBool,
+    /// Most recent `CloseRequested` action per primary window label, consumed
+    /// by the frontend through `take_pending_close_action`.
+    pub close_pending: Mutex<crate::tray::PendingCloseActions>,
+    /// Broadcast quit handshake state (short lock scopes only).
+    pub quit: Mutex<crate::tray::QuitSession>,
+    /// Set once `finalize_quit` has started; makes repeated exit requests no-ops.
+    pub quit_done: AtomicBool,
+    /// Set by the frontend once its close-request listener is registered.
+    pub frontend_ready: AtomicBool,
 }
 
 /// Runs in the running instance when another Noteva process starts
@@ -146,10 +162,25 @@ pub fn run() {
                 quick_note: Mutex::new(commands::quick_note::QuickNoteRuntime::default()),
                 quick_note_write: Mutex::new(()),
                 open_presentation: AtomicU8::new(0),
+                tray_enabled: AtomicBool::new(true),
+                tray_first_hint_shown: AtomicBool::new(false),
+                tray_available: AtomicBool::new(false),
+                close_pending: Mutex::new(Default::default()),
+                quit: Mutex::new(Default::default()),
+                quit_done: AtomicBool::new(false),
+                frontend_ready: AtomicBool::new(false),
             });
             // Register the persisted quick-note target/shortcut on the main
             // thread, before the UI makes its first IPC call.
             commands::quick_note::startup_load(app.handle());
+            // Seed tray preference mirrors and create the tray icon when
+            // enabled (Windows only). Read failure falls back to defaults.
+            {
+                match app.state::<AppState>().db.lock() {
+                    Ok(db) => tray::startup_load(app.handle(), &db),
+                    Err(_) => eprintln!("[noteva-tray] database lock poisoned during startup"),
+                };
+            }
             // Seed the lock-free openPresentation mirror from AppData. Read
             // failure falls back to OtherScreen and is never fatal.
             {
@@ -207,17 +238,35 @@ pub fn run() {
                     }
                     if label == "main" || label.starts_with("noteva-") {
                         window_state::save(window, app);
-                        let other_primary = app
-                            .webview_windows()
-                            .keys()
-                            .any(|other| {
-                                other != label
-                                    && (other == "main" || other.starts_with("noteva-"))
-                            });
-                        if !other_primary && !commands::quick_note::is_exiting() {
-                            commands::quick_note::mark_exiting();
-                            app.exit(0);
+                        let state = app.state::<AppState>();
+                        if !state.frontend_ready.load(Ordering::Acquire) {
+                            // Very early startup fallback (v0.6.17 behavior):
+                            // only this path exits synchronously.
+                            let other_primary = tray::has_other_primary(
+                                app.webview_windows().keys().map(|s| s.as_str()),
+                                label,
+                            );
+                            if !other_primary && !commands::quick_note::is_exiting() {
+                                commands::quick_note::mark_exiting();
+                                app.exit(0);
+                            }
+                            return;
                         }
+                        api.prevent_close();
+                        let quit_pending = state
+                            .quit
+                            .lock()
+                            .map(|session| session.is_pending())
+                            .unwrap_or(false);
+                        let action = tray::decide_close_action(
+                            quit_pending,
+                            tray::has_other_primary(
+                                app.webview_windows().keys().map(|s| s.as_str()),
+                                label,
+                            ),
+                            tray::tray_active(state.inner()),
+                        );
+                        tray::store_close_action(state.inner(), label, action);
                     }
                 }
                 _ => {}
@@ -238,6 +287,16 @@ pub fn run() {
             commands::window::open_new_window,
             commands::window::get_open_presentation,
             commands::window::set_open_presentation,
+            commands::tray::get_tray_settings,
+            commands::tray::set_tray_settings,
+            commands::tray::hide_window_to_tray,
+            commands::tray::quit_app,
+            commands::tray::take_pending_close_action,
+            commands::tray::close_flow_ready,
+            commands::tray::begin_quit,
+            commands::tray::confirm_quit,
+            commands::tray::finish_close_quit,
+            commands::tray::cancel_quit,
             commands::paths::take_pending_open_paths,
             commands::session::save_session,
             commands::session::load_session,
