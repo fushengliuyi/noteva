@@ -35,10 +35,10 @@ function keyed(partial: KeyboardEventLike): KeyboardEventLike {
 }
 
 describe("registry invariants (AC-01, AC-02)", () => {
-  it("has all 40 actions with unique ids and required fields", () => {
-    expect(ACTIONS).toHaveLength(40);
+  it("has all 41 actions with unique ids and required fields", () => {
+    expect(ACTIONS).toHaveLength(41);
     const ids = ACTIONS.map((a) => a.id);
-    expect(new Set(ids).size).toBe(40);
+    expect(new Set(ids).size).toBe(41);
     for (const action of ACTIONS) {
       expect(action.id).toMatch(/^[a-z][a-z0-9]*(\.[a-zA-Z0-9]+)+$/);
       expect(action.group).toBeTruthy();
@@ -50,13 +50,13 @@ describe("registry invariants (AC-01, AC-02)", () => {
     }
   });
 
-  it("group counts are 5 / 3 / 10 / 2 / 2 / 18", () => {
+  it("group counts are 6 / 3 / 10 / 2 / 2 / 18", () => {
     const counts: Record<string, number> = {};
     for (const action of ACTIONS) {
       counts[action.group] = (counts[action.group] ?? 0) + 1;
     }
     expect(counts).toEqual({
-      file: 5,
+      file: 6,
       tabs: 3,
       view: 10,
       navigation: 2,
@@ -115,6 +115,24 @@ describe("registry invariants (AC-01, AC-02)", () => {
     expect(getAction("nope")).toBeUndefined();
     expect(getFixed("fixed.enter")?.display).toBe("Enter");
     expect(getFixed("nope")).toBeUndefined();
+  });
+
+  it("registers app.quit on Mod+Q without conflicts or reserved usage", () => {
+    const quit = getAction("app.quit");
+    expect(quit).toMatchObject({
+      id: "app.quit",
+      group: "file",
+      label: "退出 Noteva",
+      description: "保存所有文档与快照后彻底退出（含托盘常驻时）",
+      keywords: ["quit", "exit", "退出", "关闭应用"],
+      scope: "global",
+      defaultChord: "Mod+Q",
+    });
+    expect(DEFAULT_KEYMAP.effective["app.quit"]).toBe("Mod+Q");
+    expect(DEFAULT_KEYMAP.globalIndex.get("Mod+Q")).toBe("app.quit");
+    expect(isReservedSystemChord("Mod+Q")).toBe(false);
+    expect(RESERVED_SYSTEM_CHORDS).not.toContain("Mod+Q");
+    expect(findConflict(DEFAULT_KEYMAP, "app.quit", "Mod+Q")).toBeNull();
   });
 });
 

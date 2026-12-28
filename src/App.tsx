@@ -36,6 +36,7 @@ import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { TemplatePickerModal } from "./components/TemplatePickerModal";
 import { ToastHost } from "./components/ToastHost";
+import { TrayHintDialogHost } from "./components/TrayHintDialog";
 import { TrashPanel } from "./components/TrashPanel";
 import { UpdateModal } from "./components/UpdateModal";
 import {
@@ -78,7 +79,7 @@ import {
   pathIsUnder,
   type RightPanelTab,
 } from "./app/appSupport";
-import { getToastsSnapshot, pushToast } from "./core/toastStore";
+import { getToastsSnapshot, inferToastType, pushToast } from "./core/toastStore";
 import { PRESET_ORDER, presetLabel } from "./core/theme";
 import { quickNoteStatusSummary } from "./core/quickNote";
 import { createQuickNotePaletteCommand } from "./app/quickNotePalette";
@@ -86,6 +87,7 @@ import { useNotevaApp, type CommentsPathChange } from "./hooks/useNotevaApp";
 import { useAppearance } from "./hooks/useAppearance";
 import { useQuickNoteSettings } from "./hooks/useQuickNoteSettings";
 import { useOpenPresentation } from "./hooks/useOpenPresentation";
+import { useTraySettings } from "./hooks/useTraySettings";
 import { useTrashCleanup } from "./hooks/useTrashCleanup";
 import {
   getCommentCreationBlockReason,
@@ -130,6 +132,10 @@ export function App() {
     () => setTrashVersion((value) => value + 1),
     [],
   );
+  const trayToast = useCallback((message: string) => {
+    pushToast({ message, type: inferToastType(message) });
+  }, []);
+  const traySettings = useTraySettings(trayToast);
   const {
     handleScrollTopChange,
     persistPathSession,
@@ -285,6 +291,8 @@ export function App() {
     onCommentsPathChangedRef: commentsPathChangeRef,
     onOpenTrash: openTrashPanel,
     onTrashChanged: handleTrashChanged,
+    traySettingsRef: traySettings.traySettingsRef,
+    setTraySettings: traySettings.setTraySettings,
   });
 
   useTrashCleanup(handleTrashChanged);
@@ -1699,6 +1707,9 @@ export function App() {
           quickNoteSummary={quickNoteSummary}
           openPresentation={openPresentation.openPresentation}
           onSetOpenPresentation={openPresentation.setOpenPresentation}
+          traySettings={traySettings.traySettings}
+          onSetTraySettings={traySettings.setTraySettings}
+          isDesktopRuntime={ipc.isDesktopRuntime}
           readingShortcut={shortcutLabelFor(keybindings.keymap, "view.toggleReading")}
           paragraphFocusShortcut={shortcutLabelFor(
             keybindings.keymap,
@@ -1817,6 +1828,7 @@ export function App() {
 
       <ToastHost />
       <ConfirmHost />
+      <TrayHintDialogHost />
 
       <CommandPalette
         open={commandPaletteOpen}

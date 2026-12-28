@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StatusBar } from "./StatusBar";
 import { quickNoteStatusSummary } from "../core/quickNote";
 import type { FolderZipJobState } from "../core/folderZipExport";
-import type { OpenPresentation } from "../ipc/commands";
+import type { OpenPresentation, TraySettingsView } from "../ipc/commands";
 
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
@@ -43,6 +43,8 @@ interface StatusBarOverrides {
   focusShortcut?: string | null;
   quickNoteSummary?: string;
   openPresentation?: OpenPresentation;
+  traySettings?: TraySettingsView;
+  isDesktopRuntime?: boolean;
 }
 
 function renderStatusBar(
@@ -61,6 +63,7 @@ function renderStatusBar(
   const onSetColorScheme = vi.fn();
   const onOpenQuickNote = vi.fn();
   const onSetOpenPresentation = vi.fn();
+  const onSetTraySettings = vi.fn();
   act(() => {
     root!.render(
       createElement(StatusBar, {
@@ -108,6 +111,11 @@ function renderStatusBar(
         quickNoteSummary: overrides.quickNoteSummary,
         openPresentation: overrides.openPresentation,
         onSetOpenPresentation,
+        traySettings: overrides.traySettings,
+        onSetTraySettings: overrides.traySettings
+          ? onSetTraySettings
+          : undefined,
+        isDesktopRuntime: overrides.isDesktopRuntime ?? false,
         onCopyRichText: noop,
         onExportHtml: noop,
         onExportMarkdown: noop,
@@ -137,6 +145,7 @@ function renderStatusBar(
     onSetColorScheme,
     onOpenQuickNote,
     onSetOpenPresentation,
+    onSetTraySettings,
   };
 }
 
@@ -651,6 +660,110 @@ describe("StatusBar open presentation entry", () => {
     expect(onSetOpenPresentation).toHaveBeenCalledTimes(1);
     expect(onSetOpenPresentation).toHaveBeenCalledWith("backgroundOnly");
     expect(onOpenQuickNote).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+  });
+});
+
+describe("StatusBar tray entry", () => {
+  function findRow(menu: HTMLElement, label: string): HTMLButtonElement {
+    const button = Array.from(
+      menu.querySelectorAll<HTMLButtonElement>("button"),
+    ).find((candidate) => candidate.textContent?.trim().startsWith(label));
+    expect(button).toBeTruthy();
+    return button!;
+  }
+
+  function resetRendered() {
+    if (root) {
+      const current = root;
+      act(() => current.unmount());
+      root = null;
+    }
+    if (container) {
+      container.remove();
+      container = null;
+    }
+    document.body.innerHTML = "";
+  }
+
+  it("omits the entry when tray props are not passed", () => {
+    renderStatusBar();
+    const menu = openOverflowMenu();
+    expect(menu?.textContent).not.toContain("关闭窗口时最小化到托盘");
+  });
+
+  it("renders the label and on/off value and toggles through onSetTraySettings", () => {
+    const { onSetTraySettings } = renderStatusBar(undefined, {
+      traySettings: {
+        enabled: true,
+        firstHintShown: false,
+        trayAvailable: true,
+      },
+    });
+    let menu = openOverflowMenu();
+    let row = findRow(menu!, "关闭窗口时最小化到托盘");
+    expect(row.disabled).toBe(false);
+    expect(row.querySelector(".status-menu-value")?.textContent).toBe("开");
+    expect(row.getAttribute("title")).toBeNull();
+    clickText(menu!, "关闭窗口时最小化到托盘");
+    expect(onSetTraySettings).toHaveBeenCalledTimes(1);
+    expect(onSetTraySettings).toHaveBeenCalledWith({ enabled: false });
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+    resetRendered();
+
+    const second = renderStatusBar(undefined, {
+      traySettings: {
+        enabled: false,
+        firstHintShown: true,
+        trayAvailable: true,
+      },
+    });
+    menu = openOverflowMenu();
+    row = findRow(menu!, "关闭窗口时最小化到托盘");
+    expect(row.querySelector(".status-menu-value")?.textContent).toBe("关");
+    clickText(menu!, "关闭窗口时最小化到托盘");
+    expect(second.onSetTraySettings).toHaveBeenCalledTimes(1);
+    expect(second.onSetTraySettings).toHaveBeenCalledWith({ enabled: true });
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+  });
+
+  it("disables the entry with 不可用 and a title on desktop when tray is unavailable", () => {
+    const { onSetTraySettings } = renderStatusBar(undefined, {
+      traySettings: {
+        enabled: true,
+        firstHintShown: false,
+        trayAvailable: false,
+      },
+      isDesktopRuntime: true,
+    });
+    const menu = openOverflowMenu();
+    const row = findRow(menu!, "关闭窗口时最小化到托盘");
+    expect(row.disabled).toBe(true);
+    expect(row.querySelector(".status-menu-value")?.textContent).toBe("不可用");
+    expect(row.getAttribute("title")).toBe("当前系统无法创建托盘图标");
+    act(() => {
+      row.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onSetTraySettings).not.toHaveBeenCalled();
+  });
+
+  it("stays toggleable in browser preview even when trayAvailable is false", () => {
+    const { onSetTraySettings } = renderStatusBar(undefined, {
+      traySettings: {
+        enabled: true,
+        firstHintShown: false,
+        trayAvailable: false,
+      },
+      isDesktopRuntime: false,
+    });
+    const menu = openOverflowMenu();
+    const row = findRow(menu!, "关闭窗口时最小化到托盘");
+    expect(row.disabled).toBe(false);
+    expect(row.querySelector(".status-menu-value")?.textContent).toBe("开");
+    expect(row.getAttribute("title")).toBeNull();
+    clickText(menu!, "关闭窗口时最小化到托盘");
+    expect(onSetTraySettings).toHaveBeenCalledTimes(1);
+    expect(onSetTraySettings).toHaveBeenCalledWith({ enabled: false });
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
   });
 });

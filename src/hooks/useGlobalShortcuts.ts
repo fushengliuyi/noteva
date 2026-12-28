@@ -14,6 +14,7 @@ import {
   type ResolvedKeymap,
 } from "../core/keybindings";
 import { isKeyRecording } from "../core/keyRecording";
+import { ipc } from "../ipc/bridge";
 import type { AuthorizedPath } from "../types/workspace";
 import type { DocumentSession } from "../types/document";
 import type { ToastType } from "../core/toastStore";
@@ -160,6 +161,15 @@ export function useGlobalShortcuts(deps: GlobalShortcutDeps) {
           if (current) void saveAsSession(current);
           break;
         }
+        case "app.quit":
+          void ipc.quitApp().catch((err) => {
+            const message =
+              err instanceof Error
+                ? err.message.trim() || "未知错误"
+                : String(err);
+            showToast("退出失败：" + message);
+          });
+          break;
         case "tabs.close":
           handleCloseTabRef.current(activeKeyRef.current);
           break;

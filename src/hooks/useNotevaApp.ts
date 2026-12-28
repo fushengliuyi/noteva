@@ -21,6 +21,10 @@ import {
   setOutlinePanelVisible,
 } from "../core/outline";
 import { chooseAction, confirmAction } from "../components/ConfirmDialog";
+import {
+  cancelFirstHideHintDialog,
+  showFirstHideHintDialog,
+} from "../components/TrayHintDialog";
 import type {
   TemplateCreateOutcome,
   TemplateCreateRequest,
@@ -122,6 +126,11 @@ import {
   reverseAssetMoves,
 } from "../core/relocation";
 import { formatFileActionError } from "../core/symlinkPresentation";
+import {
+  formatTraySettingsError,
+  newTrayDocumentDecision,
+  shouldShowFirstHint,
+} from "../core/tray";
 import { editorDocKey } from "../editors/EditorHost";
 import { ipc, resolveLocalImageUrl } from "../ipc/bridge";
 import { attachmentArchiveMessage } from "../core/attachmentPath";
@@ -145,8 +154,11 @@ import type {
   WorkspaceNote,
 } from "../types/workspace";
 import type {
+  CloseAction,
   MarkdownExportLocation,
   TrashRetentionDays,
+  TraySettingsPatch,
+  TraySettingsView,
 } from "../ipc/commands";
 import { trashErrorMessage } from "../core/trashUtils";
 import { templateCreateErrorText } from "../core/template";
@@ -302,6 +314,10 @@ export interface UseNotevaAppOptions {
   onOpenTrash?: () => void;
   /** Let an open recycle-bin modal refresh after a sidebar deletion. */
   onTrashChanged?: () => void;
+  /** Live tray preferences (synced ref) for first-hide hint decisions. */
+  traySettingsRef?: MutableRefObject<TraySettingsView>;
+  /** Persists tray preferences; best-effort for the first-hide hint flag. */
+  setTraySettings?: (patch: TraySettingsPatch) => Promise<boolean>;
 }
 
 function findTreeNodeByRelPath(
@@ -367,6 +383,8 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   const onCommentsPathChangedRef = options?.onCommentsPathChangedRef;
   const onOpenTrash = options?.onOpenTrash;
   const onTrashChanged = options?.onTrashChanged;
+  const traySettingsRef = options?.traySettingsRef;
+  const setTraySettings = options?.setTraySettings;
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
     loadPanelWidth("sidebar"),
@@ -648,6 +666,18 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
   // handleCloseTab is defined below the keyboard effect; the effect calls it
   // through this ref so a stale closure can never bind to an old tab list.
   const handleCloseTabRef = useRef<(key: string | null) => void>(() => {});
+  // Tray close/quit coordination: one close flow per window at a time, and
+  // quit requests wait for an in-flight close before re-running preparation.
+  const closeInFlightRef = useRef(false);
+  const closeFlowPromiseRef = useRef<Promise<void> | null>(null);
+  const quitInFlightRef = useRef(false);
+  const quitFlowGenRef = useRef(0);
+  const lastTrayNewRef = useRef(0);
+  const handleNewUntitledRef = useRef<() => void>(() => {});
+  const closeListenerRegisteredRef = useRef(false);
+  const closeFlowReadySentRef = useRef(false);
+  const setTraySettingsRef = useRef(setTraySettings);
+  setTraySettingsRef.current = setTraySettings;
 
   const showToast = useCallback(
     (
@@ -665,6 +695,19 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     },
     [],
   );
+
+  // Tell the backend the close listener is live and the restored session is
+  // ready, so Rust stops using its startup fallback for window close.
+  const maybeSendCloseFlowReady = useCallback(() => {
+    if (
+      closeListenerRegisteredRef.current &&
+      sessionReadyRef.current &&
+      !closeFlowReadySentRef.current
+    ) {
+      closeFlowReadySentRef.current = true;
+      void ipc.closeFlowReady().catch(() => {});
+    }
+  }, []);
 
 
   /**
@@ -2384,6 +2427,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     flushPendingContent,
     pushPaneHistory,
   ]);
+  handleNewUntitledRef.current = handleNewUntitled;
 
   /**
    * Create a document from a template (#63). With a folder open the Rust
@@ -2516,6 +2560,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       // Session restore above is replay of a previous snapshot and must not
       // itself record history; command-line paths that follow are real opens.
       sessionReadyRef.current = true;
+      maybeSendCloseFlowReady();
 
       for (const path of pending) {
         if (!active) return;
@@ -2536,7 +2581,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     return () => {
       active = false;
     };
-  }, [applyPaneLayout, restoreSession]);
+  }, [applyPaneLayout, maybeSendCloseFlowReady, restoreSession]);
 
 
   // Drag & drop from Explorer / Finder: sidebar targets import copies (#48);
@@ -2896,11 +2941,37 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     };
   }, []);
 
-  // Closing the OS window must not drop pending writes. Tauri awaits this
-  // handler and only destroys the window when preventDefault() was not called.
-  // Dirty named files are flushed to disk; untitled buffers are confirmed,
-  // and failed/conflicting saves ask the user how to proceed instead of
-  // silently dropping edits.
+  // Shared close preparation: flush editors, save/confirm through the close
+  // guard, stop per-tab timers and persist the hot-exit snapshot. Returns false
+  // when startup restore is still running or the user cancelled a prompt.
+  const runClosePreparation = useCallback(async (): Promise<boolean> => {
+    if (!sessionReadyRef.current) return false;
+    // Strong flush before the close guard inspects dirty state/content.
+    const latestTabs = flushPendingContent();
+    const prepared = await prepareWindowClose(latestTabs, {
+      persist: (tab) => persistPathSession(tab),
+      forceOverwrite: (tab) =>
+        persistPathSession(tab, { forceOverwrite: true }),
+      saveAs: saveAsSession,
+      chooseUnsavedAction: chooseUnsavedCloseAction,
+      confirmDiscard: confirmDiscardClose,
+      confirmUntitledMany: confirmUntitledWindowClose,
+    });
+    if (!prepared.canClose) return false;
+    for (const tab of tabsRef.current) clearTabTimers(tab.key);
+    await persistSessionNow();
+    return true;
+  }, [
+    clearTabTimers,
+    flushPendingContent,
+    persistPathSession,
+    persistSessionNow,
+    saveAsSession,
+  ]);
+
+  // Closing the OS window must not drop pending writes. Tauri asks the
+  // backend for the pending close action, then awaits this handler and only
+  // destroys the window when preventDefault() was not called.
   useEffect(() => {
     if (!ipc.isDesktopRuntime) return;
     let disposed = false;
@@ -2908,29 +2979,240 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
     void import("@tauri-apps/api/window")
       .then(({ getCurrentWindow }) =>
         getCurrentWindow().onCloseRequested(async (event) => {
-          // Startup restore is still in flight: the tab list is not the real
-          // session yet, so persisting now would overwrite the saved session
-          // with an empty one. Nothing has been edited, so closing is safe.
-          if (!sessionReadyRef.current) return;
-          // Strong flush before the close guard inspects dirty state/content.
-          const latestTabs = flushPendingContent();
-          const prepared = await prepareWindowClose(latestTabs, {
-            persist: (tab) => persistPathSession(tab),
-            forceOverwrite: (tab) =>
-              persistPathSession(tab, { forceOverwrite: true }),
-            saveAs: saveAsSession,
-            chooseUnsavedAction: chooseUnsavedCloseAction,
-            confirmDiscard: confirmDiscardClose,
-            confirmUntitledMany: confirmUntitledWindowClose,
-          });
-          if (!prepared.canClose) {
+          // A close flow is already saving or waiting on a prompt: never
+          // re-enter it; keep the window alive until the first flow settles.
+          if (closeInFlightRef.current) {
             event.preventDefault();
             return;
           }
-          for (const tab of tabsRef.current) clearTabTimers(tab.key);
-          await persistSessionNow();
+          let action: CloseAction | null;
+          try {
+            action = await ipc.takePendingCloseAction();
+          } catch {
+            event.preventDefault();
+            showToast("关闭请求处理失败，请重试");
+            return;
+          }
+          if (action === null) {
+            // Legacy fallback (browser preview, old backend): startup restore
+            // still in flight — nothing edited yet, so closing is safe.
+            if (!sessionReadyRef.current) return;
+            const latestTabs = flushPendingContent();
+            const prepared = await prepareWindowClose(latestTabs, {
+              persist: (tab) => persistPathSession(tab),
+              forceOverwrite: (tab) =>
+                persistPathSession(tab, { forceOverwrite: true }),
+              saveAs: saveAsSession,
+              chooseUnsavedAction: chooseUnsavedCloseAction,
+              confirmDiscard: confirmDiscardClose,
+              confirmUntitledMany: confirmUntitledWindowClose,
+            });
+            if (!prepared.canClose) {
+              event.preventDefault();
+              return;
+            }
+            for (const tab of tabsRef.current) clearTabTimers(tab.key);
+            await persistSessionNow();
+            return;
+          }
+          if (action === "ignore") {
+            event.preventDefault();
+            return;
+          }
+          closeInFlightRef.current = true;
+          const pendingAction: CloseAction = action;
+          const promise = (async () => {
+            const ok = await runClosePreparation();
+            if (!ok) {
+              event.preventDefault();
+              return;
+            }
+            if (pendingAction === "closeWindow") {
+              // Tauri's JS wrapper destroys this window itself.
+              return;
+            }
+            if (pendingAction === "quit") {
+              event.preventDefault();
+              try {
+                await ipc.finishCloseQuit();
+              } catch (err) {
+                showToast(`退出失败：${formatTraySettingsError(err)}`);
+              }
+              return;
+            }
+            // hideToTray: never let the OS close the window before hiding.
+            event.preventDefault();
+            const firstHintShown =
+              traySettingsRef?.current.firstHintShown ?? true;
+            if (shouldShowFirstHint(firstHintShown)) {
+              const decision = await showFirstHideHintDialog();
+              if (decision === "cancel") return;
+              try {
+                await setTraySettingsRef.current?.({ firstHintShown: true });
+              } catch {
+                // Best effort: a failed flag write must not block hide/exit.
+              }
+              if (decision === "exit") {
+                try {
+                  await ipc.finishCloseQuit();
+                } catch (err) {
+                  showToast(`退出失败：${formatTraySettingsError(err)}`);
+                }
+                return;
+              }
+            }
+            try {
+              await ipc.hideWindowToTray();
+            } catch (err) {
+              showToast(
+                `无法隐藏到托盘：${formatTraySettingsError(err)}`,
+              );
+            }
+          })();
+          closeFlowPromiseRef.current = promise;
+          try {
+            await promise;
+          } finally {
+            closeFlowPromiseRef.current = null;
+            closeInFlightRef.current = false;
+          }
         }),
       )
+      .then((fn) => {
+        if (disposed) fn();
+        else {
+          unlisten = fn;
+          closeListenerRegisteredRef.current = true;
+          maybeSendCloseFlowReady();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      closeListenerRegisteredRef.current = false;
+      unlisten?.();
+    };
+  }, [
+    clearTabTimers,
+    flushPendingContent,
+    persistPathSession,
+    persistSessionNow,
+    maybeSendCloseFlowReady,
+    runClosePreparation,
+    saveAsSession,
+    showToast,
+    traySettingsRef,
+  ]);
+
+  // Tray "quit" broadcasts: cancel any open first-hide hint so the close flow
+  // can finish, then save and acknowledge quit. Hidden windows have no user to
+  // answer prompts, so they flush directly (window close already prepared them).
+  useEffect(() => {
+    if (!ipc.isDesktopRuntime) return;
+    let disposed = false;
+    let unlistenRequested: (() => void) | undefined;
+    let unlistenCancelled: (() => void) | undefined;
+    const onQuitRequested = () => {
+      cancelFirstHideHintDialog();
+      if (quitInFlightRef.current) return;
+      quitInFlightRef.current = true;
+      const generation = ++quitFlowGenRef.current;
+      void (async () => {
+        if (
+          typeof document !== "undefined" &&
+          document.visibilityState === "hidden"
+        ) {
+          try {
+            await ipc.beginQuit();
+            flushPendingContent();
+            for (const tab of tabsRef.current) clearTabTimers(tab.key);
+            await persistSessionNow();
+            if (quitFlowGenRef.current !== generation) return;
+            await ipc.confirmQuit();
+          } catch {
+            await ipc.cancelQuit().catch(() => {});
+          }
+          return;
+        }
+        try {
+          await ipc.beginQuit();
+          if (closeFlowPromiseRef.current) {
+            try {
+              await closeFlowPromiseRef.current;
+            } catch {
+              // A failed close flow still lets quit preparation re-check.
+            }
+          }
+          if (quitFlowGenRef.current !== generation) return;
+          const ok = await runClosePreparation();
+          if (quitFlowGenRef.current !== generation) return;
+          if (!ok) {
+            await ipc.cancelQuit();
+            return;
+          }
+          await ipc.confirmQuit();
+        } catch {
+          await ipc.cancelQuit().catch(() => {});
+        }
+      })();
+    };
+    const onQuitCancelled = () => {
+      quitInFlightRef.current = false;
+      quitFlowGenRef.current += 1;
+    };
+    ipc
+      .listenQuitRequested(onQuitRequested)
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenRequested = fn;
+      })
+      .catch(() => {});
+    ipc
+      .listenQuitCancelled(onQuitCancelled)
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenCancelled = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlistenRequested?.();
+      unlistenCancelled?.();
+    };
+  }, [
+    clearTabTimers,
+    flushPendingContent,
+    persistSessionNow,
+    runClosePreparation,
+  ]);
+
+  // Tray "new document": throttle bursts, reuse a blank untitled tab, and
+  // otherwise create one exactly like Ctrl+N.
+  useEffect(() => {
+    if (!ipc.isDesktopRuntime) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    ipc
+      .listenTrayNewDocument(() => {
+        if (!sessionReadyRef.current) return;
+        const active =
+          tabsRef.current.find((t) => t.key === activeKeyRef.current) ?? null;
+        const now = Date.now();
+        const decision = newTrayDocumentDecision({
+          lastTrayNewAt: lastTrayNewRef.current,
+          now,
+          hasActiveTab: active !== null,
+          activeIsBlankUntitled:
+            active !== null &&
+            active.path === null &&
+            active.content === "" &&
+            !active.isDirty,
+        });
+        if (decision === "throttle") return;
+        lastTrayNewRef.current = now;
+        if (decision === "reuse") return;
+        handleNewUntitledRef.current();
+      })
       .then((fn) => {
         if (disposed) fn();
         else unlisten = fn;
@@ -2940,13 +3222,7 @@ export function useNotevaApp(options?: UseNotevaAppOptions) {
       disposed = true;
       unlisten?.();
     };
-  }, [
-    clearTabTimers,
-    flushPendingContent,
-    persistPathSession,
-    persistSessionNow,
-    saveAsSession,
-  ]);
+  }, []);
 
   // Switching between rich and source view remounts the editor: flush first so
   // the incoming editor mounts with the latest markdown.

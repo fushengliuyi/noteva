@@ -92,7 +92,7 @@ function action(def: KeybindingAction): KeybindingAction {
 }
 
 export const ACTIONS: readonly KeybindingAction[] = Object.freeze([
-  // ---- file (5) ----
+  // ---- file (6) ----
   action({
     id: "file.new",
     group: "file",
@@ -137,6 +137,15 @@ export const ACTIONS: readonly KeybindingAction[] = Object.freeze([
     keywords: ["save as", "saveas", "lingcunwei", "另存为", "保存"],
     scope: "global",
     defaultChord: "Mod+Shift+S",
+  }),
+  action({
+    id: "app.quit",
+    group: "file",
+    label: "退出 Noteva",
+    description: "保存所有文档与快照后彻底退出（含托盘常驻时）",
+    keywords: ["quit", "exit", "退出", "关闭应用"],
+    scope: "global",
+    defaultChord: "Mod+Q",
   }),
   // ---- tabs (3) ----
   action({

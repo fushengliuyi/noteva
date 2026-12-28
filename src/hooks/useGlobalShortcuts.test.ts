@@ -15,6 +15,12 @@ import type { AuthorizedPath } from "../types/workspace";
 import type { DocumentSession } from "../types/document";
 import { hasBlockingOverlay, useGlobalShortcuts } from "./useGlobalShortcuts";
 
+const bridgeMocks = vi.hoisted(() => ({
+  quitApp: vi.fn(),
+}));
+
+vi.mock("../ipc/bridge", () => ({ ipc: bridgeMocks }));
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("hasBlockingOverlay", () => {
@@ -177,11 +183,14 @@ function clearMocks(deps: TestDeps): void {
     }
   }
   deps.handleCloseTabRef.current.mockClear();
+  bridgeMocks.quitApp.mockClear();
 }
 
 describe("useGlobalShortcuts keybinding runtime", () => {
   beforeEach(() => {
     resetKeyRecordingForTests();
+    bridgeMocks.quitApp.mockReset();
+    bridgeMocks.quitApp.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -190,7 +199,7 @@ describe("useGlobalShortcuts keybinding runtime", () => {
     document.body.innerHTML = "";
   });
 
-  it("dispatches all 18 default bubble actions and 2 navigation actions", async () => {
+  it("dispatches all 19 default bubble actions and 2 navigation actions", async () => {
     const deps = await mountShortcuts();
     const activeSession = deps.activeSessionRef.current;
     const cases: Array<{
@@ -203,6 +212,7 @@ describe("useGlobalShortcuts keybinding runtime", () => {
       { name: "file.openFolder", init: { key: "o", code: "KeyO", ctrlKey: true, shiftKey: true }, verify: () => expect(deps.handleOpenFolderDialog).toHaveBeenCalledTimes(1) },
       { name: "file.save", init: { key: "s", code: "KeyS", ctrlKey: true }, verify: () => expect(deps.flushActiveSave).toHaveBeenCalledTimes(1) },
       { name: "file.saveAs", init: { key: "s", code: "KeyS", ctrlKey: true, shiftKey: true }, verify: () => expect(deps.saveAsSession).toHaveBeenCalledWith(activeSession) },
+      { name: "app.quit", init: { key: "q", code: "KeyQ", ctrlKey: true }, verify: () => expect(bridgeMocks.quitApp).toHaveBeenCalledTimes(1) },
       { name: "tabs.close", init: { key: "w", code: "KeyW", ctrlKey: true }, verify: () => expect(deps.handleCloseTabRef.current).toHaveBeenCalledWith("a") },
       { name: "tabs.cycle", init: { key: "Tab", code: "Tab", ctrlKey: true }, verify: () => expect(deps.cycleTab).toHaveBeenCalledWith(1) },
       { name: "tabs.reopen", init: { key: "t", code: "KeyT", ctrlKey: true, shiftKey: true }, verify: () => expect(deps.reopenClosedTab).toHaveBeenCalledTimes(1) },
@@ -623,5 +633,60 @@ describe("useGlobalShortcuts keybinding runtime", () => {
     expect(event.defaultPrevented).toBe(true);
     expect(deps.flushActiveSave).toHaveBeenCalledTimes(1);
     expect(deps.saveAsSession).not.toHaveBeenCalled();
+  });
+
+  it("quits via Ctrl+Q from form fields, pauses while recording, and supports rebinding", async () => {
+    let deps = await mountShortcuts();
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    const event = press({ key: "q", code: "KeyQ", ctrlKey: true }, input);
+    await flushAsync();
+    expect(event.defaultPrevented).toBe(true);
+    expect(bridgeMocks.quitApp).toHaveBeenCalledTimes(1);
+    input.remove();
+
+    clearMocks(deps);
+    beginKeyRecording();
+    try {
+      const paused = press({ key: "q", code: "KeyQ", ctrlKey: true });
+      await flushAsync();
+      expect(paused.defaultPrevented).toBe(false);
+      expect(bridgeMocks.quitApp).not.toHaveBeenCalled();
+    } finally {
+      endKeyRecording();
+    }
+
+    clearMocks(deps);
+    press({ key: "q", code: "KeyQ", ctrlKey: true });
+    await flushAsync();
+    expect(bridgeMocks.quitApp).toHaveBeenCalledTimes(1);
+    unmountShortcuts();
+
+    deps = await mountShortcuts(buildResolvedKeymap({ "app.quit": "Mod+Alt+Q" }));
+    bridgeMocks.quitApp.mockClear();
+    const oldKey = press({ key: "q", code: "KeyQ", ctrlKey: true });
+    await flushAsync();
+    expect(oldKey.defaultPrevented).toBe(true);
+    expect(bridgeMocks.quitApp).not.toHaveBeenCalled();
+
+    const newKey = press({
+      key: "q",
+      code: "KeyQ",
+      ctrlKey: true,
+      altKey: true,
+    });
+    await flushAsync();
+    expect(newKey.defaultPrevented).toBe(true);
+    expect(bridgeMocks.quitApp).toHaveBeenCalledTimes(1);
+  });
+
+  it("toasts the quit failure when ipc.quitApp rejects", async () => {
+    const deps = await mountShortcuts();
+    bridgeMocks.quitApp.mockRejectedValueOnce(new Error("backend busy"));
+    const event = press({ key: "q", code: "KeyQ", ctrlKey: true });
+    await flushAsync();
+    expect(event.defaultPrevented).toBe(true);
+    expect(deps.showToast).toHaveBeenCalledTimes(1);
+    expect(deps.showToast).toHaveBeenCalledWith("退出失败：backend busy");
   });
 });

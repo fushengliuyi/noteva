@@ -87,6 +87,45 @@ export interface OpenPresentationIpc {
   ): Promise<() => void>;
 }
 
+export interface TraySettingsView {
+  enabled: boolean;
+  firstHintShown: boolean;
+  trayAvailable: boolean;
+}
+
+export interface TraySettingsPatch {
+  enabled?: boolean;
+  firstHintShown?: boolean;
+}
+
+export type CloseAction = "closeWindow" | "hideToTray" | "quit" | "ignore";
+
+export const TRAY_EVENTS = {
+  settingsChanged: "app:tray-settings-changed",
+  newDocument: "app:tray-new-document",
+  quitRequested: "app:quit-requested",
+  quitCancelled: "app:quit-cancelled",
+} as const;
+
+export interface TrayIpc {
+  getTraySettings(): Promise<TraySettingsView>;
+  setTraySettings(patch: TraySettingsPatch): Promise<TraySettingsView>;
+  hideWindowToTray(): Promise<void>;
+  takePendingCloseAction(): Promise<CloseAction | null>;
+  closeFlowReady(): Promise<void>;
+  quitApp(): Promise<void>;
+  beginQuit(): Promise<void>;
+  confirmQuit(): Promise<void>;
+  finishCloseQuit(): Promise<void>;
+  cancelQuit(): Promise<void>;
+  listenTraySettingsChanged(
+    listener: (view: TraySettingsView) => void,
+  ): Promise<() => void>;
+  listenTrayNewDocument(listener: () => void): Promise<() => void>;
+  listenQuitRequested(listener: () => void): Promise<() => void>;
+  listenQuitCancelled(listener: () => void): Promise<() => void>;
+}
+
 export interface QuickNoteIpc {
   getQuickNoteSettings(): Promise<QuickNoteSettings>;
   setQuickNoteSettings(settings: QuickNoteSettings): Promise<QuickNoteSettings>;
@@ -407,7 +446,10 @@ export interface CopiedImagePayload {
   clipboardSeq: number | null;
 }
 
-export interface NotevaIpcClient extends QuickNoteIpc, OpenPresentationIpc {
+export interface NotevaIpcClient
+  extends QuickNoteIpc,
+    OpenPresentationIpc,
+    TrayIpc {
   readonly isDesktopRuntime: boolean;
 
   // Editor-first file access (no workspace required)

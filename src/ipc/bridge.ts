@@ -71,8 +71,17 @@ import {
 } from "../app/appSupport";
 import {
   OPEN_PRESENTATION_EVENTS,
+  TRAY_EVENTS,
+  type CloseAction,
   type OpenPresentation,
+  type TraySettingsView,
 } from "./commands";
+import {
+  defaultTraySettings,
+  isTraySettingsPatch,
+  parseTraySettingsPreview,
+  serializeTraySettingsPreview,
+} from "../core/tray";
 import {
   parseChord,
   sanitizeOverrides,
@@ -607,6 +616,71 @@ const tauriClient: NotevaIpcClient = {
       listener,
     );
   },
+
+  getTraySettings() {
+    return invoke<TraySettingsView>("get_tray_settings");
+  },
+
+  setTraySettings(patch) {
+    return invoke<TraySettingsView>("set_tray_settings", { patch });
+  },
+
+  hideWindowToTray() {
+    return invoke<void>("hide_window_to_tray");
+  },
+
+  takePendingCloseAction() {
+    return invoke<CloseAction | null>("take_pending_close_action");
+  },
+
+  closeFlowReady() {
+    return invoke<void>("close_flow_ready");
+  },
+
+  quitApp() {
+    return invoke<void>("quit_app");
+  },
+
+  beginQuit() {
+    return invoke<void>("begin_quit");
+  },
+
+  confirmQuit() {
+    return invoke<void>("confirm_quit");
+  },
+
+  finishCloseQuit() {
+    return invoke<void>("finish_close_quit");
+  },
+
+  cancelQuit() {
+    return invoke<void>("cancel_quit");
+  },
+
+  listenTraySettingsChanged(listener) {
+    return listenQuickNoteEvent<TraySettingsView>(
+      TRAY_EVENTS.settingsChanged,
+      listener,
+    );
+  },
+
+  listenTrayNewDocument(listener) {
+    return listenQuickNoteEvent<null>(TRAY_EVENTS.newDocument, () =>
+      listener(),
+    );
+  },
+
+  listenQuitRequested(listener) {
+    return listenQuickNoteEvent<null>(TRAY_EVENTS.quitRequested, () =>
+      listener(),
+    );
+  },
+
+  listenQuitCancelled(listener) {
+    return listenQuickNoteEvent<null>(TRAY_EVENTS.quitCancelled, () =>
+      listener(),
+    );
+  },
 };
 
 async function listenQuickNoteEvent<T>(
@@ -622,6 +696,7 @@ async function listenQuickNoteEvent<T>(
 
 const QUICK_NOTE_PREVIEW_ERROR = "速记与全局快捷键仅在桌面版可用";
 const OPEN_PRESENTATION_PREVIEW_KEY = "noteva-open-presentation";
+const TRAY_SETTINGS_PREVIEW_KEY = "noteva-tray-settings";
 
 function isOpenPresentationValue(value: unknown): value is OpenPresentation {
   return (
@@ -2962,6 +3037,78 @@ function createBrowserPreviewClient(): NotevaIpcClient {
     },
 
     async listenOpenPresentation() {
+      return () => {};
+    },
+
+    async getTraySettings() {
+      try {
+        const raw = localStorage.getItem(TRAY_SETTINGS_PREVIEW_KEY);
+        const parsed = parseTraySettingsPreview(raw);
+        return { ...parsed, trayAvailable: false };
+      } catch {
+        const fallback = defaultTraySettings();
+        return { ...fallback, trayAvailable: false };
+      }
+    },
+
+    async setTraySettings(patch) {
+      if (!isTraySettingsPatch(patch)) {
+        throw new Error("设置无效");
+      }
+      let current = parseTraySettingsPreview(null);
+      try {
+        current = parseTraySettingsPreview(
+          localStorage.getItem(TRAY_SETTINGS_PREVIEW_KEY),
+        );
+      } catch {
+        current = parseTraySettingsPreview(null);
+      }
+      const merged = {
+        enabled: patch.enabled ?? current.enabled,
+        firstHintShown: patch.firstHintShown ?? current.firstHintShown,
+      };
+      try {
+        localStorage.setItem(
+          TRAY_SETTINGS_PREVIEW_KEY,
+          serializeTraySettingsPreview(merged),
+        );
+      } catch {
+        // localStorage may be unavailable; preview still returns the merged value.
+      }
+      return { ...merged, trayAvailable: false };
+    },
+
+    async hideWindowToTray() {},
+
+    async takePendingCloseAction() {
+      return null;
+    },
+
+    async closeFlowReady() {},
+
+    async quitApp() {},
+
+    async beginQuit() {},
+
+    async confirmQuit() {},
+
+    async finishCloseQuit() {},
+
+    async cancelQuit() {},
+
+    async listenTraySettingsChanged() {
+      return () => {};
+    },
+
+    async listenTrayNewDocument() {
+      return () => {};
+    },
+
+    async listenQuitRequested() {
+      return () => {};
+    },
+
+    async listenQuitCancelled() {
       return () => {};
     },
   };

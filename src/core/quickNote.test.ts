@@ -156,8 +156,8 @@ describe("validateQuickNoteShortcut", () => {
     }
   });
 
-  it("keeps ACTIONS at 40 entries", () => {
-    expect(ACTIONS.length).toBe(40);
+  it("keeps ACTIONS at 41 entries", () => {
+    expect(ACTIONS.length).toBe(41);
     expect(parseChord("Mod+Alt+N")).toBe("Mod+Alt+N");
   });
 });

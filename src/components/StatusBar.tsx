@@ -26,6 +26,7 @@ import {
   Keyboard,
   Maximize2,
   MessageSquare,
+  Minimize2,
   Monitor,
   Moon,
   MoreHorizontal,
@@ -52,7 +53,11 @@ import type {
   PageWidthMode,
 } from "../types/document";
 import type { ColorMode, ResolvedColorScheme } from "../core/theme";
-import type { OpenPresentation } from "../ipc/commands";
+import type {
+  OpenPresentation,
+  TraySettingsPatch,
+  TraySettingsView,
+} from "../ipc/commands";
 
 interface StatusBarProps {
   session: DocumentSession | null;
@@ -107,6 +112,10 @@ interface StatusBarProps {
   quickNoteSummary?: string;
   openPresentation?: OpenPresentation;
   onSetOpenPresentation?: (value: OpenPresentation) => void;
+  traySettings?: TraySettingsView;
+  onSetTraySettings?: (patch: TraySettingsPatch) => void;
+  /** Whether the app runs inside the Tauri desktop shell (not browser preview). */
+  isDesktopRuntime?: boolean;
   readingShortcut?: string | null;
   paragraphFocusShortcut?: string | null;
   focusShortcut?: string | null;
@@ -222,6 +231,9 @@ export function StatusBar({
   quickNoteSummary = "未启用",
   openPresentation = "otherScreen",
   onSetOpenPresentation,
+  traySettings,
+  onSetTraySettings,
+  isDesktopRuntime = false,
   readingShortcut = null,
   paragraphFocusShortcut = null,
   focusShortcut = null,
@@ -727,6 +739,37 @@ export function StatusBar({
                   <span className="status-menu-value">当前</span>
                 )}
               </button>
+              {traySettings && onSetTraySettings && (
+                <>
+                  <div className="status-menu-divider" />
+                  <button
+                    type="button"
+                    disabled={
+                      traySettings.trayAvailable === false && isDesktopRuntime
+                    }
+                    title={
+                      traySettings.trayAvailable === false && isDesktopRuntime
+                        ? "当前系统无法创建托盘图标"
+                        : undefined
+                    }
+                    onClick={runAndClose(() =>
+                      void onSetTraySettings({
+                        enabled: !traySettings.enabled,
+                      }),
+                    )}
+                  >
+                    <Minimize2 size={13} />
+                    <span>关闭窗口时最小化到托盘</span>
+                    <span className="status-menu-value">
+                      {traySettings.trayAvailable === false && isDesktopRuntime
+                        ? "不可用"
+                        : traySettings.enabled
+                          ? "开"
+                          : "关"}
+                    </span>
+                  </button>
+                </>
+              )}
               <div className="status-menu-divider" />
               <div className="status-menu-section">外观</div>
               <button type="button" onClick={runAndClose(onOpenAppearance)}>

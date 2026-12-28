@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { serializeOverrides } from "../core/keybindings";
-import type { OpenPresentation } from "./commands";
+import type { OpenPresentation, TraySettingsPatch } from "./commands";
 import { ipc } from "./bridge";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -1280,6 +1280,115 @@ describe("browser mock open presentation", () => {
   });
 });
 
+describe("browser mock tray settings", () => {
+  afterEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("defaults without writing to localStorage and returns trayAvailable false", async () => {
+    localStorage.clear();
+    expect(await ipc.getTraySettings()).toEqual({
+      enabled: true,
+      firstHintShown: false,
+      trayAvailable: false,
+    });
+    expect(localStorage.getItem("noteva-tray-settings")).toBeNull();
+  });
+
+  it("merges patches, persists under the preview key and reads them back", async () => {
+    localStorage.clear();
+    expect(await ipc.setTraySettings({ enabled: false })).toEqual({
+      enabled: false,
+      firstHintShown: false,
+      trayAvailable: false,
+    });
+    expect(localStorage.getItem("noteva-tray-settings")).toBe(
+      '{"v":1,"enabled":false,"firstHintShown":false}',
+    );
+    expect(await ipc.setTraySettings({ firstHintShown: true })).toEqual({
+      enabled: false,
+      firstHintShown: true,
+      trayAvailable: false,
+    });
+    expect(localStorage.getItem("noteva-tray-settings")).toBe(
+      '{"v":1,"enabled":false,"firstHintShown":true}',
+    );
+    expect(await ipc.getTraySettings()).toEqual({
+      enabled: false,
+      firstHintShown: true,
+      trayAvailable: false,
+    });
+  });
+
+  it("falls back to defaults when localStorage reads or writes throw", async () => {
+    localStorage.clear();
+    const getItem = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(() => {
+        throw new Error("storage unavailable");
+      });
+    expect(await ipc.getTraySettings()).toEqual({
+      enabled: true,
+      firstHintShown: false,
+      trayAvailable: false,
+    });
+    getItem.mockRestore();
+
+    const setItem = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new Error("storage unavailable");
+      });
+    expect(await ipc.setTraySettings({ enabled: false })).toEqual({
+      enabled: false,
+      firstHintShown: false,
+      trayAvailable: false,
+    });
+    setItem.mockRestore();
+  });
+
+  it("rejects invalid patches without touching storage", async () => {
+    localStorage.clear();
+    await expect(
+      ipc.setTraySettings({
+        enabled: "yes",
+      } as unknown as TraySettingsPatch),
+    ).rejects.toThrow("设置无效");
+    await expect(
+      ipc.setTraySettings({} as unknown as TraySettingsPatch),
+    ).rejects.toThrow("设置无效");
+    await expect(
+      ipc.setTraySettings({ unknown: true } as unknown as TraySettingsPatch),
+    ).rejects.toThrow("设置无效");
+    expect(localStorage.getItem("noteva-tray-settings")).toBeNull();
+  });
+
+  it("returns inert unsubscribes for tray events", async () => {
+    for (const subscribe of [
+      () => ipc.listenTraySettingsChanged(() => {}),
+      () => ipc.listenTrayNewDocument(() => {}),
+      () => ipc.listenQuitRequested(() => {}),
+      () => ipc.listenQuitCancelled(() => {}),
+    ]) {
+      const unlisten = await subscribe();
+      expect(typeof unlisten).toBe("function");
+      expect(() => unlisten()).not.toThrow();
+    }
+  });
+
+  it("resolves no-op tray commands in browser preview", async () => {
+    await expect(ipc.hideWindowToTray()).resolves.toBeUndefined();
+    await expect(ipc.takePendingCloseAction()).resolves.toBeNull();
+    await expect(ipc.closeFlowReady()).resolves.toBeUndefined();
+    await expect(ipc.quitApp()).resolves.toBeUndefined();
+    await expect(ipc.beginQuit()).resolves.toBeUndefined();
+    await expect(ipc.confirmQuit()).resolves.toBeUndefined();
+    await expect(ipc.finishCloseQuit()).resolves.toBeUndefined();
+    await expect(ipc.cancelQuit()).resolves.toBeUndefined();
+  });
+});
+
 describe("browser mock keybinding overrides", () => {
   afterEach(() => {
     localStorage.clear();
@@ -1651,6 +1760,112 @@ describe("desktop open presentation IPC client", () => {
       expect(openPaths).toHaveBeenLastCalledWith(["F:/Notes/b.md"]);
       stopOpenPaths();
       expect(unlisteners[0]).toHaveBeenCalledTimes(1);
+    } finally {
+      delete window.__TAURI_INTERNALS__;
+      vi.resetModules();
+    }
+  }, 15_000);
+});
+
+describe("desktop tray IPC client", () => {
+  it("maps tray commands and events to snake_case invoke names and event names", async () => {
+    tauriMocks.invoke.mockReset();
+    tauriMocks.listen.mockReset();
+    tauriMocks.invoke.mockResolvedValue(undefined);
+    const unlisten = vi.fn();
+    tauriMocks.listen.mockResolvedValue(unlisten);
+    window.__TAURI_INTERNALS__ = {};
+    vi.resetModules();
+    try {
+      const mod = await import("./bridge");
+      const desktop = mod.ipc;
+
+      await desktop.getTraySettings();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("get_tray_settings");
+
+      await desktop.setTraySettings({ enabled: false });
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("set_tray_settings", {
+        patch: { enabled: false },
+      });
+
+      await desktop.hideWindowToTray();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("hide_window_to_tray");
+
+      await desktop.takePendingCloseAction();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith(
+        "take_pending_close_action",
+      );
+
+      await desktop.closeFlowReady();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("close_flow_ready");
+
+      await desktop.quitApp();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("quit_app");
+
+      await desktop.beginQuit();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("begin_quit");
+
+      await desktop.confirmQuit();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("confirm_quit");
+
+      await desktop.finishCloseQuit();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("finish_close_quit");
+
+      await desktop.cancelQuit();
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("cancel_quit");
+
+      const settingsListener = vi.fn();
+      const stopSettings =
+        await desktop.listenTraySettingsChanged(settingsListener);
+      expect(tauriMocks.listen).toHaveBeenLastCalledWith(
+        "app:tray-settings-changed",
+        expect.any(Function),
+      );
+      tauriMocks.listen.mock.calls[0][1]({
+        payload: { enabled: false, firstHintShown: true, trayAvailable: true },
+      });
+      expect(settingsListener).toHaveBeenCalledWith({
+        enabled: false,
+        firstHintShown: true,
+        trayAvailable: true,
+      });
+      stopSettings();
+      expect(unlisten).toHaveBeenCalledTimes(1);
+
+      const newDocumentListener = vi.fn();
+      const stopNewDocument =
+        await desktop.listenTrayNewDocument(newDocumentListener);
+      expect(tauriMocks.listen).toHaveBeenLastCalledWith(
+        "app:tray-new-document",
+        expect.any(Function),
+      );
+      tauriMocks.listen.mock.calls[1][1]({ payload: null });
+      expect(newDocumentListener).toHaveBeenCalledWith();
+
+      const quitRequestedListener = vi.fn();
+      const stopQuitRequested =
+        await desktop.listenQuitRequested(quitRequestedListener);
+      expect(tauriMocks.listen).toHaveBeenLastCalledWith(
+        "app:quit-requested",
+        expect.any(Function),
+      );
+      tauriMocks.listen.mock.calls[2][1]({ payload: null });
+      expect(quitRequestedListener).toHaveBeenCalledWith();
+
+      const quitCancelledListener = vi.fn();
+      const stopQuitCancelled =
+        await desktop.listenQuitCancelled(quitCancelledListener);
+      expect(tauriMocks.listen).toHaveBeenLastCalledWith(
+        "app:quit-cancelled",
+        expect.any(Function),
+      );
+      tauriMocks.listen.mock.calls[3][1]({ payload: null });
+      expect(quitCancelledListener).toHaveBeenCalledWith();
+
+      stopNewDocument();
+      stopQuitRequested();
+      stopQuitCancelled();
+      expect(unlisten).toHaveBeenCalledTimes(4);
     } finally {
       delete window.__TAURI_INTERNALS__;
       vi.resetModules();
