@@ -27,6 +27,7 @@ import {
   chordFromEvent,
   classifyStatic,
   countCustomizations,
+  defaultPlatform,
   findConflict,
   fixedBindingLabel,
   formatChord,
@@ -35,6 +36,7 @@ import {
   type Chord,
   type ConflictInfo,
   type EditableScope,
+  type FixedKeybinding,
   type KeyGroup,
   type KeybindingAction,
   type ResolvedKeymap,
@@ -112,13 +114,23 @@ function otherScopeLabel(scope: EditableScope): string {
   return scope === "markdown" ? "Markdown 编辑区动作" : "全局动作";
 }
 
-function scopeTagFor(action: KeybindingAction): string | null {
+function scopeTagFor(item: KeybindingAction | FixedKeybinding): string | null {
+  if (item.scope === "editor") return "仅源码 / 代码视图";
+  if (!("keywords" in item)) return null;
+  const action = item;
   if (action.scope === "markdown") return "仅 Markdown 编辑区";
   if (action.id === "view.toggleSource" || action.id === "view.toggleReading") {
     return "仅 Markdown 文档";
   }
   if (action.id === "view.fullTextSearch") return "需已打开文件夹";
   return null;
+}
+
+function platformFixedDisplay(
+  display: string,
+  platform = defaultPlatform(),
+): string {
+  return platform === "macos" ? display.replace(/\bCtrl\b/g, "Cmd") : display;
 }
 
 function rejectionText(
@@ -646,7 +658,9 @@ export function ShortcutsModal({
     if (fixedGroupHit) return true;
     return matchesFields([
       fixed.label,
+      fixed.description ?? "",
       fixed.display,
+      platformFixedDisplay(fixed.display),
       fixed.reason,
       ...fixed.keys.map((key) => formatChord(key)),
     ]);
@@ -932,27 +946,31 @@ export function ShortcutsModal({
     );
   };
 
-  const renderFixedRow = (fixed: (typeof FIXED_KEYBINDINGS)[number]) => (
-    <div
-      key={fixed.id}
-      className="shortcut-row is-fixed"
-      data-fixed-id={fixed.id}
-      title={fixed.reason}
-    >
-      <span className="shortcut-desc">
-        <span className="shortcut-label">{fixed.label}</span>
-      </span>
-      <span className="shortcut-keys">
-        <kbd>{fixed.display}</kbd>
-      </span>
-      <span className="shortcut-actions">
-        <Lock
-          size={12}
-          aria-label={`固定键位，不可修改：${fixed.reason}`}
-        />
-      </span>
-    </div>
-  );
+  const renderFixedRow = (fixed: (typeof FIXED_KEYBINDINGS)[number]) => {
+    const scopeTag = scopeTagFor(fixed);
+    return (
+      <div
+        key={fixed.id}
+        className="shortcut-row is-fixed"
+        data-fixed-id={fixed.id}
+        title={fixed.reason}
+      >
+        <span className="shortcut-desc">
+          <span className="shortcut-label">{fixed.label}</span>
+          {scopeTag && <span className="shortcut-scope-tag">{scopeTag}</span>}
+        </span>
+        <span className="shortcut-keys">
+          <kbd>{platformFixedDisplay(fixed.display)}</kbd>
+        </span>
+        <span className="shortcut-actions">
+          <Lock
+            size={12}
+            aria-label={`固定键位，不可修改：${fixed.reason}`}
+          />
+        </span>
+      </div>
+    );
+  };
 
   const showFixedGroup = fixedRows.length > 0;
 
@@ -1047,7 +1065,7 @@ export function ShortcutsModal({
             <p className="shortcuts-empty">没有匹配的快捷键</p>
           )}
           <p className="shortcuts-footnote">
-            基础编辑键（Ctrl+C/V/X/Z/A、Enter、Esc、Tab 等）与系统键始终保留，不会成为可自定义动作。全局速记快捷键在「状态栏 ⋯ → 速记设置…」中单独配置。
+            基础编辑键（Ctrl+C/V/X/Z/A、Enter、Esc、Tab 等）与系统键始终保留，不会成为可自定义动作。全局速记快捷键在「状态栏 ⋯ → 速记设置…」中单独配置。多光标快捷键在正文 WYSIWYG 中作用于 Markdown 编辑区；源码 / 代码视图的多光标键位见『固定键位』。
           </p>
         </div>
 

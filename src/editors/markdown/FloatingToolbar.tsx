@@ -18,6 +18,11 @@ import {
 import type { EditorInstance } from "./helpers";
 import type { FormatPainterMode } from "./useSelectionBubble";
 import type { BubbleState } from "./types";
+import {
+  collapseMultiCursor,
+  toggleMarkMultiCursor,
+  type MultiCursorMarkName,
+} from "../extensions/MultiCursor";
 
 interface FloatingToolbarProps {
   editor: EditorInstance;
@@ -66,6 +71,9 @@ export function FloatingToolbar({
   commentDisabledReason = null,
   onCommentAction,
 }: FloatingToolbarProps) {
+  const toggleMark = (name: MultiCursorMarkName, fallback: () => void) => {
+    if (!toggleMarkMultiCursor(editor.view, name)) fallback();
+  };
   return createPortal(
     bubbleState.visible && !readOnly && !tableDragActive ? (
       <div
@@ -172,7 +180,11 @@ export function FloatingToolbar({
             <button
               type="button"
               className={editor.isActive("bold") ? "active" : ""}
-              onClick={() => editor.chain().focus().toggleBold().run()}
+              onClick={() =>
+                toggleMark("bold", () =>
+                  editor.chain().focus().toggleBold().run(),
+                )
+              }
               title="加粗"
             >
               <Bold size={15} />
@@ -180,7 +192,11 @@ export function FloatingToolbar({
             <button
               type="button"
               className={editor.isActive("italic") ? "active" : ""}
-              onClick={() => editor.chain().focus().toggleItalic().run()}
+              onClick={() =>
+                toggleMark("italic", () =>
+                  editor.chain().focus().toggleItalic().run(),
+                )
+              }
               title="斜体"
             >
               <Italic size={15} />
@@ -188,7 +204,11 @@ export function FloatingToolbar({
             <button
               type="button"
               className={editor.isActive("strike") ? "active" : ""}
-              onClick={() => editor.chain().focus().toggleStrike().run()}
+              onClick={() =>
+                toggleMark("strike", () =>
+                  editor.chain().focus().toggleStrike().run(),
+                )
+              }
               title="删除线"
             >
               <Strikethrough size={15} />
@@ -196,7 +216,11 @@ export function FloatingToolbar({
             <button
               type="button"
               className={editor.isActive("highlight") ? "active" : ""}
-              onClick={() => editor.chain().focus().toggleHighlight().run()}
+              onClick={() =>
+                toggleMark("highlight", () =>
+                  editor.chain().focus().toggleHighlight().run(),
+                )
+              }
               title="文本高亮"
             >
               <Highlighter size={15} />
@@ -204,7 +228,11 @@ export function FloatingToolbar({
             <button
               type="button"
               className={editor.isActive("code") ? "active" : ""}
-              onClick={() => editor.chain().focus().toggleCode().run()}
+              onClick={() =>
+                toggleMark("code", () =>
+                  editor.chain().focus().toggleCode().run(),
+                )
+              }
               title="行内代码"
             >
               <Code size={15} />
@@ -212,7 +240,10 @@ export function FloatingToolbar({
             <button
               type="button"
               className={editor.isActive("link") ? "active" : ""}
-              onClick={() => openLinkPopover()}
+              onClick={() => {
+                collapseMultiCursor(editor.view);
+                openLinkPopover();
+              }}
               title="插入或编辑超链接"
             >
               <Link2 size={15} />
@@ -235,7 +266,10 @@ export function FloatingToolbar({
                     : "添加评论（Ctrl+Alt+M）")
                 }
                 disabled={Boolean(commentDisabledReason) || !onCommentAction}
-                onClick={() => onCommentAction?.()}
+                onClick={() => {
+                  collapseMultiCursor(editor.view);
+                  onCommentAction?.();
+                }}
               >
                 {commentMode === "relocate" ? (
                   <Crosshair size={15} />

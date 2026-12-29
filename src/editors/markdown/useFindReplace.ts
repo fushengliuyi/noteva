@@ -18,6 +18,7 @@ import {
   headingFoldKey,
   unfoldPositionsForRange,
 } from "../extensions/HeadingFold";
+import { collapseMultiCursor } from "../extensions/MultiCursor";
 
 /**
  * Replace one match in a single transaction, also unfolding any fold hiding it.
@@ -326,6 +327,9 @@ export function useFindReplace(
     // Opening fresh with document text selected starts from that selection.
     let prefill: string | null = null;
     if (instance && !findUiRef.current.open) {
+      // Find is a single-selection surface: collapse extra cursors first so
+      // the prefill and step navigation read only the primary range.
+      collapseMultiCursor(instance.view);
       const { from, to, empty } = instance.state.selection;
       if (!empty) {
         const selected = instance.state.doc
@@ -408,15 +412,48 @@ export function useFindReplace(
       if (hit !== "edit.find" && hit !== "edit.replace") return;
       const target = event.target instanceof HTMLElement ? event.target : null;
       if (target?.closest(".cm-editor")) return;
-      if (target?.closest(".ProseMirror") && km.markdownIndex.has(chord)) return;
+      // Split panes each register a window capture listener. Only the editor
+      // that owns the event target (or holds focus for surfaces outside any
+      // ProseMirror) may handle the chord; other instances must not fan out.
+      const pm = target?.closest(".ProseMirror") ?? null;
       const insideFindBar = Boolean(target?.closest(".editor-find-bar"));
+      const ownView = editorRef.current?.view ?? null;
+      if (ownView) {
+        if (pm) {
+          if (pm !== ownView.dom) return;
+        } else if (insideFindBar) {
+          const ownBar =
+            findInputRef.current?.closest(".editor-find-bar") ?? null;
+          if (!ownBar || !target || !ownBar.contains(target)) return;
+        } else {
+          let hasFocus = false;
+          try {
+            hasFocus = ownView.hasFocus();
+          } catch {
+            hasFocus = false;
+          }
+          if (!hasFocus) {
+            // Preserve the single-editor global fallback (sidebar/tab bar),
+            // but never let an unfocused pane handle keys in a split layout.
+            const pmCount =
+              typeof document === "undefined"
+                ? 1
+                : document.querySelectorAll(".ProseMirror").length;
+            if (pmCount > 1) return;
+          }
+        }
+      }
+      // Inside the ProseMirror surface, the editor owns any chord mapped in the
+      // Markdown scope; global find chords still open the in-app find bar.
+      const insideProseMirror = Boolean(pm);
+      if (insideProseMirror && km.markdownIndex.has(chord)) return;
       if (!insideFindBar && target) {
         const tag = target.tagName.toLowerCase();
         if (
           tag === "input" ||
           tag === "textarea" ||
           tag === "select" ||
-          target.isContentEditable
+          (target.isContentEditable && !insideProseMirror)
         ) {
           return;
         }

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getSchema } from "@tiptap/core";
+import { Editor, getSchema } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { EditorState, TextSelection } from "@tiptap/pm/state";
 import type { Node as PMNode } from "@tiptap/pm/model";
@@ -19,6 +19,11 @@ import {
   type EditorConfigContext,
 } from "./editorConfig";
 import type { EditorInstance } from "./helpers";
+import {
+  MultiCursor,
+  hasMultiCursorExtras,
+  setMultiCursorRanges,
+} from "../extensions/MultiCursor";
 
 const schema = getSchema([
   StarterKit.configure({
@@ -471,7 +476,9 @@ describe("editorConfig markdown keybinding dispatch", () => {
 
   it("rebinds md.moveBlockUp and blocks the old chord", () => {
     const context = makeContext({
-      keymap: buildResolvedKeymap({ "md.moveBlockUp": "Mod+Alt+ArrowUp" }),
+      keymap: buildResolvedKeymap({
+        "md.moveBlockUp": "Mod+Alt+Shift+ArrowUp",
+      }),
     });
     const handler = getHandler(context.ctx);
     const { view, dispatch } = makeView({ from: 9 });
@@ -489,6 +496,7 @@ describe("editorConfig markdown keybinding dispatch", () => {
       code: "ArrowUp",
       ctrlKey: true,
       altKey: true,
+      shiftKey: true,
     });
     expect(handler(view, newEvent)).toBe(true);
     expect(newEvent.defaultPrevented).toBe(true);
@@ -750,6 +758,71 @@ describe("editorConfig markdown keybinding dispatch", () => {
       expect(handler(view, event)).toBe(false);
       expect(event.defaultPrevented).toBe(false);
       expect(context.chain.toggleHeading).not.toHaveBeenCalled();
+    }
+  });
+
+  it("orders Escape across block selection, multi-cursor extras and no-extras fallthrough", () => {
+    const element = document.createElement("div");
+    document.body.appendChild(element);
+    const editor = new Editor({
+      element,
+      extensions: [StarterKit.configure({ blockquote: false, hardBreak: false }), MultiCursor],
+      content: "<p>foo bar foo</p>",
+    });
+    try {
+      const context = makeContext();
+      const handler = getHandler(context.ctx);
+      const blockHandler = vi.fn(
+        (_view: EditorInstance["view"], event: KeyboardEvent) => {
+          event.preventDefault();
+          event.stopPropagation();
+          return true;
+        },
+      );
+      (
+        context.ctx.blockSelectionRef as unknown as {
+          current: { handleKeyDown: typeof blockHandler } | null;
+        }
+      ).current = { handleKeyDown: blockHandler };
+      editor.view.dispatch(
+        editor.state.tr.setSelection(
+          TextSelection.create(editor.state.doc, 1, 4),
+        ),
+      );
+      setMultiCursorRanges(editor.view, [{ from: 9, to: 12 }]);
+      expect(hasMultiCursorExtras(editor.view)).toBe(true);
+
+      const first = makeEvent(
+        editor.view.dom as unknown as Element,
+        { key: "Escape", code: "Escape" },
+      );
+      expect(handler(editor.view as unknown as EditorInstance["view"], first)).toBe(true);
+      expect(blockHandler).toHaveBeenCalledTimes(1);
+      expect(hasMultiCursorExtras(editor.view)).toBe(true);
+
+      (
+        context.ctx.blockSelectionRef as unknown as {
+          current: unknown;
+        }
+      ).current = null;
+      const second = makeEvent(
+        editor.view.dom as unknown as Element,
+        { key: "Escape", code: "Escape" },
+      );
+      expect(handler(editor.view as unknown as EditorInstance["view"], second)).toBe(true);
+      expect(second.defaultPrevented).toBe(true);
+      expect(second.cancelBubble).toBe(true);
+      expect(hasMultiCursorExtras(editor.view)).toBe(false);
+
+      const third = makeEvent(
+        editor.view.dom as unknown as Element,
+        { key: "Escape", code: "Escape" },
+      );
+      expect(handler(editor.view as unknown as EditorInstance["view"], third)).toBe(false);
+      expect(third.defaultPrevented).toBe(false);
+    } finally {
+      editor.destroy();
+      element.remove();
     }
   });
 

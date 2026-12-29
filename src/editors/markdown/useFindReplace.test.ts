@@ -25,6 +25,74 @@ const flush = async () => {
   for (let i = 0; i < 6; i += 1) await Promise.resolve();
 };
 
+function mountDualSplit() {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const leftRef: MutableRefObject<EditorInstance | null> = { current: null };
+  const rightRef: MutableRefObject<EditorInstance | null> = { current: null };
+  let leftApi: FindReplaceApi | null = null;
+  let rightApi: FindReplaceApi | null = null;
+  function Harness() {
+    leftApi = useFindReplace(leftRef, false);
+    rightApi = useFindReplace(rightRef, false);
+    return null;
+  }
+  act(() => {
+    root!.render(createElement(Harness));
+  });
+  const leftPm = document.createElement("div");
+  leftPm.className = "ProseMirror";
+  const leftChild = document.createElement("span");
+  leftPm.appendChild(leftChild);
+  const rightPm = document.createElement("div");
+  rightPm.className = "ProseMirror";
+  const rightChild = document.createElement("span");
+  rightPm.appendChild(rightChild);
+  document.body.append(leftPm, rightPm);
+  const leftFocus = { current: false };
+  const rightFocus = { current: false };
+  const fakeEditor = (
+    pm: HTMLElement,
+    focused: { current: boolean },
+  ): EditorInstance => {
+    const selection = { from: 1, to: 1, empty: true };
+    const tr = { setMeta: () => tr };
+    const state = {
+      selection,
+      tr,
+      doc: { textBetween: () => "", descendants: () => {} },
+    };
+    const view = {
+      dom: pm,
+      hasFocus: () => focused.current,
+      state,
+      dispatch: () => {},
+    };
+    return {
+      state,
+      view,
+      commands: { focus: () => {} },
+    } as unknown as EditorInstance;
+  };
+  leftRef.current = fakeEditor(leftPm, leftFocus);
+  rightRef.current = fakeEditor(rightPm, rightFocus);
+  return {
+    left: () => {
+      if (!leftApi) throw new Error("left hook not mounted");
+      return leftApi;
+    },
+    right: () => {
+      if (!rightApi) throw new Error("right hook not mounted");
+      return rightApi;
+    },
+    leftFocus,
+    rightFocus,
+    leftChild,
+    rightChild,
+  };
+}
+
 function mount(keymap?: ResolvedKeymap) {
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -187,6 +255,26 @@ describe("useFindReplace window capture shortcuts", () => {
     expect(getApi().findOpen).toBe(true);
 
     await closeFind(getApi);
+
+    // Real TipTap surfaces are contenteditable; that must not short-circuit
+    // the find shortcut (only foreign contenteditable fields are skipped).
+    const realPm = document.createElement("div");
+    realPm.className = "ProseMirror noteva-prose";
+    realPm.setAttribute("contenteditable", "true");
+    Object.defineProperty(realPm, "isContentEditable", {
+      value: true,
+      configurable: true,
+    });
+    document.body.appendChild(realPm);
+    event = await dispatchKey(realPm, {
+      key: "f",
+      code: "KeyF",
+      ctrlKey: true,
+    });
+    expect(event.defaultPrevented).toBe(true);
+    expect(getApi().findOpen).toBe(true);
+
+    await closeFind(getApi);
     await unmount();
 
     const collision = buildResolvedKeymap({ "md.link": "Mod+F" });
@@ -283,5 +371,49 @@ describe("useFindReplace window capture shortcuts", () => {
       expect(event.defaultPrevented).toBe(false);
     }
     expect(getApi().findOpen).toBe(false);
+  });
+
+  it("opens the find bar only for the focused split pane without fan-out", async () => {
+    const split = mountDualSplit();
+
+    // Right pane focused and event originates inside its ProseMirror.
+    split.rightFocus.current = true;
+    let event = await dispatchKey(split.rightChild, {
+      key: "f",
+      code: "KeyF",
+      ctrlKey: true,
+    });
+    expect(event.defaultPrevented).toBe(true);
+    expect(split.right().findOpen).toBe(true);
+    expect(split.left().findOpen).toBe(false);
+    await closeFind(split.right);
+    expect(split.right().findOpen).toBe(false);
+
+    // Reverse: left pane focused.
+    split.rightFocus.current = false;
+    split.leftFocus.current = true;
+    event = await dispatchKey(split.leftChild, {
+      key: "f",
+      code: "KeyF",
+      ctrlKey: true,
+    });
+    expect(event.defaultPrevented).toBe(true);
+    expect(split.left().findOpen).toBe(true);
+    expect(split.right().findOpen).toBe(false);
+    await closeFind(split.left);
+    expect(split.left().findOpen).toBe(false);
+
+    // Surface outside any ProseMirror (body/tab bar): only the focused pane.
+    split.leftFocus.current = false;
+    split.rightFocus.current = true;
+    event = await dispatchKey(document.body, {
+      key: "f",
+      code: "KeyF",
+      ctrlKey: true,
+    });
+    expect(event.defaultPrevented).toBe(true);
+    expect(split.right().findOpen).toBe(true);
+    expect(split.left().findOpen).toBe(false);
+    await closeFind(split.right);
   });
 });

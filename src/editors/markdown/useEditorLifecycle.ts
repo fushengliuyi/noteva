@@ -20,6 +20,10 @@ import {
   unfoldPositionsForRange,
 } from "../extensions/HeadingFold";
 import { flashHeading } from "../extensions/HeadingHighlight";
+import {
+  createMultiCursorDevHook,
+  type MultiCursorDevHook,
+} from "../extensions/MultiCursor";
 import type {
   BubbleState,
   ImageBarState,
@@ -228,9 +232,12 @@ export function useEditorLifecycle({
   useEffect(() => {
     const w = window as unknown as { __notevaEditor?: unknown };
     if (!import.meta.env.DEV || !editor || !exposeDevHook) return;
+    const host = editor as unknown as { multiCursor?: MultiCursorDevHook };
+    host.multiCursor = createMultiCursorDevHook(editor);
     w.__notevaEditor = editor;
     return () => {
       if (import.meta.env.DEV && w.__notevaEditor === editor) {
+        if (host.multiCursor) delete host.multiCursor;
         delete w.__notevaEditor;
       }
     };

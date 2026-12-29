@@ -67,6 +67,10 @@ import {
   buildEditorConfig,
   type CommentShortcutTarget,
 } from "./markdown/editorConfig";
+import {
+  hasMultiCursorExtras,
+  runBlockCommandMultiCursor,
+} from "./extensions/MultiCursor";
 import { useFindReplace } from "./markdown/useFindReplace";
 import { useWikiMenu } from "./markdown/useWikiMenu";
 import { useSlashCommands, useSlashMenuState } from "./markdown/useSlashMenu";
@@ -1878,6 +1882,12 @@ export function MarkdownEditor({
         chain.toggleTaskList().run();
         break;
       case "quote":
+        if (
+          hasMultiCursorExtras(editor.view) &&
+          runBlockCommandMultiCursor(editor.view, "blockquote")
+        ) {
+          break;
+        }
         chain.toggleBlockquote().run();
         break;
     }

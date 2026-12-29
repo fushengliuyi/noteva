@@ -55,6 +55,21 @@ import { AutoPair } from "../extensions/AutoPair";
 import { InlineEval } from "../extensions/InlineEval";
 import { SmoothCaret } from "../extensions/SmoothCaret";
 import {
+  MultiCursor,
+  collapseMultiCursor,
+  handleMultiCursorCopy,
+  handleMultiCursorCut,
+  handleMultiCursorEditKeyDown,
+  handleMultiCursorMouseDown,
+  handleMultiCursorPaste,
+  handleMultiCursorSoftBreak,
+  hasMultiCursorExtras,
+  runBlockCommandMultiCursor,
+  runMultiCursorAction,
+  toggleMarkMultiCursor,
+  type MultiCursorOptions,
+} from "../extensions/MultiCursor";
+import {
   VimMode,
   handleVimKeyDown,
   vimModePluginKey,
@@ -274,6 +289,13 @@ export function buildEditorConfig(
     },
     editorId,
     getBlockSelection: () => blockSelectionRef.current,
+  };
+  const multiOptions: MultiCursorOptions = {
+    getPrefs,
+    subscribePrefs: (listener) => editorPrefs.subscribe(listener),
+    isComposingRef,
+    editorId,
+    getEditable: () => !readOnly && !readingModeRef.current,
   };
 
   /**
@@ -536,6 +558,18 @@ export function buildEditorConfig(
       case "md.heading6":
       case "md.paragraph": {
         if (blocked) return false;
+        if (hasMultiCursorExtras(view)) {
+          runBlockCommandMultiCursor(
+            view,
+            actionId === "md.paragraph"
+              ? "paragraph"
+              : (actionId.slice(3) as Parameters<
+                  typeof runBlockCommandMultiCursor
+                >[1]),
+            multiOptions,
+          );
+          return accept();
+        }
         const { inCodeBlock, inTable } = getContext();
         if (inCodeBlock || inTable) return false;
         if (actionId === "md.paragraph") {
@@ -558,30 +592,54 @@ export function buildEditorConfig(
       }
       case "md.link":
         if (blocked || getContext().inCodeBlock) return false;
+        if (hasMultiCursorExtras(view)) collapseMultiCursor(view);
         bubble.openLinkPopover();
         return accept();
       case "md.codeBlock":
         if (blocked) return false;
+        if (hasMultiCursorExtras(view)) {
+          runBlockCommandMultiCursor(view, "codeBlock", multiOptions);
+          return accept();
+        }
         editorRef.current?.chain().focus().toggleCodeBlock().run();
         return accept();
       case "md.blockquote":
-        if (blocked || getContext().inCodeBlock) return false;
+        if (blocked) return false;
+        if (hasMultiCursorExtras(view)) {
+          runBlockCommandMultiCursor(view, "blockquote", multiOptions);
+          return accept();
+        }
+        if (getContext().inCodeBlock) return false;
         editorRef.current?.chain().focus().toggleBlockquote().run();
         return accept();
       case "md.strike":
         if (blocked) return false;
+        if (
+          hasMultiCursorExtras(view) &&
+          toggleMarkMultiCursor(view, "strike", multiOptions)
+        ) {
+          return accept();
+        }
         editorRef.current?.chain().focus().toggleStrike().run();
         return accept();
       case "md.highlight":
         if (blocked) return false;
+        if (
+          hasMultiCursorExtras(view) &&
+          toggleMarkMultiCursor(view, "highlight", multiOptions)
+        ) {
+          return accept();
+        }
         editorRef.current?.chain().focus().toggleHighlight().run();
         return accept();
       case "md.copyFormat":
         if (blocked) return false;
+        if (hasMultiCursorExtras(view)) collapseMultiCursor(view);
         bubble.copyFormatFromSelection();
         return accept();
       case "md.pasteFormat":
         if (blocked) return false;
+        if (hasMultiCursorExtras(view)) collapseMultiCursor(view);
         bubble.applyCopiedFormat();
         return accept();
       case "md.comment": {
@@ -593,6 +651,7 @@ export function buildEditorConfig(
         const eventTarget = event.target instanceof Element ? event.target : null;
         if (eventTarget?.closest(COMMENT_SHORTCUT_BLOCKING_SELECTOR)) return false;
         if (isNonEditorFormTarget(eventTarget, view.dom)) return false;
+        if (hasMultiCursorExtras(view)) collapseMultiCursor(view);
         const accepted = accept();
         const sel = state.selection;
         if (!sel.empty) {
@@ -611,6 +670,12 @@ export function buildEditorConfig(
       }
       case "md.softBreak": {
         if (blocked) return false;
+        if (
+          hasMultiCursorExtras(view) &&
+          handleMultiCursorSoftBreak(view, multiOptions)
+        ) {
+          return accept();
+        }
         const { $from, inCodeBlock } = getContext();
         let tableDepth = -1;
         let quoteDepth = -1;
@@ -647,6 +712,15 @@ export function buildEditorConfig(
         if (!moved) return false;
         return accept();
       }
+      case "md.selectNextOccurrence":
+      case "md.selectAllOccurrences":
+      case "md.addCursorAbove":
+      case "md.addCursorBelow":
+      case "md.splitLinesIntoCarets": {
+        if (blocked) return false;
+        if (!runMultiCursorAction(actionId, view, multiOptions)) return false;
+        return accept();
+      }
       default:
         return false;
     }
@@ -676,6 +750,7 @@ export function buildEditorConfig(
         HTMLAttributes: { class: "noteva-code-block" },
         editorPrefs,
       }),
+      MultiCursor.configure(multiOptions),
       AutoPair.configure({ getPrefs, isComposingRef }),
       InlineEval.configure({ getPrefs, isComposingRef }),
       VimMode.configure(vimOptions),
@@ -776,6 +851,7 @@ export function buildEditorConfig(
         copy: (view, event) => {
           const blockSelection = blockSelectionRef.current;
           if (blockSelection?.copyEvent(event)) return true;
+          if (handleMultiCursorCopy(view, event, multiOptions)) return true;
           const selected = extractSingleSelectedImage(view.state);
           if (!selected) return false;
           const source = classifyImageCopySource(selected);
@@ -815,9 +891,10 @@ export function buildEditorConfig(
           })();
           return true;
         },
-        cut: (_view, event) => {
+        cut: (view, event) => {
           const blockSelection = blockSelectionRef.current;
           if (blockSelection?.cutEvent(event)) return true;
+          if (handleMultiCursorCut(view, event, multiOptions)) return true;
           return false;
         },
         compositionstart: () => {
@@ -833,6 +910,7 @@ export function buildEditorConfig(
         // the document end; clicking the narrow gap between two adjacent
         // non-text blocks (or just above a leading one) inserts a paragraph.
         mousedown: (view, event) => {
+          if (handleMultiCursorMouseDown(view, event, multiOptions)) return true;
           // Middle-click on a relative `.md` link or `[[wiki-link]]` is handled
           // by `auxclick`; suppress WebView2's middle-click autoscroll before
           // it starts. Plain text keeps the default behaviour.
@@ -938,6 +1016,23 @@ export function buildEditorConfig(
 
         const blockSelection = blockSelectionRef.current;
         if (blockSelection?.handleKeyDown(view, event)) return true;
+        // Esc collapses extra cursors after block selection and before Vim /
+        // tables / format painter / block handles / reading-mode exit. Vim
+        // owns Esc while enabled.
+        if (
+          event.key === "Escape" &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          !event.shiftKey &&
+          !getPrefs().vimMode &&
+          hasMultiCursorExtras(view)
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          collapseMultiCursor(view);
+          return true;
+        }
         if (
           handleVimKeyDown(view, event, {
             options: vimOptions,
@@ -947,8 +1042,12 @@ export function buildEditorConfig(
         ) {
           return true;
         }
+
         const tableKeyDown = handleTableKeyDownRef.current;
         if (tableKeyDown?.(view, event)) return true;
+
+        // Multi-cursor editing keys (Backspace/Delete/Enter/Shift+Enter/Mod+B/I/E).
+        if (handleMultiCursorEditKeyDown(view, event, multiOptions)) return true;
 
         // Single markdown match point: resolve the effective keymap entry.
         const chord = chordFromEvent(event);
@@ -1039,7 +1138,7 @@ export function buildEditorConfig(
         // Ctrl/Cmd+Enter is the explicit escape.
         return false;
       },
-      handlePaste: (_view, event) => {
+      handlePaste: (view, event) => {
         const inst = editorRef.current;
         const imageFile = clipboardImageFile(event.clipboardData);
         const blockSelection = blockSelectionRef.current;
@@ -1055,6 +1154,20 @@ export function buildEditorConfig(
           } else {
             return blockSelection.handlePaste(event);
           }
+        }
+        if (
+          inst &&
+          !readOnly &&
+          !readingModeRef.current &&
+          handleMultiCursorPaste(
+            view,
+            event,
+            multiOptions,
+            plainPasteRef.current,
+          )
+        ) {
+          plainPasteRef.current = false;
+          return true;
         }
         if (!inst || readOnly) return false;
 
@@ -1303,6 +1416,13 @@ export function buildEditorConfig(
       }
       // Defer to the next microtask so React never flushes inside ProseMirror's update.
       queueMicrotask(() => emitRef.current(instance));
+
+      // Extra cursors never open slash / wiki triggers; close any stale menu.
+      if (hasMultiCursorExtras(instance.view)) {
+        slash.closeSlash();
+        wiki.closeWiki();
+        return;
+      }
 
       const { selection } = instance.state;
       const { $from, empty } = selection;

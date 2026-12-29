@@ -284,7 +284,7 @@ async function startRecording(actionId: string) {
 }
 
 describe("ShortcutsModal rendering, portal and accessibility", () => {
-  it("portals to document.body and renders 59 grouped rows with fixed rows and markers", async () => {
+  it("portals to document.body and renders 64 grouped rows with fixed rows and markers", async () => {
     const trigger = document.createElement("button");
     trigger.textContent = "trigger";
     document.body.appendChild(trigger);
@@ -315,11 +315,11 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
       "写作",
       "固定键位",
     ]);
-    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(59);
+    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(64);
     expect(document.querySelectorAll(".shortcut-row.is-fixed")).toHaveLength(17);
     expect(
       document.querySelectorAll(".shortcut-row:not(.is-fixed)"),
-    ).toHaveLength(42);
+    ).toHaveLength(47);
     expect(dialog.querySelector(".shortcuts-footnote")?.textContent).toContain(
       "全局速记快捷键在「状态栏 ⋯ → 速记设置…」中单独配置。",
     );
@@ -366,12 +366,95 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
+  it("shows WYSIWYG multi-cursor actions and platformizes source fixed rows on macOS", async () => {
+    const platformDescriptor = Object.getOwnPropertyDescriptor(navigator, "platform");
+    const uaDescriptor = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    Object.defineProperty(navigator, "platform", {
+      value: "MacIntel",
+      configurable: true,
+    });
+    Object.defineProperty(navigator, "userAgent", {
+      value: "Mozilla/5.0 (Macintosh)",
+      configurable: true,
+    });
+    try {
+      mountModal();
+      const wywsiwygExpected: Array<[string, string]> = [
+        ["md.selectNextOccurrence", "Cmd+D"],
+        ["md.selectAllOccurrences", "Cmd+Shift+L"],
+        ["md.addCursorAbove", "Cmd+Alt+↑"],
+        ["md.addCursorBelow", "Cmd+Alt+↓"],
+        ["md.splitLinesIntoCarets", "Alt+Shift+I"],
+      ];
+      for (const [id, display] of wywsiwygExpected) {
+        const actionRow = row(id);
+        expect(actionRow.querySelector("kbd")?.textContent).toBe(display);
+        expect(actionRow.querySelector(".shortcut-scope-tag")?.textContent).toBe(
+          "仅 Markdown 编辑区",
+        );
+      }
+
+      const fixedExpected: Array<[string, string]> = [
+        ["fixed.cmSearch", "Cmd+F / Cmd+H"],
+        ["fixed.cmNextOccurrence", "Cmd+D"],
+        ["fixed.cmSelectMatches", "Cmd+Shift+L"],
+        ["fixed.cmAddCursor", "Cmd+Alt+↑ / Cmd+Alt+↓"],
+        ["fixed.cmSplitLines", "Alt+Shift+I"],
+        ["fixed.cmSimplify", "Esc"],
+        ["fixed.cmAltClick", "Alt+点击增删光标 / Alt+拖动列选区（Shift 可加）"],
+        ["fixed.cmDefaults", "CodeMirror 默认键位"],
+      ];
+      for (const [id, display] of fixedExpected) {
+        const fixedRow = document.querySelector<HTMLElement>(
+          `.shortcut-row[data-fixed-id="${id}"]`,
+        );
+        expect(fixedRow).toBeTruthy();
+        expect(fixedRow!.querySelector("kbd")?.textContent).toBe(display);
+        expect(
+          fixedRow!.querySelector(".shortcut-scope-tag")?.textContent,
+        ).toBe("仅源码 / 代码视图");
+      }
+      const cmAltClickRow = document.querySelector<HTMLElement>(
+        '.shortcut-row[data-fixed-id="fixed.cmAltClick"]',
+      );
+      const cmAltClickLabel =
+        cmAltClickRow?.querySelector(".shortcut-label")?.textContent ?? "";
+      const cmAltClickKbd =
+        cmAltClickRow?.querySelector("kbd")?.textContent ?? "";
+      expect(cmAltClickLabel).toBe("增删光标 / 矩形列选区");
+      expect(cmAltClickLabel).not.toBe(cmAltClickKbd);
+      const cmAltClickText =
+        "Alt+点击增删光标 / Alt+拖动列选区（Shift 可加）";
+      expect(cmAltClickKbd).toBe(cmAltClickText);
+      expect(
+        (document.body.textContent ?? "").split(cmAltClickText).length - 1,
+      ).toBe(1);
+      expect(
+        document.querySelector(".shortcuts-footnote")?.textContent,
+      ).toContain(
+        "多光标快捷键在正文 WYSIWYG 中作用于 Markdown 编辑区；源码 / 代码视图的多光标键位见『固定键位』",
+      );
+      await unmountModal();
+    } finally {
+      if (platformDescriptor) {
+        Object.defineProperty(navigator, "platform", platformDescriptor);
+      } else {
+        delete (navigator as unknown as { platform?: string }).platform;
+      }
+      if (uaDescriptor) {
+        Object.defineProperty(navigator, "userAgent", uaDescriptor);
+      } else {
+        delete (navigator as unknown as { userAgent?: string }).userAgent;
+      }
+    }
+  });
+
   it("filters by label, display chord, aliases, group and keywords", async () => {
     mountModal();
     setQuery("保存");
     expect(row("file.save")).toBeTruthy();
     expect(row("file.saveAs")).toBeTruthy();
-    expect(document.querySelectorAll(".shortcut-row").length).toBeLessThan(59);
+    expect(document.querySelectorAll(".shortcut-row").length).toBeLessThan(64);
 
     setQuery("ctrl+shift");
     expect(row("file.saveAs")).toBeTruthy();
@@ -390,7 +473,7 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
 
     setQuery("写作");
     expect(document.querySelectorAll(".shortcut-row:not(.is-fixed)")).toHaveLength(
-      18,
+      23,
     );
     expect(document.querySelectorAll(".shortcut-row.is-fixed")).toHaveLength(0);
 
@@ -401,7 +484,7 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
     );
 
     setQuery("");
-    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(59);
+    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(64);
   });
 
   it("traps Tab, handles IME and layered Escape, and yields to confirm dialogs", async () => {
@@ -433,7 +516,7 @@ describe("ShortcutsModal rendering, portal and accessibility", () => {
     await press({ key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
     expect(searchInput().value).toBe("");
-    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(59);
+    expect(document.querySelectorAll(".shortcut-row")).toHaveLength(64);
     expect(document.activeElement).toBe(searchInput());
 
     const confirm = document.createElement("div");

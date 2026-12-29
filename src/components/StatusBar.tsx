@@ -3,6 +3,10 @@ import {
   getVimStatusSnapshot,
   subscribeVimModeStatus,
 } from "../core/vimStatusStore";
+import {
+  getMultiCursorStatusSnapshot,
+  subscribeMultiCursorStatus,
+} from "../core/multiCursorStatusStore";
 import type { VimMode } from "../core/vim/types";
 import {
   useEffect,
@@ -426,6 +430,15 @@ export function StatusBar({
     vimMode && vimStatus.mode !== null && vimStatus.editorId !== null
       ? vimStatus.mode
       : null;
+  const multiCursorStatus = useSyncExternalStore(
+    subscribeMultiCursorStatus,
+    getMultiCursorStatusSnapshot,
+    getMultiCursorStatusSnapshot,
+  );
+  const multiCursorCount =
+    multiCursorStatus.editorId !== null && multiCursorStatus.count >= 2
+      ? multiCursorStatus.count
+      : 0;
 
   return (
     <footer className="status-bar">
@@ -505,6 +518,14 @@ export function StatusBar({
           >
             {vimBadgeText(effectiveVimMode)}
           </button>
+        )}
+        {multiCursorCount >= 2 && (
+          <span
+            className="status-item status-multicursor"
+            aria-label={`多光标：${multiCursorCount} 个选区`}
+          >
+            {`多光标 ${multiCursorCount}`}
+          </span>
         )}
         <button
           type="button"

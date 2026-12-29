@@ -7,6 +7,11 @@ import {
   resetVimStatusStoreForTests,
   setVimModeStatus,
 } from "../core/vimStatusStore";
+import {
+  clearMultiCursorStatus,
+  resetMultiCursorStatusStoreForTests,
+  setMultiCursorCount,
+} from "../core/multiCursorStatusStore";
 import { quickNoteStatusSummary } from "../core/quickNote";
 import type { FolderZipJobState } from "../core/folderZipExport";
 import type { OpenPresentation, TraySettingsView } from "../ipc/commands";
@@ -23,6 +28,7 @@ beforeEach(() => {
 
 afterEach(() => {
   resetVimStatusStoreForTests();
+  resetMultiCursorStatusStoreForTests();
   if (root) {
     const current = root;
     act(() => current.unmount());
@@ -885,6 +891,64 @@ describe("StatusBar tray entry", () => {
     });
     expect(document.querySelector(".status-vim-badge")?.textContent).toBe("INSERT");
     expect(document.querySelector<HTMLElement>(".status-vim-badge")?.dataset.vimMode).toBe("insert");
+  });
+
+  it("hides the multi-cursor badge without an owner or below two selections", () => {
+    renderStatusBar();
+    expect(document.querySelector(".status-multicursor")).toBeNull();
+    act(() => {
+      setMultiCursorCount("doc-1", 1);
+    });
+    expect(document.querySelector(".status-multicursor")).toBeNull();
+    act(() => {
+      setMultiCursorCount("doc-1", 0);
+    });
+    expect(document.querySelector(".status-multicursor")).toBeNull();
+  });
+
+  it("renders the multi-cursor count as plain status text with an aria label", () => {
+    setMultiCursorCount("doc-1", 3);
+    renderStatusBar();
+    const badge = document.querySelector<HTMLElement>(".status-multicursor");
+    expect(badge).not.toBeNull();
+    expect(badge?.tagName).toBe("SPAN");
+    expect(badge?.classList.contains("status-item")).toBe(true);
+    expect(badge?.textContent).toBe("多光标 3");
+    expect(badge?.getAttribute("aria-label")).toBe("多光标：3 个选区");
+    expect(badge?.querySelector("button, svg")).toBeNull();
+    expect(badge?.parentElement?.classList.contains("status-group")).toBe(true);
+  });
+
+  it("updates and clears the multi-cursor count when the owner or count changes", () => {
+    renderStatusBar();
+    act(() => {
+      setMultiCursorCount("doc-1", 2);
+    });
+    expect(document.querySelector(".status-multicursor")?.textContent).toBe(
+      "多光标 2",
+    );
+    act(() => {
+      setMultiCursorCount("doc-1", 5);
+    });
+    const badge = document.querySelector<HTMLElement>(".status-multicursor");
+    expect(badge?.textContent).toBe("多光标 5");
+    expect(badge?.getAttribute("aria-label")).toBe("多光标：5 个选区");
+    act(() => {
+      setMultiCursorCount("doc-2", 4);
+    });
+    expect(document.querySelector(".status-multicursor")?.textContent).toBe(
+      "多光标 4",
+    );
+    act(() => {
+      clearMultiCursorStatus("doc-1");
+    });
+    expect(document.querySelector(".status-multicursor")?.textContent).toBe(
+      "多光标 4",
+    );
+    act(() => {
+      clearMultiCursorStatus("doc-2");
+    });
+    expect(document.querySelector(".status-multicursor")).toBeNull();
   });
 
 });

@@ -35,10 +35,10 @@ function keyed(partial: KeyboardEventLike): KeyboardEventLike {
 }
 
 describe("registry invariants (AC-01, AC-02)", () => {
-  it("has all 42 actions with unique ids and required fields", () => {
-    expect(ACTIONS).toHaveLength(42);
+  it("has all 47 actions with unique ids and required fields", () => {
+    expect(ACTIONS).toHaveLength(47);
     const ids = ACTIONS.map((a) => a.id);
-    expect(new Set(ids).size).toBe(42);
+    expect(new Set(ids).size).toBe(47);
     for (const action of ACTIONS) {
       expect(action.id).toMatch(/^[a-z][a-z0-9]*(\.[a-zA-Z0-9]+)+$/);
       expect(action.group).toBeTruthy();
@@ -50,7 +50,7 @@ describe("registry invariants (AC-01, AC-02)", () => {
     }
   });
 
-  it("group counts are 6 / 3 / 10 / 2 / 3 / 18", () => {
+  it("group counts are 6 / 3 / 10 / 2 / 3 / 23", () => {
     const counts: Record<string, number> = {};
     for (const action of ACTIONS) {
       counts[action.group] = (counts[action.group] ?? 0) + 1;
@@ -61,7 +61,7 @@ describe("registry invariants (AC-01, AC-02)", () => {
       view: 10,
       navigation: 2,
       edit: 3,
-      writing: 18,
+      writing: 23,
     });
     expect(ACTION_GROUPS.map((g) => g.id)).toEqual([
       "file",
@@ -133,6 +133,40 @@ describe("registry invariants (AC-01, AC-02)", () => {
     expect(getAction("nope")).toBeUndefined();
     expect(getFixed("fixed.enter")?.display).toBe("Enter");
     expect(getFixed("nope")).toBeUndefined();
+  });
+
+  it("registers the five WYSIWYG multi-cursor markdown actions", () => {
+    const expected = [
+      ["md.selectNextOccurrence", "Mod+D", "Cmd+D"],
+      ["md.selectAllOccurrences", "Mod+Shift+L", "Cmd+Shift+L"],
+      ["md.addCursorAbove", "Mod+Alt+ArrowUp", "Cmd+Alt+↑"],
+      ["md.addCursorBelow", "Mod+Alt+ArrowDown", "Cmd+Alt+↓"],
+      ["md.splitLinesIntoCarets", "Alt+Shift+I", "Alt+Shift+I"],
+    ] as const;
+    for (const [id, chord, macDisplay] of expected) {
+      const action = getAction(id);
+      expect(action).toMatchObject({
+        id,
+        group: "writing",
+        scope: "markdown",
+        defaultChord: chord,
+      });
+      expect(action?.label).toBeTruthy();
+      expect(action?.description).toBeTruthy();
+      expect(DEFAULT_KEYMAP.markdownIndex.get(chord)).toBe(id);
+      expect(DEFAULT_KEYMAP.globalIndex.has(chord)).toBe(false);
+      expect(isReservedSystemChord(chord)).toBe(false);
+      expect(classifyStatic(id, chord)).toBeNull();
+      expect(findConflict(DEFAULT_KEYMAP, id, chord)).toBeNull();
+      expect(formatChord(chord, "macos")).toBe(macDisplay);
+    }
+    expect(getFixed("fixed.escLayers")?.description).toBe(
+      "WYSIWYG 多光标下先收回主选区，浮层打开时先关浮层",
+    );
+    expect(getFixed("fixed.cmAltClick")).toMatchObject({
+      label: "增删光标 / 矩形列选区",
+      display: "Alt+点击增删光标 / Alt+拖动列选区（Shift 可加）",
+    });
   });
 
   it("registers app.quit on Mod+Q without conflicts or reserved usage", () => {

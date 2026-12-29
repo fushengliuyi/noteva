@@ -32,6 +32,7 @@ export interface KeybindingAction {
 export interface FixedKeybinding {
   id: string;
   label: string;
+  description?: string;
   keys: Chord[];
   display: string;
   scope: KeyScope;
@@ -478,6 +479,87 @@ export const ACTIONS: readonly KeybindingAction[] = Object.freeze([
     scope: "markdown",
     defaultChord: "Alt+ArrowDown",
   }),
+  action({
+    id: "md.selectNextOccurrence",
+    group: "writing",
+    label: "选中下一处相同词",
+    description: "为当前词或选区追加下一处匹配（多光标）",
+    keywords: [
+      "next occurrence",
+      "multi cursor",
+      "add cursor",
+      "duo guangbiao",
+      "xiayichu",
+      "多光标",
+      "下一处",
+    ],
+    scope: "markdown",
+    defaultChord: "Mod+D",
+  }),
+  action({
+    id: "md.selectAllOccurrences",
+    group: "writing",
+    label: "选中全部相同词",
+    description: "选中全文所有相同词或选区（多光标，最多 200 个）",
+    keywords: [
+      "select all occurrences",
+      "multi cursor",
+      "quanbu",
+      "xiangtong",
+      "多光标",
+      "全部相同",
+    ],
+    scope: "markdown",
+    defaultChord: "Mod+Shift+L",
+  }),
+  action({
+    id: "md.addCursorAbove",
+    group: "writing",
+    label: "在上方添加光标",
+    description: "在上一视觉行同列位置添加光标（多光标）",
+    keywords: [
+      "add cursor above",
+      "multi cursor",
+      "shangfang",
+      "guangbiao",
+      "多光标",
+      "上方",
+    ],
+    scope: "markdown",
+    defaultChord: "Mod+Alt+ArrowUp",
+  }),
+  action({
+    id: "md.addCursorBelow",
+    group: "writing",
+    label: "在下方添加光标",
+    description: "在下一视觉行同列位置添加光标（多光标）",
+    keywords: [
+      "add cursor below",
+      "multi cursor",
+      "xiafang",
+      "guangbiao",
+      "多光标",
+      "下方",
+    ],
+    scope: "markdown",
+    defaultChord: "Mod+Alt+ArrowDown",
+  }),
+  action({
+    id: "md.splitLinesIntoCarets",
+    group: "writing",
+    label: "按行拆分为多光标",
+    description: "把多行选区按逻辑行拆为多个行尾光标（多光标）",
+    keywords: [
+      "split lines",
+      "multi cursor",
+      "anhang",
+      "chaifen",
+      "多光标",
+      "按行拆分",
+    ],
+    scope: "markdown",
+    defaultChord: "Alt+Shift+I",
+  }),
 ]);
 
 export const FIXED_KEYBINDINGS: readonly FixedKeybinding[] = Object.freeze([
@@ -550,6 +632,8 @@ export const FIXED_KEYBINDINGS: readonly FixedKeybinding[] = Object.freeze([
   Object.freeze({
     id: "fixed.escLayers",
     label: "关闭浮层菜单 / 退出格式刷 / 收回多光标",
+    description:
+      "WYSIWYG 多光标下先收回主选区，浮层打开时先关浮层",
     keys: Object.freeze(["Escape"]) as Chord[],
     display: "Esc",
     scope: "markdown",
@@ -615,7 +699,7 @@ export const FIXED_KEYBINDINGS: readonly FixedKeybinding[] = Object.freeze([
     id: "fixed.cmAltClick",
     label: "增删光标 / 矩形列选区",
     keys: Object.freeze([]) as unknown as Chord[],
-    display: "Alt+点击 / Alt+Shift+拖动",
+    display: "Alt+点击增删光标 / Alt+拖动列选区（Shift 可加）",
     scope: "editor",
     reason: "#72",
   }),
